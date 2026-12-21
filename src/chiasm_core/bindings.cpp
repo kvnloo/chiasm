@@ -32,6 +32,8 @@ PYBIND11_MODULE(_core, m) {
         .def_readonly("eps_chim", &chiasm::ChannelModel::eps_chim)
         .def_readonly("sigma_pos", &chiasm::ChannelModel::sigma_pos)
         .def_readonly("log_pi_art_ratio", &chiasm::ChannelModel::log_pi_art_ratio)
+        .def_readonly("log_pi_end_ratio", &chiasm::ChannelModel::log_pi_end_ratio)
+        .def_readonly("end_zone_w_max", &chiasm::ChannelModel::end_zone_w_max)
         .def_readonly("e_hom_sub_emp", &chiasm::ChannelModel::e_hom_sub_emp)
         .def("sub_alt_err", &chiasm::ChannelModel::sub_alt_err)
         .def("indel_err", &chiasm::ChannelModel::indel_err,
@@ -53,6 +55,8 @@ PYBIND11_MODULE(_core, m) {
             d["eps_chim"] = cm.eps_chim;
             d["sigma_pos"] = cm.sigma_pos;
             d["log_pi_art_ratio"] = cm.log_pi_art_ratio;
+            d["log_pi_end_ratio"] = cm.log_pi_end_ratio;
+            d["end_zone_w_max"] = cm.end_zone_w_max;
             d["e_hom_sub_emp"] = cm.e_hom_sub_emp;
             return d;
         });

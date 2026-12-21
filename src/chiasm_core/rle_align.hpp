@@ -269,6 +269,9 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
 // Strand-Coupled Convex Richardson-Lucy NPMLE (Strand-Coupled Convex Richardson-Lucy NPMLE)
 // Deconvolves discrete observed run-lengths or VNTR shift counts using empirical strand kernels
 // Returns top atomic modes (state_val, weight) with global convexity in < 0.1 ms!
+
+
+
 inline std::vector<std::pair<int, double>> convex_rl_deconvolve(
     const std::vector<int>& obs_s0,
     const std::vector<int>& obs_s1,
@@ -509,11 +512,11 @@ inline int64_t find_indel_repeat_end(const std::string& ref, int64_t win_beg,
     int64_t win_end = win_beg + static_cast<int64_t>(ref.size());
     // Extract the inserted or deleted motif
     std::string motif = (ref_s.size() > alt_s.size()) ? ref_s.substr(1) : alt_s.substr(1);
-    if (motif.empty() || motif.size() > 16) return std::min(win_end, base_end);
+    if (motif.empty() || motif.size() > 50) return std::min(win_end, base_end);
     int64_t p = base_end;
     size_t mlen = motif.size();
-    // Extend past trailing exact copies of the motif (homopolymer or STR tract!)
-    while (p < win_end && (p - pos0) < 80) {
+    // Extend past trailing exact copies of the motif (homopolymer, STR, or microhomology tract!)
+    while (p < win_end && (p - pos0) < 120) {
         char rc = std::toupper(static_cast<unsigned char>(ref[p - win_beg]));
         char mc = std::toupper(static_cast<unsigned char>(motif[(p - base_end) % mlen]));
         if (rc != mc) break;
@@ -667,18 +670,23 @@ struct CigarIndex {
     std::vector<CigarCheckpoint> pts;
     int64_t aln_beg = 0, aln_end = 0;
     int l_sclip = 0, r_sclip = 0;
+    int l_hclip = 0, r_hclip = 0;
+    int qlen_cached = 0;
 
     void build(const bam1_t* b) {
         pts.clear();
         aln_beg = b->core.pos;
         aln_end = bam_endpos(b);
+        qlen_cached = b->core.l_qseq;
         uint32_t* cig = bam_get_cigar(b);
         int n_cig = b->core.n_cigar;
-        l_sclip = 0; r_sclip = 0;
+        l_sclip = 0; r_sclip = 0; l_hclip = 0; r_hclip = 0;
         if (n_cig > 0) {
-            int ci_b = (bam_cigar_op(cig[0]) == BAM_CHARD_CLIP && n_cig > 1) ? 1 : 0;
+            int ci_b = 0;
+            if (bam_cigar_op(cig[0]) == BAM_CHARD_CLIP) { l_hclip = bam_cigar_oplen(cig[0]); if (n_cig > 1) ci_b = 1; }
             if (bam_cigar_op(cig[ci_b]) == BAM_CSOFT_CLIP) l_sclip = bam_cigar_oplen(cig[ci_b]);
-            int ci_e = (n_cig > 1 && bam_cigar_op(cig[n_cig - 1]) == BAM_CHARD_CLIP) ? (n_cig - 2) : (n_cig - 1);
+            int ci_e = n_cig - 1;
+            if (n_cig > 1 && bam_cigar_op(cig[n_cig - 1]) == BAM_CHARD_CLIP) { r_hclip = bam_cigar_oplen(cig[n_cig - 1]); ci_e = n_cig - 2; }
             if (ci_e > ci_b && bam_cigar_op(cig[ci_e]) == BAM_CSOFT_CLIP) r_sclip = bam_cigar_oplen(cig[ci_e]);
         }
         int64_t rpos = aln_beg;
@@ -692,6 +700,16 @@ struct CigarIndex {
             else if (op == BAM_CINS || op == BAM_CSOFT_CLIP) { qpos += ol; }
             else if (op == BAM_CDEL || op == BAM_CREF_SKIP) { rpos += ol; }
         }
+    }
+
+    // Exact query-coordinate relative distance in [0, 10000] including soft and hard clips (RC-mirror exact!).
+    int query_rel_d(int64_t core_beg, int64_t core_end) const {
+        int64_t raw_qlen = static_cast<int64_t>(l_hclip) + static_cast<int64_t>(qlen_cached) + static_cast<int64_t>(r_hclip);
+        if (raw_qlen <= 1) return 5000;
+        int64_t ql = static_cast<int64_t>(l_hclip) + static_cast<int64_t>(l_sclip) + (core_beg - aln_beg);
+        int64_t qr = static_cast<int64_t>(r_hclip) + static_cast<int64_t>(r_sclip) + (aln_end - core_end);
+        int64_t d_q = std::max<int64_t>(0, std::min(ql, qr));
+        return static_cast<int>(std::clamp<int64_t>((20000LL * d_q) / raw_qlen, 0, 10000));
     }
 
     inline CigarCheckpoint lower_seek(int64_t target_rpos) const {
@@ -871,7 +889,6 @@ inline std::vector<std::string> assemble_local_dbg_haplotypes(
 
         // Bounded DFS from src_k to snk_k with cycle detection & max length ref_win + 60
         size_t max_len = ref_win.size() + 60;
-        static constexpr char BASES[4] = {'A', 'C', 'G', 'T'};
         struct PathCand { std::string seq; int min_sup; };
         std::vector<PathCand> paths;
         std::unordered_set<std::string> visited;
@@ -892,6 +909,7 @@ inline std::vector<std::string> assemble_local_dbg_haplotypes(
             if (cur.size() >= max_len) return;
             std::string suf = cur.substr(cur.size() - (k - 1), k - 1);
             // Collect outgoing edges sorted by support descending
+            static constexpr char BASES[4] = {'A', 'C', 'G', 'T'};
             std::array<std::pair<int, char>, 4> edges{};
             int n_e = 0;
             for (int b = 0; b < 4; ++b) {

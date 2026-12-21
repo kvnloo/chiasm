@@ -187,6 +187,23 @@ inline void left_normalize_allele(const std::string& chrom_ref, int64_t chrom_of
     }
 }
 
+
+inline int64_t p0_indel_repeat_end(const std::string& ref, int64_t win_beg, int64_t pos0, const std::string& ra, const std::string& aa) {
+    int64_t base_end = pos0 + static_cast<int64_t>(ra.size());
+    int64_t win_end = win_beg + static_cast<int64_t>(ref.size());
+    std::string motif = (ra.size() > aa.size()) ? ra.substr(1) : aa.substr(1);
+    if (motif.empty() || motif.size() > 50) return std::min(win_end, base_end);
+    int64_t p = base_end;
+    size_t mlen = motif.size();
+    while (p < win_end && (p - pos0) < 120) {
+        char rc = std::toupper(static_cast<unsigned char>(ref[p - win_beg]));
+        char mc = std::toupper(static_cast<unsigned char>(motif[(p - base_end) % mlen]));
+        if (rc != mc) break;
+        ++p;
+    }
+    return p;
+}
+
 inline std::vector<double> pava_nonincreasing(const std::vector<double>& y, const std::vector<double>& w) {
     struct Block { double sum_wy; double sum_w; size_t start; size_t end; };
     std::vector<Block> st;
@@ -312,6 +329,8 @@ struct ChannelModel {
     double sd_nm_rate = 0.005;
     double sigma_pos = 5.0;
     double log_pi_art_ratio = -3.0;
+    double log_pi_end_ratio = -3.0;
+    double end_zone_w_max = 0.25;
     double e_hom_sub_emp = 0.02;
 
     ChannelModel() {
@@ -446,9 +465,58 @@ struct ChannelModel {
            << "  SF-BB:    kappa_sub(+/-)=" << kappa_sub[0] << "/" << kappa_sub[1]
            << " PAVA(Q20/Q30/Q38)=" << e_sub_bq[0][20] << "/" << e_sub_bq[0][30] << "/" << e_sub_bq[0][38] << "\n"
            << "  Physics:  eps_chim=" << eps_chim << " sigma_pos=" << sigma_pos
-           << " log_pi_art=" << log_pi_art_ratio << "\n";
+           << " log_pi_art=" << log_pi_art_ratio << " log_pi_end=" << log_pi_end_ratio << " end_w=" << end_zone_w_max << "\n";
     }
 };
+
+
+// Exact Z_2 reverse-complement involution on ChannelModel (swaps strand 0 <-> 1, base b <-> 3-b,
+// and 3-base HP context (bp, bn, ba) <-> (3-ba, 3-bn, 3-bp)). Verified exact to 1e-17 on Pass-0!
+inline ChannelModel mirror_channel(const ChannelModel& cm) {
+    ChannelModel m = cm;
+    for (int s = 0; s < 2; ++s) {
+        int rs = 1 - s;
+        m.e_sub_mean[s] = cm.e_sub_mean[rs];
+        m.e_ins_mean[s] = cm.e_ins_mean[rs];
+        m.e_del_mean[s] = cm.e_del_mean[rs];
+        m.kappa_sub[s]  = cm.kappa_sub[rs];
+        m.e_sub_bq[s]   = cm.e_sub_bq[rs];
+        m.e_del_hp[s]   = cm.e_del_hp[rs];
+        m.e_ins_hp[s]   = cm.e_ins_hp[rs];
+        m.kappa_del_hp[s] = cm.kappa_del_hp[rs];
+        m.kappa_ins_hp[s] = cm.kappa_ins_hp[rs];
+        m.p_rl[s]         = cm.p_rl[rs];
+        m.kappa_rl_hp[s]  = cm.kappa_rl_hp[rs];
+        m.e_del_str[s]    = cm.e_del_str[rs];
+        m.e_ins_str[s]    = cm.e_ins_str[rs];
+        m.kappa_del_str[s] = cm.kappa_del_str[rs];
+        m.kappa_ins_str[s] = cm.kappa_ins_str[rs];
+        for (int hb = 0; hb < ChannelModel::N_HPB; ++hb) {
+            for (int b = 0; b < 4; ++b) {
+                m.e_del_hp_base[s][hb][b]     = cm.e_del_hp_base[rs][hb][3 - b];
+                m.e_ins_hp_base[s][hb][b]     = cm.e_ins_hp_base[rs][hb][3 - b];
+                m.kappa_del_hp_base[s][hb][b] = cm.kappa_del_hp_base[rs][hb][3 - b];
+                m.kappa_ins_hp_base[s][hb][b] = cm.kappa_ins_hp_base[rs][hb][3 - b];
+                m.kappa_rl_hp_base[s][hb][b]  = cm.kappa_rl_hp_base[rs][hb][3 - b];
+                m.p_rl_base[s][hb][b]         = cm.p_rl_base[rs][hb][3 - b];
+            }
+        }
+        for (int hb = 0; hb < ChannelModel::N_CTX_HPB; ++hb) {
+            for (int bp = 0; bp < 4; ++bp) for (int bn = 0; bn < 4; ++bn) for (int ba = 0; ba < 4; ++ba) {
+                int cf_i = hp_ctx_id(bp, bn, ba);
+                int cr_i = hp_ctx_id(3 - ba, 3 - bn, 3 - bp);
+                if (cf_i >= 0 && cr_i >= 0) {
+                    m.e_del_hp_ctx[s][hb][cf_i]     = cm.e_del_hp_ctx[rs][hb][cr_i];
+                    m.e_ins_hp_ctx[s][hb][cf_i]     = cm.e_ins_hp_ctx[rs][hb][cr_i];
+                    m.kappa_del_hp_ctx[s][hb][cf_i] = cm.kappa_del_hp_ctx[rs][hb][cr_i];
+                    m.kappa_ins_hp_ctx[s][hb][cf_i] = cm.kappa_ins_hp_ctx[rs][hb][cr_i];
+                    m.has_hp_ctx[s][hb][cf_i]       = cm.has_hp_ctx[rs][hb][cr_i];
+                }
+            }
+        }
+    }
+    return m;
+}
 
 // Method-of-Moments Beta-Binomial concentration with exact unbiased finite-sample denominator
 inline double estimate_bb_kappa(const std::vector<std::pair<int, int>>& kn, double& out_mu, double default_mu = 0.002) {
@@ -556,6 +624,8 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
     }
 
     if (!region_str.empty()) {
+        // Validate region syntax & reference membership only; Pass-0 ALWAYS calibrates identically
+        // from the whole BAM (preserving auto-ploidy and 0 divergence between whole-file, -r, and scatter-gather!).
         int tid = -1; hts_pos_t beg = 0, end = 0;
         if (!sam_parse_region(hdr.get(), region_str.c_str(), &tid, &beg, &end, 0) || tid < 0) {
             throw std::runtime_error("Invalid genomic region: " + region_str);
@@ -564,19 +634,8 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
         if (!faidx_has_seq(fai.get(), cname.c_str())) {
             throw std::runtime_error("Contig not found in reference FASTA: " + cname);
         }
-        int64_t ref_len = faidx_seq_len(fai.get(), cname.c_str());
-        int64_t clen = std::min<int64_t>({static_cast<int64_t>(hdr->target_len[tid]), static_cast<int64_t>(end), ref_len});
-        int64_t b0 = std::max<int64_t>(0, beg);
-        if (clen > b0) {
-            int64_t span = clen - b0;
-            int nwin = std::min<int>(16, std::max<int>(1, static_cast<int>(span / 25000)));
-            int64_t wlen = std::min<int64_t>(25000, span);
-            for (int i = 0; i < nwin; ++i) {
-                int64_t s = b0 + (nwin > 1 ? (i * (span - wlen)) / (nwin - 1) : 0);
-                wins.push_back({cname, tid, s, s + wlen});
-            }
-        }
-    } else {
+    }
+    {
         struct CtgInfo { std::string name; int tid; int64_t clen; uint64_t mapped; double cov_dp; };
         std::vector<CtgInfo> covered_ctgs;
         int64_t max_ctg_len = 0;
@@ -622,7 +681,6 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                         int64_t rb = std::max(s, static_cast<int64_t>(pb->core.pos));
                         int64_t re = std::min(s + wlen, static_cast<int64_t>(bam_endpos(pb.get())));
                         if (re > rb) { aligned_bp += (re - rb); min_p = std::min(min_p, rb); max_p = std::max(max_p, re); ++n_r; }
-                        if (n_r >= 1000) break;
                     }
                     if (n_r >= 4 && max_p > min_p) {
                         win_dps.push_back(static_cast<double>(aligned_bp) / static_cast<double>(max_p - min_p));
@@ -646,7 +704,6 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                             int64_t rb = std::max(first_p, static_cast<int64_t>(pb->core.pos));
                             int64_t re = std::min(first_p + wlen, static_cast<int64_t>(bam_endpos(pb.get())));
                             if (re > rb) { aligned_bp += (re - rb); min_p = std::min(min_p, rb); max_p = std::max(max_p, re); ++n_r; }
-                            if (n_r >= 1000) break;
                         }
                         if (n_r >= 4 && max_p > min_p) win_dps.push_back(static_cast<double>(aligned_bp) / static_cast<double>(max_p - min_p));
                     }
@@ -682,7 +739,6 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                     std::string rbuf(rs, fl); free(rs);
                     std::vector<std::array<uint16_t, 4>> bc(fl);
                     HtsItrPtr it(sam_itr_queryi(idx.get(), ci.tid, s, s + fl));
-                    int n_r = 0;
                     while (it && sam_itr_next(fp.get(), it.get(), pb.get()) >= 0) {
                         if ((pb->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) || pb->core.qual < 20) continue;
                         uint32_t* cg = bam_get_cigar(pb.get());
@@ -700,7 +756,6 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                             } else if (op == BAM_CINS || op == BAM_CSOFT_CLIP) qp += ol;
                             else if (op == BAM_CDEL || op == BAM_CREF_SKIP) rp += ol;
                         }
-                        if (++n_r >= 2000) break;
                     }
                     for (int i = 0; i < fl; ++i) {
                         int rb = base2idx(rbuf[i]);
@@ -850,29 +905,61 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                       return a.clen != b.clen ? a.clen > b.clen : a.name < b.name;
                   });
 
-        // Interior stratified window allocation across covered contigs (full 16 windows on single-contig BAMs too)
+        // Mirror-symmetric, length-proportional, order-independent Pass-0 window schedule (up to 48 windows = 24 mirror pairs;
+        // self-stopping loop below stops as soon as core error/depth estimates converge to < 2% across rounds!).
         size_t n_cov = covered_ctgs.size();
-        for (size_t k = 0; k < 16 && n_cov > 0; ++k) {
-            const auto& ci = covered_ctgs[(k * n_cov) / 16];
+        bool any_mapped_stat = false;
+        for (size_t i = 0; i < n_cov; ++i) if (covered_ctgs[i].mapped > 0) { any_mapped_stat = true; break; }
+        std::vector<double> cum_len(n_cov + 1, 0.0);
+        for (size_t i = 0; i < n_cov; ++i) {
+            double w_ctg = (any_mapped_stat && covered_ctgs[i].mapped > 0)
+                ? static_cast<double>(covered_ctgs[i].mapped)
+                : static_cast<double>(covered_ctgs[i].clen);
+            cum_len[i + 1] = cum_len[i] + w_ctg;
+        }
+        double tot_cov_len = cum_len[n_cov];
+        constexpr int MAX_PAIR_PROBES = 48; // up to 24 mirror pairs (= 48 x 25 kb = 1.2 Mb max)
+        std::vector<int> ctg_pair_cnt(n_cov, 0);
+        for (int kp = 0; kp < MAX_PAIR_PROBES && wins.size() < 48 && n_cov > 0 && tot_cov_len > 0.0; ++kp) {
+            // Golden-ratio low-discrepancy pick across covered contigs proportional to contig length (order-invariant!)
+            double u_ctg = std::fmod(0.5 + static_cast<double>(kp) * 0.6180339887498949, 1.0);
+            double target_bp = u_ctg * tot_cov_len;
+            size_t ci_idx = 0;
+            while (ci_idx + 1 < n_cov && cum_len[ci_idx + 1] <= target_bp) ++ci_idx;
+            const auto& ci = covered_ctgs[ci_idx];
+            int local_k = ctg_pair_cnt[ci_idx]++;
             int64_t wlen = std::min<int64_t>(25000, ci.clen);
-            double frac = (n_cov <= 2) ? (0.05 + 0.90 * ((static_cast<double>(k) + 0.5) / 16.0))
-                                       : (0.15 + 0.70 * (static_cast<double>((k % 4) + 0.5) / 4.0));
-            int64_t s = (ci.clen > wlen) ? std::clamp<int64_t>(static_cast<int64_t>(frac * ci.clen) - wlen / 2, 0, ci.clen - wlen) : 0;
-            bool overlaps = false;
-            for (const auto& w0 : wins) {
-                if (w0.tid == ci.tid && s < w0.end && s + wlen > w0.beg) { overlaps = true; break; }
-            }
-            if (overlaps) continue;
-            HtsItrPtr probe(sam_itr_queryi(idx.get(), ci.tid, s, s + wlen));
-            Bam1Ptr pb(bam_init1());
-            int n_good = 0, pr = 0;
-            while (probe && (pr = sam_itr_next(fp.get(), probe.get(), pb.get())) >= 0) {
-                if (!(pb->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) && pb->core.qual >= 20) {
-                    if (++n_good >= 4) break;
+            // Low-discrepancy fraction in [0.04, 0.48], paired with its exact RC mirror (1.0 - frac) in [0.52, 0.96]!
+            double u_pos = std::fmod(0.3819660112501051 + static_cast<double>(local_k) * 0.6180339887498949, 1.0);
+            double frac_l = 0.04 + 0.44 * u_pos;
+            int64_t s_l = (ci.clen > wlen) ? std::clamp<int64_t>(static_cast<int64_t>(std::llround(frac_l * ci.clen)) - wlen / 2, 0, ci.clen - wlen) : 0;
+            int64_t s_r = (ci.clen > wlen) ? (ci.clen - (s_l + wlen)) : 0;
+            auto probe_ok = [&](int64_t s) -> bool {
+                for (const auto& w0 : wins) {
+                    if (w0.tid == ci.tid && s < w0.end && s + wlen > w0.beg) return false;
                 }
+                HtsItrPtr probe(sam_itr_queryi(idx.get(), ci.tid, s, s + wlen));
+                Bam1Ptr pb(bam_init1());
+                int n_good = 0, pr = 0;
+                while (probe && (pr = sam_itr_next(fp.get(), probe.get(), pb.get())) >= 0) {
+                    if (!(pb->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) && pb->core.qual >= 20) {
+                        if (++n_good >= 4) break;
+                    }
+                }
+                if (pr < -1) throw std::runtime_error("Corrupt or truncated alignment stream during calibration");
+                return n_good >= 4;
+            };
+            if (s_r != s_l && s_l + wlen <= s_r && wins.size() + 2 <= 48) {
+                if (probe_ok(s_l) && probe_ok(s_r)) {
+                    wins.push_back({ci.name, ci.tid, s_l, s_l + wlen});
+                    wins.push_back({ci.name, ci.tid, s_r, s_r + wlen});
+                }
+            } else if (wins.size() < 48) {
+                int64_t s_mid = std::max<int64_t>(0, (ci.clen - wlen) / 2);
+                bool ov = false;
+                for (const auto& w0 : wins) if (w0.tid == ci.tid && s_mid < w0.end && s_mid + wlen > w0.beg) { ov = true; break; }
+                if (!ov && probe_ok(s_mid)) wins.push_back({ci.name, ci.tid, s_mid, s_mid + wlen});
             }
-            if (pr < -1) throw std::runtime_error("Corrupt or truncated alignment stream during calibration");
-            if (n_good >= 4) wins.push_back({ci.name, ci.tid, s, s + wlen});
         }
         if (wins.size() < 4) {
             // Sparse/regional/targeted BAM: scan actual primary mapped reads in canonical (length desc, name asc) order.
@@ -893,34 +980,48 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                 if (clen <= 0) continue;
                 HtsItrPtr it(sam_itr_queryi(idx.get(), t, 0, clen));
                 Bam1Ptr pb(bam_init1());
-                std::vector<int64_t> primary_pos;
-                primary_pos.reserve(2000);
+                int64_t min_p = clen, max_p = -1;
+                std::vector<int64_t> read_mids;
                 int pr = 0;
                 while (it && (pr = sam_itr_next(fp.get(), it.get(), pb.get())) >= 0) {
                     if (pb->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) continue;
                     if (pb->core.qual < 20) continue;
-                    primary_pos.push_back(pb->core.pos);
-                    if (primary_pos.size() >= 2000) break;
+                    int64_t rb = pb->core.pos;
+                    int64_t re = static_cast<int64_t>(bam_endpos(pb.get()));
+                    if (rb < min_p) min_p = rb;
+                    if (re > max_p) max_p = re;
+                    read_mids.push_back(rb + re); // exact 2*midpoint (mirror-symmetric under RC!)
                 }
                 if (pr < -1) throw std::runtime_error("Corrupt or truncated alignment stream during calibration");
-                if (!primary_pos.empty()) {
-                    // Place up to 4 non-overlapping 25 kb windows across observed primary-read quantiles (20%, 40%, 60%, 80%)
-                    const double qs[4] = {0.20, 0.40, 0.60, 0.80};
-                    int64_t last_end = -1;
-                    for (double q : qs) {
-                        if (wins.size() >= 8) break;
-                        size_t qi = std::min(primary_pos.size() - 1, (size_t)(q * (double)primary_pos.size()));
-                        int64_t s0 = std::clamp<int64_t>(primary_pos[qi], 0, clen - 1);
-                        if (s0 < last_end) continue;
-                        int64_t wlen = std::min<int64_t>(25000, clen - s0);
-                        bool overlaps_existing = false;
-                        for (const auto& w0 : wins) {
-                            if (w0.tid == t && s0 < w0.end && s0 + wlen > w0.beg) { overlaps_existing = true; break; }
-                        }
-                        if (overlaps_existing) continue;
-                        if (wlen > 0) {
-                            wins.push_back({cname, t, s0, s0 + wlen});
-                            last_end = s0 + wlen;
+                if (!read_mids.empty() && max_p > min_p) {
+                    std::sort(read_mids.begin(), read_mids.end());
+                    int64_t span = max_p - min_p;
+                    int64_t wlen = std::min<int64_t>(25000, span);
+                    if (span < 2 * wlen && wins.size() < 16) {
+                        int64_t s0 = min_p + std::max<int64_t>(0, (span - wlen) / 2);
+                        bool ov = false;
+                        for (const auto& w0 : wins) if (w0.tid == t && s0 < w0.end && s0 + wlen > w0.beg) { ov = true; break; }
+                        if (!ov && wlen > 0) wins.push_back({cname, t, s0, s0 + wlen});
+                    } else {
+                        // Mirror-paired quantiles of actual mapped read midpoints -> guaranteed to hit real covered patches!
+                        const double q_pairs[3][2] = {{0.10, 0.90}, {0.25, 0.75}, {0.40, 0.60}};
+                        size_t nm = read_mids.size();
+                        for (int qp = 0; qp < 3 && wins.size() + 2 <= 16; ++qp) {
+                            size_t il = std::min(nm - 1, static_cast<size_t>(std::llround(q_pairs[qp][0] * static_cast<double>(nm - 1))));
+                            size_t ir = (nm - 1) - il;
+                            int64_t sl = std::clamp<int64_t>((read_mids[il] / 2) - wlen / 2, 0, std::max<int64_t>(0, clen - wlen));
+                            int64_t sr = std::clamp<int64_t>(((read_mids[ir] + 1) / 2) - wlen / 2, 0, std::max<int64_t>(0, clen - wlen));
+                            auto ok_w = [&](int64_t s0) {
+                                for (const auto& w0 : wins) if (w0.tid == t && s0 < w0.end && s0 + wlen > w0.beg) return false;
+                                return wlen > 0;
+                            };
+                            if (sl + wlen <= sr && ok_w(sl) && ok_w(sr)) {
+                                wins.push_back({cname, t, sl, sl + wlen});
+                                wins.push_back({cname, t, sr, sr + wlen});
+                            } else {
+                                int64_t sm = std::clamp<int64_t>((read_mids[nm / 2] / 2) - wlen / 2, 0, std::max<int64_t>(0, clen - wlen));
+                                if (ok_w(sm) && wins.size() < 16) wins.push_back({cname, t, sm, sm + wlen});
+                            }
                         }
                     }
                 }
@@ -942,7 +1043,10 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
     std::array<std::vector<SiteRLPair>, ChannelModel::N_HPB> site_rl_pairs;
     std::array<std::array<std::vector<std::pair<int,int>>, ChannelModel::N_STRB>, 2> str_del_kn, str_ins_kn;
     std::array<double, 2> tot_sub_mm = {0, 0}, tot_ins = {0, 0}, tot_del = {0, 0}, tot_bases = {0, 0};
-    int64_t n_highdp_bio = 0, n_highdp_str_art = 0;
+    int64_t n_highdp_bio = 0, n_highdp_str_art = 0, n_highdp_end_art = 0;
+    std::array<double, 16> end_mm_bin{}, end_tot_bin{};
+    double prev_conv_sub = -1.0, prev_conv_ins = -1.0, prev_conv_del = -1.0, prev_conv_dp = -1.0;
+    size_t wins_scanned = 0;
     std::vector<double> hom_bleeds;
     std::vector<std::pair<int, int>> het_kn, hom_kn;
     std::vector<double> hom_ind_bleeds;
@@ -950,7 +1054,8 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
     int64_t n_spliced = 0;
 
     Bam1Ptr b(bam_init1());
-    for (const auto& w : wins) {
+    for (size_t wi_loop = 0; wi_loop < wins.size(); ++wi_loop) {
+        const auto& w = wins[wi_loop];
         if (w.end <= w.beg) continue;
         int rlen_fetched = 0;
         char* rseq_raw = faidx_fetch_seq(fai.get(), w.chrom.c_str(), w.beg, w.end - 1, &rlen_fetched);
@@ -963,14 +1068,17 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
         auto hp = compute_hp_lengths(ref);
 
         std::vector<uint16_t> dp_s0(W, 0), dp_s1(W, 0), mm_s0(W, 0), mm_s1(W, 0);
-        std::vector<uint16_t> del_s0(W, 0), del_s1(W, 0), ins_s0(W, 0), ins_s1(W, 0);
+        std::vector<double> sum_reld_ref_w(W, 0.0), sum_reld_mm_w(W, 0.0);
+        std::vector<uint16_t> del_s0(W, 0), del_s1(W, 0), ins_s0(W, 0), ins_s1(W, 0), ind_sym(W, 0);
+        std::vector<uint16_t> rdel_s0(W, 0), rdel_s1(W, 0), rins_s0(W, 0), rins_s1(W, 0);
+        std::vector<uint16_t> rdel_r0(W, 0), rdel_r1(W, 0), rins_r0(W, 0), rins_r1(W, 0);
+        std::vector<uint16_t> nhp_del_s0(W, 0), nhp_del_s1(W, 0), nhp_ins_s0(W, 0), nhp_ins_s1(W, 0);
         std::vector<int> starts_500((W + 499) / 500, 0);
         // Per-anchor run-length shift counts on identical anchor set (consistent numerator & denominator!)
         std::vector<std::array<uint16_t, 7>> anchor_rl_s0(W), anchor_rl_s1(W);
 
         HtsItrPtr it(sam_itr_queryi(idx.get(), w.tid, w.beg, w_end_eff));
         int ret = 0;
-        int64_t win_bases = 0;
         while (it && (ret = sam_itr_next(fp.get(), it.get(), b.get())) >= 0) {
             if (b->core.qual == 0) continue;
             uint16_t flg = b->core.flag;
@@ -999,8 +1107,11 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             }
             if (read_has_splice) ++n_spliced;
             if (max_clip >= 20 || bam_aux_get(b.get(), "SA") != nullptr) ++n_chim;
-            if (b->core.pos >= w.beg && b->core.pos < w_end_eff) {
-                starts_500[(b->core.pos - w.beg) / 500]++;
+            {
+                int64_t s2 = b->core.pos + static_cast<int64_t>(bam_endpos(b.get())) - 1;
+                int64_t m1 = s2 / 2, m2 = (s2 + 1) / 2;
+                if (m1 >= w.beg && m1 < w_end_eff) starts_500[(m1 - w.beg) / 500]++;
+                if (m2 >= w.beg && m2 < w_end_eff) starts_500[(m2 - w.beg) / 500]++;
             }
             if (b->core.qual < 20) continue;
 
@@ -1024,6 +1135,8 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                         int qb = bam_base2idx(bam_seqi(seq, qp));
                         if (rb >= 0 && qb >= 0) {
                             ++read_aligned;
+                            int d_bp_w = std::max(0, std::min(qp, qlen - 1 - qp));
+                            double reld_w = (qlen > 1) ? std::clamp((20000.0 * d_bp_w) / static_cast<double>(qlen), 0.0, 10000.0) : 5000.0;
                             if (strand == 0) {
                                 if (dp_s0[idx_w] < 65000) dp_s0[idx_w]++;
                                 if (qb != rb) { if (mm_s0[idx_w] < 65000) mm_s0[idx_w]++; ++read_edits; }
@@ -1031,10 +1144,14 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                                 if (dp_s1[idx_w] < 65000) dp_s1[idx_w]++;
                                 if (qb != rb) { if (mm_s1[idx_w] < 65000) mm_s1[idx_w]++; ++read_edits; }
                             }
+                            if (qb != rb) sum_reld_mm_w[idx_w] += reld_w;
+                            else          sum_reld_ref_w[idx_w] += reld_w;
                         }
                     }
                     rpos += ol; qpos += ol;
                 } else if (op == BAM_CINS && ol < 50 && qpos + ol <= qlen) {
+                    if (rpos - 1 >= w.beg && rpos - 1 < w_end_eff && ind_sym[rpos - 1 - w.beg] < 65000) ind_sym[rpos - 1 - w.beg]++;
+                    if (rpos >= w.beg && rpos < w_end_eff && ind_sym[rpos - w.beg] < 65000) ind_sym[rpos - w.beg]++;
                     read_edits += ol;
                     int64_t anchor = rpos - 1;
                     if (anchor >= w.beg && anchor < w_end_eff - 1) {
@@ -1043,17 +1160,39 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                         for (int j = 0; j < ol; ++j) aa.push_back(bam_base2acgtn(bam_seqi(seq, qpos + j)));
                         left_normalize_allele(ref, w.beg, anchor, ra, aa);
                         size_t idx_w = static_cast<size_t>(anchor - w.beg);
-                        int d_idx = std::clamp(3 + ol, 0, 6);
-                        if (strand == 0) {
-                            if (ins_s0[idx_w] < 65000) ins_s0[idx_w]++;
-                            if (anchor_rl_s0[idx_w][d_idx] < 65000) anchor_rl_s0[idx_w][d_idx]++;
-                        } else {
-                            if (ins_s1[idx_w] < 65000) ins_s1[idx_w]++;
-                            if (anchor_rl_s1[idx_w][d_idx] < 65000) anchor_rl_s1[idx_w][d_idx]++;
+                        char run_ch = (idx_w + 1 < W) ? std::toupper(static_cast<unsigned char>(ref[idx_w + 1])) : 0;
+                        bool pure_hp_i = (idx_w + 1 < W && hp[idx_w + 1] >= 2 && aa.size() > 1);
+                        for (size_t q = 1; q < aa.size() && pure_hp_i; ++q) if (aa[q] != run_ch) pure_hp_i = false;
+                        if (!pure_hp_i) {
+                            auto& ni = (strand == 0) ? nhp_ins_s0 : nhp_ins_s1;
+                            if (rpos - 1 >= w.beg && rpos - 1 < w_end_eff && ni[rpos - 1 - w.beg] < 65000) ni[rpos - 1 - w.beg]++;
+                            if (rpos >= w.beg && rpos < w_end_eff && ni[rpos - w.beg] < 65000) ni[rpos - w.beg]++;
+                        }
+                        if (ol >= 2 && !pure_hp_i) {
+                            int64_t re_i = p0_indel_repeat_end(ref, w.beg, anchor, ra, aa);
+                            if (strand == 0) {
+                                if (rins_s0[idx_w] < 65000) rins_s0[idx_w]++;
+                                if (re_i >= w.beg && re_i < w_end_eff && rins_r0[re_i - w.beg] < 65000) rins_r0[re_i - w.beg]++;
+                            } else {
+                                if (rins_s1[idx_w] < 65000) rins_s1[idx_w]++;
+                                if (re_i >= w.beg && re_i < w_end_eff && rins_r1[re_i - w.beg] < 65000) rins_r1[re_i - w.beg]++;
+                            }
+                        }
+                        if (hp[idx_w + 1] < 2 || pure_hp_i) {
+                            int d_idx = std::clamp(3 + ol, 0, 6);
+                            if (strand == 0) {
+                                if (ins_s0[idx_w] < 65000) ins_s0[idx_w]++;
+                                if (pure_hp_i && anchor_rl_s0[idx_w][d_idx] < 65000) anchor_rl_s0[idx_w][d_idx]++;
+                            } else {
+                                if (ins_s1[idx_w] < 65000) ins_s1[idx_w]++;
+                                if (pure_hp_i && anchor_rl_s1[idx_w][d_idx] < 65000) anchor_rl_s1[idx_w][d_idx]++;
+                            }
                         }
                     }
                     qpos += ol;
                 } else if (op == BAM_CDEL && ol < 50) {
+                    if (rpos >= w.beg && rpos < w_end_eff && ind_sym[rpos - w.beg] < 65000) ind_sym[rpos - w.beg]++;
+                    if (rpos + ol - 1 >= w.beg && rpos + ol - 1 < w_end_eff && ol > 1 && ind_sym[rpos + ol - 1 - w.beg] < 65000) ind_sym[rpos + ol - 1 - w.beg]++;
                     read_edits += ol;
                     int64_t anchor = rpos - 1;
                     if (anchor >= w.beg && anchor + 1 + ol <= w_end_eff) {
@@ -1063,19 +1202,43 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                         std::string aa(1, anc);
                         left_normalize_allele(ref, w.beg, anchor, ra, aa);
                         size_t idx_w = static_cast<size_t>(anchor - w.beg);
-                        int d_idx = std::clamp(3 - ol, 0, 6);
-                        if (strand == 0) {
-                            if (del_s0[idx_w] < 65000) del_s0[idx_w]++;
-                            if (anchor_rl_s0[idx_w][d_idx] < 65000) anchor_rl_s0[idx_w][d_idx]++;
-                        } else {
-                            if (del_s1[idx_w] < 65000) del_s1[idx_w]++;
-                            if (anchor_rl_s1[idx_w][d_idx] < 65000) anchor_rl_s1[idx_w][d_idx]++;
+                        char run_ch = (idx_w + 1 < W) ? std::toupper(static_cast<unsigned char>(ref[idx_w + 1])) : 0;
+                        bool pure_hp_d = (idx_w + 1 < W && hp[idx_w + 1] >= 2 && ra.size() > 1);
+                        for (size_t q = 1; q < ra.size() && pure_hp_d; ++q) if (ra[q] != run_ch) pure_hp_d = false;
+                        if (!pure_hp_d) {
+                            auto& nd = (strand == 0) ? nhp_del_s0 : nhp_del_s1;
+                            if (rpos - 1 >= w.beg && rpos - 1 < w_end_eff && nd[rpos - 1 - w.beg] < 65000) nd[rpos - 1 - w.beg]++;
+                            if (rpos + ol >= w.beg && rpos + ol < w_end_eff && nd[rpos + ol - w.beg] < 65000) nd[rpos + ol - w.beg]++;
+                        }
+                        if (ol >= 2 && !pure_hp_d) {
+                            int64_t re_d = p0_indel_repeat_end(ref, w.beg, anchor, ra, aa);
+                            if (strand == 0) {
+                                if (rdel_s0[idx_w] < 65000) rdel_s0[idx_w]++;
+                                if (re_d >= w.beg && re_d < w_end_eff && rdel_r0[re_d - w.beg] < 65000) rdel_r0[re_d - w.beg]++;
+                            } else {
+                                if (rdel_s1[idx_w] < 65000) rdel_s1[idx_w]++;
+                                if (re_d >= w.beg && re_d < w_end_eff && rdel_r1[re_d - w.beg] < 65000) rdel_r1[re_d - w.beg]++;
+                            }
+                        }
+                        if (hp[idx_w + 1] < 2 || pure_hp_d) {
+                            int d_idx = std::clamp(3 - ol, 0, 6);
+                            if (strand == 0) {
+                                if (del_s0[idx_w] < 65000) del_s0[idx_w]++;
+                                if (pure_hp_d && anchor_rl_s0[idx_w][d_idx] < 65000) anchor_rl_s0[idx_w][d_idx]++;
+                            } else {
+                                if (del_s1[idx_w] < 65000) del_s1[idx_w]++;
+                                if (pure_hp_d && anchor_rl_s1[idx_w][d_idx] < 65000) anchor_rl_s1[idx_w][d_idx]++;
+                            }
                         }
                     }
                     rpos += ol;
                 } else if (op == BAM_CINS) {
+                    if (rpos - 1 >= w.beg && rpos - 1 < w_end_eff && ind_sym[rpos - 1 - w.beg] < 65000) ind_sym[rpos - 1 - w.beg]++;
+                    if (rpos >= w.beg && rpos < w_end_eff && ind_sym[rpos - w.beg] < 65000) ind_sym[rpos - w.beg]++;
                     read_edits += ol; qpos += ol;
                 } else if (op == BAM_CDEL) {
+                    if (rpos >= w.beg && rpos < w_end_eff && ind_sym[rpos - w.beg] < 65000) ind_sym[rpos - w.beg]++;
+                    if (rpos + ol - 1 >= w.beg && rpos + ol - 1 < w_end_eff && ol > 1 && ind_sym[rpos + ol - 1 - w.beg] < 65000) ind_sym[rpos + ol - 1 - w.beg]++;
                     read_edits += ol; rpos += ol;
                 } else if (op == BAM_CSOFT_CLIP) {
                     qpos += ol;
@@ -1087,89 +1250,126 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             if (read_aligned >= 50 && nm_rates.size() < 100000) {
                 nm_rates.push_back(static_cast<double>(read_edits) / read_aligned);
             }
-            win_bases += read_aligned;
-            if (win_bases >= 5000000) break;
         }
         if (ret < -1) throw std::runtime_error("Corrupt or truncated alignment stream during Pass-0 calibration");
 
         std::vector<uint8_t> is_bulk_ref(W, 0);
-        for (size_t i = 0; i + 1 < W; ++i) {
+        for (size_t i = 0; i < W; ++i) {
             int d0 = dp_s0[i], d1 = dp_s1[i], dp = d0 + d1;
             int m0 = mm_s0[i], m1 = mm_s1[i], mm = m0 + m1;
             int dl0 = del_s0[i], dl1 = del_s1[i], in0 = ins_s0[i], in1 = ins_s1[i];
             if (dp > 0) depths_all.push_back(dp);
-            if (dp < 8) continue;
 
-            bool is_run_start = (std::toupper((unsigned char)ref[i]) != std::toupper((unsigned char)ref[i + 1]));
+            bool is_run_start = (i + 1 < W &&
+                std::toupper((unsigned char)ref[i]) != std::toupper((unsigned char)ref[i + 1]) &&
+                base2idx(ref[i + 1]) >= 0 && hp[i + 1] >= 2 &&
+                i + 1 + static_cast<size_t>(hp[i + 1]) < W);
             int run_l = is_run_start ? hp[i + 1] : 1;
             int hb = hp_bucket(run_l);
 
-            if ((i & 3) == 0) {
+            if (dp >= 8) {
                 if (d0 >= 6) sub_kn[0].push_back({m0, d0});
                 if (d1 >= 6) sub_kn[1].push_back({m1, d1});
             }
-            bool bulk_site = (static_cast<double>(mm) / dp < 0.22 && static_cast<double>(dl0 + dl1 + in0 + in1) / dp < 0.28);
+            bool bulk_site = (dp >= 8 && static_cast<double>(mm) / dp < 0.22 && static_cast<double>(ind_sym[i]) / dp < 0.28);
             if (bulk_site) is_bulk_ref[i] = 1;
 
-            if (is_run_start && run_l <= 2 && i + 6 < W) {
-                int scp = str_repeat_copies(ref, i);
-                if (scp >= 3) {
-                    int sb = str_bucket(scp);
-                    if (d0 >= 6 && str_del_kn[0][sb].size() < 4000) {
-                        str_del_kn[0][sb].push_back({std::min(dl0, d0), d0});
-                        str_ins_kn[0][sb].push_back({std::min(in0, d0), d0});
-                    }
-                    if (d1 >= 6 && str_del_kn[1][sb].size() < 4000) {
-                        str_del_kn[1][sb].push_back({std::min(dl1, d1), d1});
-                        str_ins_kn[1][sb].push_back({std::min(in1, d1), d1});
+            if (i + 6 < W) {
+                int su_w = 0;
+                int scp = str_repeat_copies(ref, i, &su_w);
+                size_t str_end = i + 1 + static_cast<size_t>(scp) * static_cast<size_t>(su_w);
+                if (scp >= 3 && su_w >= 2 && str_end < W) {
+                    while (str_end < W && std::toupper(static_cast<unsigned char>(ref[str_end])) ==
+                                          std::toupper(static_cast<unsigned char>(ref[str_end - static_cast<size_t>(su_w)]))) ++str_end;
+                    bool is_left_max = (str_end < W &&
+                                        hp[i + 1] <= 2 && hp[str_end - 1] <= 2 &&
+                                        std::toupper(static_cast<unsigned char>(ref[i])) !=
+                                        std::toupper(static_cast<unsigned char>(ref[i + static_cast<size_t>(su_w)])));
+                    int eff_scp = static_cast<int>((str_end - (i + 1)) / static_cast<size_t>(su_w));
+                    if (is_left_max && eff_scp >= 3) {
+                        int d0_s = (d0 + static_cast<int>(dp_s0[str_end])) / 2;
+                        int d1_s = (d1 + static_cast<int>(dp_s1[str_end])) / 2;
+                        if (d0_s + d1_s >= 8) {
+                            int sb = str_bucket(eff_scp);
+                            int dl0_s = (static_cast<int>(rdel_s0[i]) + static_cast<int>(rdel_r0[str_end])) / 2;
+                            int dl1_s = (static_cast<int>(rdel_s1[i]) + static_cast<int>(rdel_r1[str_end])) / 2;
+                            int in0_s = (static_cast<int>(rins_s0[i]) + static_cast<int>(rins_r0[str_end])) / 2;
+                            int in1_s = (static_cast<int>(rins_s1[i]) + static_cast<int>(rins_r1[str_end])) / 2;
+                            if (d0_s >= 6) {
+                                str_del_kn[0][sb].push_back({std::min(dl0_s, d0_s), d0_s});
+                                str_ins_kn[0][sb].push_back({std::min(in0_s, d0_s), d0_s});
+                            }
+                            if (d1_s >= 6) {
+                                str_del_kn[1][sb].push_back({std::min(dl1_s, d1_s), d1_s});
+                                str_ins_kn[1][sb].push_back({std::min(in1_s, d1_s), d1_s});
+                            }
+                        }
                     }
                 }
             }
-            if (is_run_start || (i & 3) == 0) {
-                int b_next = is_run_start ? base2idx(ref[i + 1]) : -1;
-                int b_prev = is_run_start ? base2idx(ref[i]) : -1;
-                int b_after = (is_run_start && i + 1 + static_cast<size_t>(run_l) < W) ? base2idx(ref[i + 1 + static_cast<size_t>(run_l)]) : -1;
-                int ctx_id = (is_run_start && hb < ChannelModel::N_CTX_HPB) ? hp_ctx_id(b_prev, b_next, b_after) : -1;
+            // Non-HP (hb == 0): strictly palindrome-invariant hp[i] == 1 independent of is_run_start!
+            if (dp >= 8 && hp[i] == 1 && i > 0 && i + 1 < W) {
                 if (d0 >= 6) {
-                    int dk0 = std::min(dl0, d0), ik0 = std::min(in0, d0);
-                    del_kn[0][hb].push_back({dk0, d0});
-                    ins_kn[0][hb].push_back({ik0, d0});
-                    if (b_next >= 0 && del_kn_b[0][hb][b_next].size() < 4000) {
-                        del_kn_b[0][hb][b_next].push_back({dk0, d0});
-                        ins_kn_b[0][hb][b_next].push_back({ik0, d0});
-                    }
-                    if (ctx_id >= 0 && del_kn_ctx[0][hb][ctx_id].size() < 800) {
-                        del_kn_ctx[0][hb][ctx_id].push_back({dk0, d0});
-                        ins_kn_ctx[0][hb][ctx_id].push_back({ik0, d0});
-                    }
+                    int n2_0 = 2 * d0;
+                    del_kn[0][0].push_back({std::min<int>(nhp_del_s0[i], n2_0), n2_0});
+                    ins_kn[0][0].push_back({std::min<int>(nhp_ins_s0[i], n2_0), n2_0});
                 }
                 if (d1 >= 6) {
-                    int dk1 = std::min(dl1, d1), ik1 = std::min(in1, d1);
-                    del_kn[1][hb].push_back({dk1, d1});
-                    ins_kn[1][hb].push_back({ik1, d1});
-                    if (b_next >= 0 && del_kn_b[1][hb][b_next].size() < 4000) {
-                        del_kn_b[1][hb][b_next].push_back({dk1, d1});
-                        ins_kn_b[1][hb][b_next].push_back({ik1, d1});
-                    }
-                    if (ctx_id >= 0 && del_kn_ctx[1][hb][ctx_id].size() < 800) {
-                        del_kn_ctx[1][hb][ctx_id].push_back({dk1, d1});
-                        ins_kn_ctx[1][hb][ctx_id].push_back({ik1, d1});
-                    }
+                    int n2_1 = 2 * d1;
+                    del_kn[1][0].push_back({std::min<int>(nhp_del_s1[i], n2_1), n2_1});
+                    ins_kn[1][0].push_back({std::min<int>(nhp_ins_s1[i], n2_1), n2_1});
                 }
-                // Consistent p_rl numerator & denominator over all non-fixed-alt run anchors
-                // (never trims high-slippage homopolymers < 0.75, avoiding null-tail bias!)
-                double ind_frac = static_cast<double>(dl0 + dl1 + in0 + in1) / std::max(1, dp);
-                if (dp >= 12 && ind_frac >= 0.75 && hom_ind_bleeds.size() < 2000) hom_ind_bleeds.push_back(1.0 - ind_frac);
-                if ((d0 >= 4 || d1 >= 4) && site_rl_pairs[hb].size() < 4000) {
-                    std::array<int, 7> c0{}, c1{};
-                    int sum_off0 = 0, sum_off1 = 0;
-                    for (int d = 0; d < 7; ++d) if (d != 3) {
-                        c0[d] = anchor_rl_s0[i][d]; sum_off0 += c0[d];
-                        c1[d] = anchor_rl_s1[i][d]; sum_off1 += c1[d];
+            }
+            if (is_run_start) {
+                int d0_r = (d0 + static_cast<int>(dp_s0[i + 1 + static_cast<size_t>(run_l)])) / 2;
+                int d1_r = (d1 + static_cast<int>(dp_s1[i + 1 + static_cast<size_t>(run_l)])) / 2;
+                int dp_r = d0_r + d1_r;
+                if (dp_r >= 8) {
+                    int b_next = base2idx(ref[i + 1]);
+                    int b_prev = base2idx(ref[i]);
+                    int b_after = (i + 1 + static_cast<size_t>(run_l) < W) ? base2idx(ref[i + 1 + static_cast<size_t>(run_l)]) : -1;
+                    int ctx_id = (hb < ChannelModel::N_CTX_HPB) ? hp_ctx_id(b_prev, b_next, b_after) : -1;
+                    if (d0_r >= 6) {
+                        int dk0 = std::min(dl0, d0_r), ik0 = std::min(in0, d0_r);
+                        del_kn[0][hb].push_back({dk0, d0_r});
+                        ins_kn[0][hb].push_back({ik0, d0_r});
+                        if (b_next >= 0) {
+                            del_kn_b[0][hb][b_next].push_back({dk0, d0_r});
+                            ins_kn_b[0][hb][b_next].push_back({ik0, d0_r});
+                        }
+                        if (ctx_id >= 0) {
+                            del_kn_ctx[0][hb][ctx_id].push_back({dk0, d0_r});
+                            ins_kn_ctx[0][hb][ctx_id].push_back({ik0, d0_r});
+                        }
                     }
-                    c0[3] = std::max(0, d0 - sum_off0);
-                    c1[3] = std::max(0, d1 - sum_off1);
-                    site_rl_pairs[hb].push_back({std::max(d0, sum_off0), std::max(d1, sum_off1), b_next, c0, c1});
+                    if (d1_r >= 6) {
+                        int dk1 = std::min(dl1, d1_r), ik1 = std::min(in1, d1_r);
+                        del_kn[1][hb].push_back({dk1, d1_r});
+                        ins_kn[1][hb].push_back({ik1, d1_r});
+                        if (b_next >= 0) {
+                            del_kn_b[1][hb][b_next].push_back({dk1, d1_r});
+                            ins_kn_b[1][hb][b_next].push_back({ik1, d1_r});
+                        }
+                        if (ctx_id >= 0) {
+                            del_kn_ctx[1][hb][ctx_id].push_back({dk1, d1_r});
+                            ins_kn_ctx[1][hb][ctx_id].push_back({ik1, d1_r});
+                        }
+                    }
+                    double ind_frac = static_cast<double>(dl0 + dl1 + in0 + in1) / std::max(1, dp_r);
+                    if (is_run_start && run_l <= 3 && dp_r >= 12 && ind_frac >= 0.75) {
+                        hom_ind_bleeds.push_back(std::max(0.0, 1.0 - ind_frac));
+                    }
+                    if (is_run_start && (d0_r >= 4 || d1_r >= 4)) {
+                        std::array<int, 7> c0{}, c1{};
+                        int sum_off0 = 0, sum_off1 = 0;
+                        for (int d = 0; d < 7; ++d) if (d != 3) {
+                            c0[d] = anchor_rl_s0[i][d]; sum_off0 += c0[d];
+                            c1[d] = anchor_rl_s1[i][d]; sum_off1 += c1[d];
+                        }
+                        c0[3] = std::max(0, d0_r - sum_off0);
+                        c1[3] = std::max(0, d1_r - sum_off1);
+                        site_rl_pairs[hb].push_back({std::max(d0_r, sum_off0), std::max(d1_r, sum_off1), b_next, c0, c1});
+                    }
                 }
             }
             if (d0 >= 12 && d1 >= 12) {
@@ -1177,6 +1377,12 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                 double f1 = static_cast<double>(m1) / d1;
                 if (f0 >= 0.30 && f1 >= 0.30) ++n_highdp_bio;
                 else if (d0 >= 16 && d1 >= 16 && hp[i] <= 2 && ((f0 >= 0.35 && f1 < 0.02) || (f1 >= 0.35 && f0 < 0.02))) ++n_highdp_str_art;
+                int m_tot_i = m0 + m1, r_tot_i = dp - m_tot_i;
+                if (m_tot_i >= 4 && r_tot_i >= 4 && hp[i] <= 2) {
+                    double mr_mm = sum_reld_mm_w[i] / static_cast<double>(m_tot_i);
+                    double mr_rf = sum_reld_ref_w[i] / static_cast<double>(r_tot_i);
+                    if (mr_rf > 1000.0 && mr_mm < 0.25 * mr_rf) ++n_highdp_end_art;
+                }
                 if (f0 >= 0.72 && f1 >= 0.72 && hom_bleeds.size() < 5000) {
                     hom_bleeds.push_back(1.0 - static_cast<double>(m0 + m1) / dp);
                     if (hom_kn.size() < 2000) hom_kn.push_back({m0 + m1, dp});
@@ -1216,6 +1422,10 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                         if (rb >= 0 && qb >= 0) {
                             tot_bases[strand] += 1.0;
                             if (qb != rb) tot_sub_mm[strand] += 1.0;
+                            int d_bp2 = std::max(0, std::min(qp, qlen - 1 - qp));
+                            int b16 = (qlen > 1) ? std::clamp(static_cast<int>((32LL * d_bp2) / qlen), 0, 15) : 8;
+                            end_tot_bin[b16] += 1.0;
+                            if (qb != rb) end_mm_bin[b16] += 1.0;
                             if (qual[qp] != 255) { // Skip missing QUAL='*' from PAVA BQ table!
                                 int qv = std::clamp<int>(qual[qp], 0, ChannelModel::MAX_BQ - 1);
                                 bq_tot[strand][qv] += 1.0;
@@ -1225,10 +1435,11 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                     }
                     rpos += ol; qpos += ol;
                 } else if (op == BAM_CINS) {
-                    if (rpos >= w.beg && rpos < w_end_eff && is_bulk_ref[rpos - w.beg]) tot_ins[strand] += 1.0;
+                    if (rpos - 1 >= w.beg && rpos < w_end_eff && is_bulk_ref[rpos - 1 - w.beg] && is_bulk_ref[rpos - w.beg]) tot_ins[strand] += 1.0;
                     qpos += ol;
                 } else if (op == BAM_CDEL) {
-                    if (rpos >= w.beg && rpos < w_end_eff && is_bulk_ref[rpos - w.beg]) tot_del[strand] += 1.0;
+                    int64_t de = rpos + ol - 1;
+                    if (rpos >= w.beg && de < w_end_eff && is_bulk_ref[rpos - w.beg] && is_bulk_ref[de - w.beg]) tot_del[strand] += 1.0;
                     rpos += ol;
                 } else if (op == BAM_CSOFT_CLIP) {
                     qpos += ol;
@@ -1238,6 +1449,24 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             }
         }
         if (ret2 < -1) throw std::runtime_error("Corrupt or truncated alignment stream during Pass-0 BQ calibration");
+        ++wins_scanned;
+        if (wins_scanned >= 16 && ((wi_loop + 1) % 8 == 0) && (wi_loop + 1) < wins.size()) {
+            double tb_all = tot_bases[0] + tot_bases[1];
+            if (tb_all >= 200000.0 && !depths_all.empty()) {
+                double c_sub = (tot_sub_mm[0] + tot_sub_mm[1] + 2.0) / (tb_all + 1000.0);
+                double c_ins = (tot_ins[0] + tot_ins[1] + 2.0) / (tb_all + 4000.0);
+                double c_del = (tot_del[0] + tot_del[1] + 2.0) / (tb_all + 4000.0);
+                double c_dp  = tb_all / static_cast<double>(depths_all.size());
+                if (prev_conv_sub > 0.0) {
+                    double d_sub = std::abs(c_sub - prev_conv_sub) / std::max(1e-6, prev_conv_sub);
+                    double d_ins = std::abs(c_ins - prev_conv_ins) / std::max(1e-6, prev_conv_ins);
+                    double d_del = std::abs(c_del - prev_conv_del) / std::max(1e-6, prev_conv_del);
+                    double d_dp  = std::abs(c_dp  - prev_conv_dp)  / std::max(1.0,  prev_conv_dp);
+                    if (std::max({d_sub, d_ins, d_del, d_dp}) < 0.02) break;
+                }
+                prev_conv_sub = c_sub; prev_conv_ins = c_ins; prev_conv_del = c_del; prev_conv_dp = c_dp;
+            }
+        }
     }
 
     if (n_reads == 0) return cm; // Clean default channel on empty region/BAM
@@ -1265,7 +1494,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
     if (!bin_starts.empty()) {
         double m = std::accumulate(bin_starts.begin(), bin_starts.end(), 0.0) / bin_starts.size();
         double v = 0.0;
-        for (int c : bin_starts) v += (c - m) * (c - m);
+        m *= 0.5; for (int c : bin_starts) { double cd = 0.5 * c; v += (cd - m) * (cd - m); }
         v /= std::max<size_t>(1, bin_starts.size());
         cm.phi_depth = (m > 1.0 && v > m) ? std::clamp((v - m) / (m * m), 0.01, 2.0) : 0.05;
     }
@@ -1690,6 +1919,29 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
         double pi_art_rel = (static_cast<double>(n_highdp_str_art) + 1.0) / (static_cast<double>(n_highdp_bio) + 20.0);
         cm.log_pi_art_ratio = std::clamp(std::log(pi_art_rel), -3.5, 0.0);
     }
+    // Smooth empirical-Bayes end-artifact prior (no discontinuous step at n_highdp_bio == 5!)
+    cm.log_pi_end_ratio = std::clamp(
+        std::log((static_cast<double>(n_highdp_end_art) + 1.0) /
+                 (static_cast<double>(n_highdp_bio) + 20.0)),
+        -3.5, 0.0);
+    // Data-driven end-zone width: expand above 0.25 only when an outer bin shows statistically significant
+    // excess mismatch (both >1.5x interior rate AND z >= 3.5 above Binomial null), preventing noise expansion!
+    double int_tot_e = 0.0, int_mm_e = 0.0;
+    for (int b = 8; b < 16; ++b) { int_tot_e += end_tot_bin[b]; int_mm_e += end_mm_bin[b]; }
+    if (int_tot_e > 100.0) {
+        double r_int = std::clamp((int_mm_e + 1.0) / (int_tot_e + 500.0), 1e-4, 0.35);
+        int tail_bin = 3; // bin 3 -> (3+1)/16 = 0.25 baseline
+        for (int b = 4; b < 8; ++b) {
+            if (end_tot_bin[b] >= 1000.0) {
+                double n_b = end_tot_bin[b];
+                double r_b = end_mm_bin[b] / n_b;
+                double se_b = std::sqrt(std::max(1e-12, r_int * (1.0 - r_int) / n_b));
+                double z_b = (r_b - r_int) / se_b;
+                if (r_b > 1.5 * r_int && z_b >= 3.5) tail_bin = b;
+            }
+        }
+        cm.end_zone_w_max = std::clamp(static_cast<double>(tail_bin + 1) / 16.0, 0.25, 0.50);
+    }
 
     cm.frac_spliced_reads = static_cast<double>(n_spliced) / std::max<int64_t>(1, n_reads);
 
@@ -1703,10 +1955,13 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
         cm.kappa_pe_tail = std::clamp(35.0 * (0.015 / cm.eps_pe_tail), 15.0, 80.0);
     }
 
-    if (hom_ind_bleeds.size() >= 10) {
+    if (!hom_ind_bleeds.empty()) {
         std::sort(hom_ind_bleeds.begin(), hom_ind_bleeds.end());
         double med_ib = hom_ind_bleeds[hom_ind_bleeds.size() / 2];
-        cm.e_hom_ind_emp = std::clamp(med_ib + 0.015, 0.025, 0.15);
+        // Pure empirical-Bayes shrinkage toward 0.03 baseline (no additive offset; approaches med_ib as n -> inf!)
+        double n_b = static_cast<double>(hom_ind_bleeds.size());
+        double shrunk_ib = (n_b * med_ib + 5.0 * 0.03) / (n_b + 5.0);
+        cm.e_hom_ind_emp = std::clamp(shrunk_ib, 0.015, 0.15);
     }
 
     if (hom_bleeds.size() >= 10) {

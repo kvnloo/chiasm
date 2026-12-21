@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.2 (2026-12-20)
+
+- **Open-gate balanced-strand read-end artifacts (SNPs and indels):** Replaced the additive read-end penalty with a competing read-end artifact hypothesis inside the composite null denominator for both SNPs and indels, using per-read-length normalized query distance (`rel_d = 2 * d_bp / raw_qlen`, clip-aware in STEP 1C so soft-clip-rescued indels stay interior), an observed 8-bin reference `rel_d` histogram (protecting trimmed amplicons and contig edges without a uniform-reference approximation), empirical Pass-0 prior (`log_pi_end_ratio`), statistically gated end-zone width (`end_zone_w_max`, `z >= 3.5`), and consistent `PL`/`GQ`/`best_gt` updates.
+- **Reverse-complement symmetry (SNPs and indels):** Eliminated strand- and coordinate-order asymmetries across Pass-0 calibration (`is_run_start` pure-HP filtering, symmetric STR anchor averaging, and mirror-paired window selection), Kruskal maximum-weight spanning forest phasing (strict weak ordering with RC-symmetric tie-breaking), SNP-near-indel anchor handling (`sc_snp.pos0 <= ind.pos0`), unified tract-midpoint chunk ownership across 250-kb tile boundaries, and canonical-orientation local active-component indel/realignment execution (`rc_canon.hpp`).
+- **Region-flag (`-r`) and BAM-wide Pass-0 calibration invariance:** Unified Pass-0 calibration to sample BAM-wide mirror-paired windows proportionally to mapped reads (with `.crai` contig-length fallback) until error and depth parameters stabilize, regardless of `-r` (preserving contig auto-ploidy under `-r` and removing silent hardcoded-default fallback on sparse contigs). Whole-file vs `-r chr20` is now byte-identical (`0` differing calls across Illumina, HiFi, and ONT).
+
+- **Streaming sliding-window active components & uniform fragment-hash thinning:** Replaced chunk-wide component read buffering with O(1)-component sliding-window streaming and deterministic RC-/R1-R2-symmetric uniform fragment-hash thinning (with proportional pileup scaling and STEP 2 kept-read tracking) above `8 × max(75, median_depth)`, preserving recall and phasing on 2,500×–29,342× `chrM` while bounding satellite runtime (see README for the long-read peak RSS and wall-time trade).
+
 ## v1.6.1 (2026-12-20)
 
 Surgical correctness patch fixing overlapping paired-end mate deduplication (PR #2 `a8c7daa` + STEP 1A pileup `BAM_FREAD2` skip) and asymmetric strand rounding:

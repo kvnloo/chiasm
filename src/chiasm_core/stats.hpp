@@ -344,6 +344,130 @@ inline MultiallelicPL compute_multiallelic_pl(
     return res;
 }
 
+
+// Integrated Two-Zone Read-End Artifact Log Bayes Factor:
+//   log [ P(D_pos, D_cnt | H_end_art) / P(D_pos, D_cnt | H_bio) ]
+// Marginalizes uniformly over unknown read-end zone width w in (0, w_max] (scale-invariant per-read
+// relative distance rel_d = 2*d_bp/read_len in [0, 10000], where w_max comes from Pass-0's empirical
+// excess-mismatch read-end tail >= 0.25). Zero k<4 floor (acts smoothly for all k >= 1).
+// Under H_end_art(w): end zone (rel_d <= w) has free artifact rate Beta(1,1); interior has Binomial error e_use.
+// Under H_bio:        end and interior zones share the same genotype / VAF (same Binomial family).
+inline double read_end_zone_log_art_over_bio(
+    const std::vector<int>& alt_d_raw,
+    int m_ref,
+    const std::array<uint32_t, 8>& ref_d_bin8,
+    double e_avg, double kappa_avg,
+    int best_gt, double e_hom, double het_ref_bias,
+    double k_het_in, double k_hom_in,
+    double w_max_frac = 0.25,
+    int n_quad = 8
+) {
+    int k = static_cast<int>(alt_d_raw.size());
+    if (k < 1 || m_ref < 1) return -1e30;
+
+    double e_use = std::clamp(e_avg, 1e-5, 0.35);
+    double kap_use = std::clamp(kappa_avg, 2.0, 500.0);
+    double p_het = std::clamp(0.5 - het_ref_bias, 0.25, 0.75);
+    double k_het = std::clamp(k_het_in, 15.0, 250.0);
+    double p_hom = std::clamp(1.0 - std::clamp(e_hom, 0.015, 0.35), 0.65, 0.992);
+    double k_hom = std::clamp(std::min(kap_use, std::clamp(k_hom_in, 12.0, 150.0)), 12.0, 150.0);
+    double w_cap = std::clamp(w_max_frac, 0.05, 0.50);
+    int M = std::clamp(n_quad, 2, 32);
+
+    // Exact discrete bin-aligned marginalization over outer end-zone bins [0, (q+1)*625) up to w_cap (in 1/16 steps):
+    // BOTH ke (alt) and me (ref) are exact observed counts on identical half-open intervals [0, w_q) — ZERO interpolation
+    // and ZERO uniform-ref approximation, so trimmed amplicons and contig edges never hallucinate interior ref reads!
+    int M_bins = std::clamp(static_cast<int>(std::llround(w_cap * 16.0)), 1, 8);
+    (void)M;
+    M = M_bins;
+    int cum_ref = 0;
+    double vals[32];
+    double mx = -1e300;
+    for (int q = 0; q < M; ++q) {
+        int w_hi = (q + 1) * 625;
+        int ke = 0;
+        for (int d : alt_d_raw) if (d < w_hi) ++ke;
+        int ki = k - ke;
+        cum_ref += static_cast<int>(ref_d_bin8[q]);
+        int me = std::clamp(cum_ref, 0, m_ref);
+        int mi = m_ref - me;
+        int ne = ke + me, ni = ki + mi;
+        if (ne <= 0 || ni <= 0 || static_cast<int64_t>(ke) * ni <= static_cast<int64_t>(ki) * ne) {
+            vals[q] = -1e30;
+            continue;
+        }
+        double ll_int_e = (std::lgamma(ni + 1.0) - std::lgamma(ki + 1.0) - std::lgamma(ni - ki + 1.0))
+                        + ki * std::log(e_use) + (ni - ki) * std::log(1.0 - e_use);
+        double ll_art = log_betabinom(ke, ne, 1.0, 1.0) + ll_int_e;
+
+        double ll_shared = (std::lgamma(ne + 1.0) - std::lgamma(ke + 1.0) - std::lgamma(ne - ke + 1.0))
+                         + (std::lgamma(ni + 1.0) - std::lgamma(ki + 1.0) - std::lgamma(ni - ki + 1.0))
+                         + std::lgamma(k + 1.0) + std::lgamma(ne + ni - k + 1.0) - std::lgamma(ne + ni + 2.0);
+        double ll_bio = ll_shared;
+        if (best_gt == 2) {
+            double ll_hom = log_betabinom(ke, ne, p_hom * k_hom, (1.0 - p_hom) * k_hom)
+                          + log_betabinom(ki, ni, p_hom * k_hom, (1.0 - p_hom) * k_hom);
+            if (ll_hom > ll_bio) ll_bio = ll_hom;
+        } else if (best_gt == 1) {
+            double ll_het = log_betabinom(ke, ne, p_het * k_het, (1.0 - p_het) * k_het)
+                          + log_betabinom(ki, ni, p_het * k_het, (1.0 - p_het) * k_het);
+            if (ll_het > ll_bio) ll_bio = ll_het;
+        }
+        vals[q] = ll_art - ll_bio;
+        if (vals[q] > mx) mx = vals[q];
+    }
+    if (mx <= -1e25) return -1e30;
+    double acc = 0.0;
+    for (int q = 0; q < M; ++q) if (vals[q] > -1e25) acc += std::exp(vals[q] - mx);
+    return mx + std::log(acc / static_cast<double>(M));
+}
+
+// Fold H_end_art smoothly into the exact composite null mixture (third competing hypothesis alongside H_00 & H_str_art)
+// and refresh PL/GQ consistently so PL[best_gt] == 0 and GQ <= floor(QUAL) hold identically.
+inline void apply_composite_end_art(
+    AlleleScore& sc,
+    double log_end_over_bio,
+    double log_pi_end_ratio,
+    double log_prior_ref_over_bio,
+    int ploidy
+) {
+    if (!(log_end_over_bio > -1e20)) return;
+    double log_bio_over_end_prior = -log_end_over_bio - log_pi_end_ratio + log_prior_ref_over_bio;
+    double cur_bf = sc.log_bf_net - sc.log_paralog_pen;
+    double new_bf = -log_sum_exp(-cur_bf, -log_bio_over_end_prior);
+    double drop = cur_bf - new_bf;
+    if (drop <= 1e-12) return;
+    sc.log_end_pen -= drop;
+    sc.log_bf_net = new_bf + sc.log_paralog_pen;
+
+    double cur_dip = sc.log_bf_dip_net - sc.log_paralog_pen;
+    double new_dip = -log_sum_exp(-cur_dip, -log_bio_over_end_prior);
+    sc.log_bf_dip_net = new_dip + sc.log_paralog_pen;
+
+    sc.g_raw[0] += drop;
+    sc.g_dip_raw[0] += (cur_dip - new_dip);
+    double g0 = sc.g_raw[0], g1 = sc.g_raw[1], g2 = sc.g_raw[2];
+    double gmax = std::max({g0, g1, g2});
+    auto to_pl = [&](double g) {
+        double raw = std::clamp(-10.0 * (g - gmax) / std::log(10.0), 0.0, 999.0);
+        return static_cast<int>(std::llround(raw));
+    };
+    sc.pl = {to_pl(g0), to_pl(g1), to_pl(g2)};
+    if (ploidy == 1) {
+        sc.best_gt = (g2 > g0) ? 2 : 0;
+    } else {
+        if (g0 >= g1 && g0 >= g2) sc.best_gt = 0;
+        else sc.best_gt = (g2 > g1) ? 2 : 1;
+    }
+    if (ploidy == 1) {
+        sc.gq = std::clamp(std::max(sc.pl[0], sc.pl[2]), 0, 99);
+    } else {
+        std::array<int, 3> sorted_pl = sc.pl;
+        std::sort(sorted_pl.begin(), sorted_pl.end());
+        sc.gq = std::clamp(sorted_pl[1], 0, 99);
+    }
+}
+
 // Unified Strand-Factored Beta-Binomial + Cavity + Smooth Composite Artifact Scorer
 inline AlleleScore score_biallelic_locus(
     int k0, int n0, int k1, int n1,
@@ -540,8 +664,8 @@ inline AlleleScore score_biallelic_locus(
         double log_bio_over_str_prior = best_ll_bio - (sc.ll_str_art + log_pi_art_ratio);
         log_bf_comp = -log_sum_exp(-raw_bf, -(log_bio_over_str_prior + log_prior_ref_over_bio));
     }
-    double z_ex = std::max(0.0, z_end_raw - 2.0);
-    sc.log_end_pen = (log_end_bf > 0.0) ? -log_end_bf : (-0.5 * z_ex * z_ex);
+    (void)z_end_raw;
+    sc.log_end_pen = (log_end_bf > 0.0) ? -log_end_bf : 0.0;
     sc.log_paralog_pen = std::min(0.0, log_paralog_pen);
     sc.log_bf_net = log_bf_comp + sc.log_end_pen + sc.log_paralog_pen;
     double log_bf_dip_comp = sc.log_bf_dip;

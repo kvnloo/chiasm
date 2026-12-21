@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <numeric>
 #include <vector>
 #include "stats.hpp"
 
@@ -67,51 +68,86 @@ inline CavityResult run_cavity_bp(
     };
     std::vector<Comp> comps;
 
+    // Order-independent Maximum-Weight Spanning Forest (Kruskal) over all pairwise anchor-het
+    // phasing couplings |w(u,v)| >= 3.5: completely invariant under locus index reversal (RC)!
+    struct AncEdge { uint32_t u, v; double w; };
+    std::vector<AncEdge> anc_edges;
+    for (uint32_t u = 0; u < n_loci; ++u) {
+        if (!is_anchor_het[u]) continue;
+        std::map<uint32_t, double> coup;
+        for (uint32_t eu : locus_adj[u]) {
+            uint32_t r = obs[eu].read_idx;
+            double lu = obs[eu].llr;
+            if (std::abs(lu) < 1.0) continue;
+            for (uint32_t ev : read_adj[r]) {
+                uint32_t v = obs[ev].locus_idx;
+                if (v <= u || !is_anchor_het[v]) continue;
+                double lv = obs[ev].llr;
+                if (std::abs(lv) < 1.0) continue;
+                double sgn = ((lu > 0) == (lv > 0)) ? 1.0 : -1.0;
+                coup[v] += sgn * std::min(std::abs(lu), std::abs(lv));
+            }
+        }
+        for (const auto& kv : coup) {
+            if (std::abs(kv.second) >= 3.5) anc_edges.push_back({u, kv.first, kv.second});
+        }
+    }
+    // Precompute locus degrees for exact RC-symmetric tie-breaking (strict weak ordering guaranteed!)
+    std::vector<uint32_t> anc_deg(n_loci, 0);
+    for (const auto& e : anc_edges) { anc_deg[e.u]++; anc_deg[e.v]++; }
+    std::sort(anc_edges.begin(), anc_edges.end(), [&](const AncEdge& a, const AncEdge& b) {
+        int64_t qa = std::llround(std::abs(a.w) * 1e6);
+        int64_t qb = std::llround(std::abs(b.w) * 1e6);
+        if (qa != qb) return qa > qb;
+        int64_t sa = std::llround(a.w * 1e6);
+        int64_t sb = std::llround(b.w * 1e6);
+        if (sa != sb) return sa > sb;
+        int64_t da = std::abs(locus_pos[a.v] - locus_pos[a.u]);
+        int64_t db = std::abs(locus_pos[b.v] - locus_pos[b.u]);
+        if (da != db) return da < db;
+        uint32_t a_lo = std::min(anc_deg[a.u], anc_deg[a.v]), a_hi = std::max(anc_deg[a.u], anc_deg[a.v]);
+        uint32_t b_lo = std::min(anc_deg[b.u], anc_deg[b.v]), b_hi = std::max(anc_deg[b.u], anc_deg[b.v]);
+        if (a_hi != b_hi) return a_hi > b_hi;
+        return a_lo > b_lo;
+    });
+    std::vector<uint32_t> dsu_p(n_loci);
+    std::iota(dsu_p.begin(), dsu_p.end(), 0);
+    auto dsu_find = [&](uint32_t x) {
+        while (dsu_p[x] != x) { dsu_p[x] = dsu_p[dsu_p[x]]; x = dsu_p[x]; }
+        return x;
+    };
+    std::vector<std::vector<std::pair<uint32_t, double>>> mst_adj(n_loci);
+    for (const auto& e : anc_edges) {
+        uint32_t ru = dsu_find(e.u), rv = dsu_find(e.v);
+        if (ru != rv) {
+            dsu_p[ru] = rv;
+            mst_adj[e.u].push_back({e.v, e.w});
+            mst_adj[e.v].push_back({e.u, e.w});
+        }
+    }
     for (uint32_t b0 = 0; b0 < n_loci; ++b0) {
-        if (!is_anchor_het[b0] || visited[b0]) continue;
+        if (!is_anchor_het[b0] || visited[b0] || mst_adj[b0].empty()) continue;
         int64_t block_ps = locus_pos[b0] + 1;
         std::vector<uint32_t> q;
         q.push_back(b0);
         visited[b0] = 1;
         phi_init[b0] = 1.0;
         ps_block[b0] = block_ps;
-
-        size_t head = 0;
-        while (head < q.size()) {
-            uint32_t u = q[head++];
-            std::map<uint32_t, double> coup;
-            for (uint32_t eu : locus_adj[u]) {
-                uint32_t r = obs[eu].read_idx;
-                double lu = obs[eu].llr;
-                if (std::abs(lu) < 1.0) continue;
-                for (uint32_t ev : read_adj[r]) {
-                    uint32_t v = obs[ev].locus_idx;
-                    if (v == u || !is_anchor_het[v] || visited[v]) continue;
-                    double lv = obs[ev].llr;
-                    if (std::abs(lv) < 1.0) continue;
-                    double sgn = ((lu > 0) == (lv > 0)) ? 1.0 : -1.0;
-                    coup[v] += sgn * std::min(std::abs(lu), std::abs(lv));
-                }
-            }
-            for (const auto& kv : coup) {
-                uint32_t v = kv.first;
-                double w = kv.second;
-                if (std::abs(w) >= 3.5) {
+        for (size_t head = 0; head < q.size(); ++head) {
+            uint32_t u = q[head];
+            for (const auto& nb : mst_adj[u]) {
+                uint32_t v = nb.first;
+                if (!visited[v]) {
                     visited[v] = 1;
-                    phi_init[v] = (w > 0) ? phi_init[u] : -phi_init[u];
+                    phi_init[v] = (nb.second > 0.0) ? phi_init[u] : -phi_init[u];
                     ps_block[v] = block_ps;
                     q.push_back(v);
                 }
             }
         }
-        if (q.size() <= 1) {
-            ps_block[b0] = -1;
-            phi_init[b0] = 0.0;
-        } else {
-            int32_t cid = static_cast<int32_t>(comps.size());
-            for (uint32_t u : q) comp_of[u] = cid;
-            comps.push_back({block_ps, b0, std::move(q)});
-        }
+        int32_t cid = static_cast<int32_t>(comps.size());
+        for (uint32_t u : q) comp_of[u] = cid;
+        comps.push_back({block_ps, b0, std::move(q)});
     }
 
     // Exact O(|E|) gauge-safe edge-message Ising BP within each connected phase block:
@@ -164,7 +200,7 @@ inline CavityResult run_cavity_bp(
 
             double max_delta = 0.0;
             for (uint32_t b : comp.loci) {
-                if (b == comp.root) continue; // symmetry-breaking root keeps v_{b->r} = +J_e
+                // Update ALL loci symmetrically (Z_2 symmetry already broken by phi_init; no root pinning bias!)
                 double H_tot = 0.0;
                 for (uint32_t e : locus_adj[b]) H_tot += u_r2b[e];
                 for (uint32_t e : locus_adj[b]) {
