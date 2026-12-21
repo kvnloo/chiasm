@@ -88,7 +88,7 @@ def test_native_align_streams_regular_and_fifo_with_pinned_parity(tmp_path: Path
     ]
     reads = [(nm, seq[start:end]) for nm, start, end in specs]
     expected = [(nm, start, f"{end - start}M", seq[start:end]) for nm, start, end in specs]
-    reg, reg_bam = tmp_path / f"reg.{kind}", tmp_path / "reg.bam"
+    reg, reg_bam = tmp_path / f"reg.{kind}", tmp_path / "reg_out.bam"
 
     if kind == "bam":
         with pysam.AlignmentFile(
@@ -123,7 +123,7 @@ def test_native_align_streams_regular_and_fifo_with_pinned_parity(tmp_path: Path
 
     if not hasattr(os, "mkfifo"):
         pytest.skip("FIFO requires POSIX mkfifo")
-    fifo, fifo_bam = tmp_path / f"pipe.{kind}", tmp_path / "fifo.bam"
+    fifo, fifo_bam = tmp_path / f"pipe.{kind}", tmp_path / "fifo_out.bam"
     os.mkfifo(fifo)
     writer_errors: list[BaseException] = []
     t = threading.Thread(target=_feed_fifo, args=(fifo, payload, writer_errors), daemon=True)
@@ -138,3 +138,17 @@ def test_native_align_streams_regular_and_fifo_with_pinned_parity(tmp_path: Path
     with pysam.AlignmentFile(str(fifo_bam), "rb") as b:
         got_fifo = [(r.query_name, r.reference_start, r.cigarstring, r.query_sequence) for r in b]
     assert got_fifo == expected
+
+
+def test_native_align_sniffs_rg_prefixed_first_fastq_record(tmp_path: Path) -> None:
+    ref, seq = _make_ref(tmp_path)
+    r1 = seq[1100:2600]
+    fq = tmp_path / "rg_first.fq"
+    fq.write_bytes((f"@RG001 desc\r\n{r1}\r\n+\r\n" + ("I" * len(r1)) + "\r\n").encode())
+    out_bam = tmp_path / "rg_first_out.bam"
+    st = chiasm.align_to_bam(str(ref), str(fq), str(out_bam), threads=1)
+    assert (st.n_queries, st.n_mapped) == (1, 1)
+    with pysam.AlignmentFile(str(out_bam), "rb") as a:
+        assert [(r.query_name, r.reference_start, r.cigarstring, r.query_sequence) for r in a] == [
+            ("RG001", 1100, "1500M", r1)
+        ]
