@@ -76,6 +76,11 @@ def test_native_align_handles_empty_input_and_rejects_unsupported_formats(tmp_pa
     with pytest.raises(RuntimeError, match="Unsupported"):
         chiasm.align_to_bam(str(ref), str(cram_in), str(tmp_path / "cram.bam"), threads=1)
 
+    bcf_in = tmp_path / "reads.bcf"
+    bcf_in.write_bytes(b"BCF\x02\x02")
+    with pytest.raises(RuntimeError, match="Unsupported query format|Cannot open"):
+        chiasm.align_to_bam(str(ref), str(bcf_in), str(tmp_path / "bcf.bam"), threads=1)
+
 
 @pytest.mark.parametrize("kind", ["fq", "fq.gz", "fa_single", "fa_multi", "bam"])
 def test_native_align_streams_regular_and_fifo_with_pinned_parity(tmp_path: Path, kind: str) -> None:

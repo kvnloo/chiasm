@@ -162,12 +162,16 @@ static inline bool hts_next_line(htsFile* fp, kstring_t& ks, std::string& out, c
     out.assign(ks.s, (ks.l > 0 && ks.s[ks.l - 1] == '\r') ? ks.l - 1 : ks.l);
     return true;
 }
-static inline void validate_text_query_format(const htsFormat* fmt, const std::string& path) {
-    if (!fmt) throw std::runtime_error("Cannot determine query format: " + path);
+static inline void validate_text_query_format(const htsFile* fp, const htsFormat* fmt, const std::string& path) {
+    if (!fp || !fmt) throw std::runtime_error("Cannot determine query format: " + path);
+    if (fp->is_bin || fp->is_cram) {
+        throw std::runtime_error("Unsupported query format in: " + path);
+    }
     if (fmt->compression != no_compression && fmt->compression != gzip && fmt->compression != bgzf) {
         throw std::runtime_error("Unsupported query compression in: " + path);
     }
-    if (fmt->format == cram || fmt->format == htsget || fmt->format == hts_crypt4gh_format || fmt->format == binary_format) {
+    if (fmt->format != fasta_format && fmt->format != fastq_format &&
+        fmt->format != text_format && fmt->format != empty_format) {
         throw std::runtime_error("Unsupported query format in: " + path);
     }
 }
@@ -210,7 +214,7 @@ static inline std::vector<QuerySeq> load_query_sequences(const std::string& path
         return out;
     }
 
-    validate_text_query_format(fmt, path);
+    validate_text_query_format(fp.get(), fmt, path);
     KStrGuard ksg;
     std::string line;
     while (hts_next_line(fp.get(), ksg.ks, line, path)) {
@@ -275,7 +279,7 @@ struct StreamingQueryReader {
             if (!sam_hdr) throw std::runtime_error("Cannot read BAM/uBAM header: " + path);
             sam_b.reset(bam_init1());
         } else {
-            validate_text_query_format(fmt, path);
+            validate_text_query_format(sam_fp.get(), fmt, path);
         }
     }
 
