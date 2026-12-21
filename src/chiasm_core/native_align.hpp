@@ -42,6 +42,7 @@ static inline int omp_get_thread_num() { return 0; }
 #include <cstdio>
 #include <zlib.h>
 #include <htslib/sam.h>
+#include <htslib/kstring.h>
 #include <htslib/faidx.h>
 
 namespace chiasm {
@@ -146,22 +147,41 @@ static inline void check_gz_eof(GzFilePtr& gz, const std::string& path) {
     }
 }
 
-static inline bool is_bam_or_sam_file(const std::string& path) {
-    GzFilePtr gz(gzopen(path.c_str(), "rb"));
-    if (!gz) return false;
-    char magic[4] = {0, 0, 0, 0};
-    int r = gzread(gz.get(), magic, 4);
-    if (r == 4 && std::memcmp(magic, "BAM\1", 4) == 0) return true;
-    // Require exact 4-byte SAM header tags with trailing tab so FASTQ read names like @HD001 never misclassify!
-    if (r == 4 && (std::memcmp(magic, "@HD\t", 4) == 0 || std::memcmp(magic, "@SQ\t", 4) == 0)) return true;
-    return false;
+struct KStrGuard {
+    kstring_t ks = KS_INITIALIZE;
+    KStrGuard() = default; KStrGuard(const KStrGuard&) = delete; KStrGuard& operator=(const KStrGuard&) = delete;
+    ~KStrGuard() { ks_free(&ks); }
+};
+static inline void hts_close_checked(SamFileLocalPtr& fp, const std::string& path) {
+    if (fp && hts_close(fp.release()) != 0) throw std::runtime_error("Corrupt or truncated input stream: " + path);
+}
+static inline bool hts_next_line(htsFile* fp, kstring_t& ks, std::string& out, const std::string& path) {
+    int rc = hts_getline(fp, '\n', &ks);
+    if (rc < -1) throw std::runtime_error("Corrupt or truncated input stream: " + path);
+    if (rc == -1) return false;
+    out.assign(ks.s, (ks.l > 0 && ks.s[ks.l - 1] == '\r') ? ks.l - 1 : ks.l);
+    return true;
+}
+static inline void validate_text_query_format(const htsFile* fp, const htsFormat* fmt, const std::string& path) {
+    if (!fp || !fmt) throw std::runtime_error("Cannot determine query format: " + path);
+    if (fp->is_bin || fp->is_cram) {
+        throw std::runtime_error("Unsupported query format in: " + path);
+    }
+    if (fmt->compression != no_compression && fmt->compression != gzip && fmt->compression != bgzf) {
+        throw std::runtime_error("Unsupported query compression in: " + path);
+    }
+    if (fmt->format != fasta_format && fmt->format != fastq_format &&
+        fmt->format != text_format && fmt->format != empty_format) {
+        throw std::runtime_error("Unsupported query format in: " + path);
+    }
 }
 
 static inline std::vector<QuerySeq> load_query_sequences(const std::string& path) {
     std::vector<QuerySeq> out;
-    if (is_bam_or_sam_file(path)) {
-        SamFileLocalPtr fp(sam_open(path.c_str(), "r"));
-        if (!fp) throw std::runtime_error("Cannot open BAM/uBAM input: " + path);
+    SamFileLocalPtr fp(hts_open(path.c_str(), "r"));
+    if (!fp) throw std::runtime_error("Cannot open query sequence file: " + path);
+    const htsFormat* fmt = hts_get_format(fp.get());
+    if (fmt && (fmt->format == bam || fmt->format == sam)) {
         BamHdrLocalPtr hdr(sam_hdr_read(fp.get()));
         if (!hdr) throw std::runtime_error("Cannot read BAM/uBAM header: " + path);
         Bam1LocalPtr b(bam_init1());
@@ -190,34 +210,34 @@ static inline std::vector<QuerySeq> load_query_sequences(const std::string& path
             out.push_back(std::move(qs));
         }
         if (rc < -1) throw std::runtime_error("Corrupt or truncated BAM/uBAM stream: " + path);
+        hts_close_checked(fp, path);
         return out;
     }
 
-    GzFilePtr gz(gzopen(path.c_str(), "rb"));
-    if (!gz) throw std::runtime_error("Cannot open query sequence file: " + path);
-    gzbuffer(gz.get(), 1 << 20);
-    std::vector<char> buf(65536);
+    validate_text_query_format(fp.get(), fmt, path);
+    KStrGuard ksg;
     std::string line;
-    while (gz_readline_fast(gz.get(), line, buf)) {
+    while (hts_next_line(fp.get(), ksg.ks, line, path)) {
         if (line.empty()) continue;
         if (line[0] == '@') {
             std::string seq, plus, qual;
-            if (!gz_readline_fast(gz.get(), seq, buf)) break;
-            if (!gz_readline_fast(gz.get(), plus, buf)) break;
-            if (!gz_readline_fast(gz.get(), qual, buf)) break;
+            if (!hts_next_line(fp.get(), ksg.ks, seq, path) || !hts_next_line(fp.get(), ksg.ks, plus, path) || !hts_next_line(fp.get(), ksg.ks, qual, path))
+                throw std::runtime_error("Truncated FASTQ record in: " + path);
+            if (plus.empty() || plus[0] != '+') throw std::runtime_error("Malformed FASTQ separator line in: " + path);
+            if (qual.size() != seq.size()) throw std::runtime_error("Malformed FASTQ quality length mismatch in: " + path);
             if (seq.empty()) continue;
             QuerySeq qs;
             size_t sp = line.find_first_of(" \t", 1);
             qs.name = (sp == std::string::npos) ? line.substr(1) : line.substr(1, sp - 1);
             for (char& c : seq) c = upper_nt(c);
             qs.seq = std::move(seq);
-            if (qual.size() == qs.seq.size()) qs.qual = std::move(qual);
+            qs.qual = std::move(qual);
             out.push_back(std::move(qs));
         } else if (line[0] == '>') {
             QuerySeq cur;
             size_t sp = line.find_first_of(" \t", 1);
             cur.name = (sp == std::string::npos) ? line.substr(1) : line.substr(1, sp - 1);
-            while (gz_readline_fast(gz.get(), line, buf)) {
+            while (hts_next_line(fp.get(), ksg.ks, line, path)) {
                 if (line.empty()) continue;
                 if (line[0] == '>') {
                     if (!cur.seq.empty()) out.push_back(std::move(cur));
@@ -232,7 +252,7 @@ static inline std::vector<QuerySeq> load_query_sequences(const std::string& path
             break;
         }
     }
-    check_gz_eof(gz, path);
+    hts_close_checked(fp, path);
     return out;
 }
 
@@ -242,27 +262,24 @@ struct StreamingQueryReader {
     std::string path;
     bool is_sam = false;
     bool eof_reached = false;
-    bool header_checked = false;
     SamFileLocalPtr sam_fp;
     BamHdrLocalPtr sam_hdr;
     Bam1LocalPtr sam_b;
-    GzFilePtr gz;
-    std::vector<char> buf;
+    KStrGuard ksg;
     std::string pending_line;
     bool has_pending = false;
 
-    explicit StreamingQueryReader(const std::string& p) : path(p), buf(65536) {
-        is_sam = is_bam_or_sam_file(path);
+    explicit StreamingQueryReader(const std::string& p) : path(p) {
+        sam_fp.reset(hts_open(path.c_str(), "r"));
+        if (!sam_fp) throw std::runtime_error("Cannot open query sequence file: " + path);
+        const htsFormat* fmt = hts_get_format(sam_fp.get());
+        is_sam = (fmt && (fmt->format == bam || fmt->format == sam));
         if (is_sam) {
-            sam_fp.reset(sam_open(path.c_str(), "r"));
-            if (!sam_fp) throw std::runtime_error("Cannot open BAM/uBAM input: " + path);
             sam_hdr.reset(sam_hdr_read(sam_fp.get()));
             if (!sam_hdr) throw std::runtime_error("Cannot read BAM/uBAM header: " + path);
             sam_b.reset(bam_init1());
         } else {
-            gz.reset(gzopen(path.c_str(), "rb"));
-            if (!gz) throw std::runtime_error("Cannot open query sequence file: " + path);
-            gzbuffer(gz.get(), 1 << 20);
+            validate_text_query_format(sam_fp.get(), fmt, path);
         }
     }
 
@@ -298,7 +315,7 @@ struct StreamingQueryReader {
                 out.push_back(std::move(qs));
             }
             if (rc < -1) throw std::runtime_error("Corrupt or truncated BAM/uBAM stream: " + path);
-            if (rc == -1) eof_reached = true;
+            if (rc == -1) { eof_reached = true; hts_close_checked(sam_fp, path); }
             return out.size();
         }
 
@@ -308,36 +325,33 @@ struct StreamingQueryReader {
                 line = std::move(pending_line);
                 has_pending = false;
             } else {
-                if (!gz_readline_fast(gz.get(), line, buf)) {
+                if (!hts_next_line(sam_fp.get(), ksg.ks, line, path)) {
                     eof_reached = true;
-                    check_gz_eof(gz, path);
+                    hts_close_checked(sam_fp, path);
                     break;
                 }
             }
             if (line.empty()) continue;
             if (line[0] == '@') {
                 std::string seq, plus, qual;
-                if (!gz_readline_fast(gz.get(), seq, buf) ||
-                    !gz_readline_fast(gz.get(), plus, buf) ||
-                    !gz_readline_fast(gz.get(), qual, buf)) {
-                    eof_reached = true;
-                    check_gz_eof(gz, path);
-                    break;
-                }
+                if (!hts_next_line(sam_fp.get(), ksg.ks, seq, path) || !hts_next_line(sam_fp.get(), ksg.ks, plus, path) || !hts_next_line(sam_fp.get(), ksg.ks, qual, path))
+                    throw std::runtime_error("Truncated FASTQ record in: " + path);
+                if (plus.empty() || plus[0] != '+') throw std::runtime_error("Malformed FASTQ separator line in: " + path);
+                if (qual.size() != seq.size()) throw std::runtime_error("Malformed FASTQ quality length mismatch in: " + path);
                 if (seq.empty()) continue;
                 QuerySeq qs;
                 size_t sp = line.find_first_of(" \t", 1);
                 qs.name = (sp == std::string::npos) ? line.substr(1) : line.substr(1, sp - 1);
                 for (char& c : seq) c = upper_nt(c);
                 qs.seq = std::move(seq);
-                if (qual.size() == qs.seq.size()) qs.qual = std::move(qual);
+                qs.qual = std::move(qual);
                 tot_bases += qs.seq.size();
                 out.push_back(std::move(qs));
             } else if (line[0] == '>') {
                 QuerySeq cur;
                 size_t sp = line.find_first_of(" \t", 1);
                 cur.name = (sp == std::string::npos) ? line.substr(1) : line.substr(1, sp - 1);
-                while (gz_readline_fast(gz.get(), line, buf)) {
+                while (hts_next_line(sam_fp.get(), ksg.ks, line, path)) {
                     if (line.empty()) continue;
                     if (line[0] == '>') {
                         pending_line = std::move(line);
@@ -348,7 +362,7 @@ struct StreamingQueryReader {
                 }
                 if (!has_pending) {
                     eof_reached = true;
-                    check_gz_eof(gz, path);
+                    hts_close_checked(sam_fp, path);
                 }
                 if (!cur.seq.empty()) {
                     tot_bases += cur.seq.size();
