@@ -171,10 +171,29 @@ inline CavityResult run_cavity_bp(
         const auto& comp = comps[cid];
         std::vector<uint32_t> c_edges;
         touched_reads.clear();
-        for (uint32_t b : comp.loci) {
+        // Inverse cluster-density weighting (1/n_near within +-250 bp, strictly RC-symmetric):
+        // prevents correlated SV soft-clip / paralog SNP clusters from drowning out flanking independent het SNPs!
+        std::vector<double> loc_inv_w(comp.loci.size(), 1.0);
+        {
+            std::vector<int64_t> cpos; cpos.reserve(comp.loci.size());
+            for (uint32_t b : comp.loci) cpos.push_back(locus_pos[b]);
+            std::sort(cpos.begin(), cpos.end());
+            for (size_t bi = 0; bi < comp.loci.size(); ++bi) {
+                int64_t lp = locus_pos[comp.loci[bi]];
+                auto it_l = std::lower_bound(cpos.begin(), cpos.end(), lp - 250);
+                auto it_r = std::upper_bound(cpos.begin(), cpos.end(), lp + 250);
+                int n_near = std::max<int>(1, static_cast<int>(it_r - it_l));
+                loc_inv_w[bi] = 1.0 / static_cast<double>(n_near);
+            }
+        }
+        std::vector<double> edge_J;
+        for (size_t bi = 0; bi < comp.loci.size(); ++bi) {
+            uint32_t b = comp.loci[bi];
+            double iw = loc_inv_w[bi];
             for (uint32_t e : locus_adj[b]) {
                 c_edges.push_back(e);
-                double J_e = std::clamp(0.5 * static_cast<double>(obs[e].llr), -12.0, 12.0);
+                double J_e = std::clamp(0.5 * static_cast<double>(obs[e].llr) * iw, -12.0, 12.0);
+                edge_J.push_back(J_e);
                 v_b2r[e] = phi_init[b] * J_e;
                 u_r2b[e] = 0.0;
                 uint32_t r = obs[e].read_idx;
@@ -182,10 +201,7 @@ inline CavityResult run_cavity_bp(
             }
         }
         std::vector<double> tJ(c_edges.size());
-        for (size_t i = 0; i < c_edges.size(); ++i) {
-            double J_e = std::clamp(0.5 * static_cast<double>(obs[c_edges[i]].llr), -12.0, 12.0);
-            tJ[i] = std::tanh(J_e);
-        }
+        for (size_t i = 0; i < c_edges.size(); ++i) tJ[i] = std::tanh(edge_J[i]);
 
         for (int sweep = 0; sweep < 15; ++sweep) {
             for (uint32_t r : touched_reads) read_sum[r] = 0.0;
@@ -199,13 +215,15 @@ inline CavityResult run_cavity_bp(
             }
 
             double max_delta = 0.0;
-            for (uint32_t b : comp.loci) {
+            for (size_t bi = 0; bi < comp.loci.size(); ++bi) {
+                uint32_t b = comp.loci[bi];
+                double iw = loc_inv_w[bi];
                 // Update ALL loci symmetrically (Z_2 symmetry already broken by phi_init; no root pinning bias!)
                 double H_tot = 0.0;
                 for (uint32_t e : locus_adj[b]) H_tot += u_r2b[e];
                 for (uint32_t e : locus_adj[b]) {
                     double H_b2r = H_tot - u_r2b[e];
-                    double J_e = std::clamp(0.5 * static_cast<double>(obs[e].llr), -12.0, 12.0);
+                    double J_e = std::clamp(0.5 * static_cast<double>(obs[e].llr) * iw, -12.0, 12.0);
                     double prod = std::clamp(std::tanh(J_e) * std::tanh(std::clamp(H_b2r, -20.0, 20.0)), -TANH_CAP, TANH_CAP);
                     double new_v = 0.5 * v_b2r[e] + 0.5 * std::atanh(prod);
                     max_delta = std::max(max_delta, std::abs(new_v - v_b2r[e]));

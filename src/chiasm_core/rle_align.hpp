@@ -23,13 +23,15 @@ struct RleRun {
 inline std::vector<RleRun> rle_encode(const std::string& seq) {
     std::vector<RleRun> out;
     out.reserve(seq.size());
+    bool broke = false;
     for (char c : seq) {
         int b = base2idx(c);
-        if (b < 0) continue;
-        if (!out.empty() && out.back().base == static_cast<uint8_t>(b) && out.back().len < 65000) {
+        if (b < 0) { broke = true; continue; }
+        if (!broke && !out.empty() && out.back().base == static_cast<uint8_t>(b) && out.back().len < 65000) {
             out.back().len++;
         } else {
             out.push_back({static_cast<uint8_t>(b), 1});
+            broke = false;
         }
     }
     return out;

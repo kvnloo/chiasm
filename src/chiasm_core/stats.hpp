@@ -359,8 +359,7 @@ inline double read_end_zone_log_art_over_bio(
     double e_avg, double kappa_avg,
     int best_gt, double e_hom, double het_ref_bias,
     double k_het_in, double k_hom_in,
-    double w_max_frac = 0.25,
-    int n_quad = 8
+    double w_max_frac = 0.25
 ) {
     int k = static_cast<int>(alt_d_raw.size());
     if (k < 1 || m_ref < 1) return -1e30;
@@ -372,14 +371,10 @@ inline double read_end_zone_log_art_over_bio(
     double p_hom = std::clamp(1.0 - std::clamp(e_hom, 0.015, 0.35), 0.65, 0.992);
     double k_hom = std::clamp(std::min(kap_use, std::clamp(k_hom_in, 12.0, 150.0)), 12.0, 150.0);
     double w_cap = std::clamp(w_max_frac, 0.05, 0.50);
-    int M = std::clamp(n_quad, 2, 32);
-
     // Exact discrete bin-aligned marginalization over outer end-zone bins [0, (q+1)*625) up to w_cap (in 1/16 steps):
     // BOTH ke (alt) and me (ref) are exact observed counts on identical half-open intervals [0, w_q) — ZERO interpolation
     // and ZERO uniform-ref approximation, so trimmed amplicons and contig edges never hallucinate interior ref reads!
-    int M_bins = std::clamp(static_cast<int>(std::llround(w_cap * 16.0)), 1, 8);
-    (void)M;
-    M = M_bins;
+    int M = std::clamp(static_cast<int>(std::llround(w_cap * 16.0)), 1, 8);
     int cum_ref = 0;
     double vals[32];
     double mx = -1e300;
@@ -619,7 +614,7 @@ inline AlleleScore score_biallelic_locus(
             double span = j_hi - j_lo;
             // Exact full discrete support sum (dj == 1 for all integer counts; zero endpoint weight distortion),
             // guaranteeing E_HG[exp(delta) | a_tot] == 1 identically at any depth.
-            int n_steps = std::max(1, static_cast<int>(std::ceil(span))) + 1;
+            int n_steps = std::max(1, static_cast<int>(std::ceil(std::max(0.0, span - 1e-6)))) + 1;
             double dj = span / static_cast<double>(n_steps - 1);
             double lm_het = -INFINITY, lm_mos = -INFINITY, lm_hg = -INFINITY;
             for (int si = 0; si < n_steps; ++si) {
@@ -1004,11 +999,22 @@ inline HpDmResult score_hp_dm_diploid(
     std::vector<int> alt_ds;
     for (int oi = 0; oi < 7; ++oi) {
         int d = oi - 3;
-        if (hp_len_ref + d < 1) continue;
+        if (hp_len_ref + d < 0) continue;
         valid[oi] = true;
         t0[oi] = hp_transition_row(cm, 0, hp_len_ref, d, hp_base, e_mq_floor);
         t1[oi] = hp_transition_row(cm, 1, hp_len_ref, d, hp_base, e_mq_floor);
         if (d != 0) alt_ds.push_back(oi);
+    }
+    // Non-slippage chimeric/mapping ref-bleed on alt rows (cm.eps_chim; 0 change to null row t[3]):
+    // prevents 1 contaminating ref read out of 20+ from flipping hom-alt 1/1 -> 0/1 without biasing 5x hets.
+    if (valid[3]) {
+        const double e_b = std::clamp(std::max(e_mq_floor, cm.eps_chim), 0.0, 0.01);
+        for (int oi : alt_ds) {
+            for (int o = 0; o < 7; ++o) {
+                t0[oi][o] = (1.0 - e_b) * t0[oi][o] + e_b * t0[3][o];
+                t1[oi][o] = (1.0 - e_b) * t1[oi][o] + e_b * t1[3][o];
+            }
+        }
     }
     if (!valid[3] || alt_ds.empty()) return res;
 
@@ -1086,7 +1092,18 @@ inline HpDmResult score_hp_dm_diploid(
     }
     for (int i : alt_ds) w_d[i] /= std::max(1e-12, w_sum);
 
-    double w_ma_tot = (ploidy == 2 && use_soft_ph && alt_ds.size() >= 2) ? 0.05 : 0.0;
+    bool has_clean_unph_ma = false;
+    if (ploidy == 2 && !use_soft_ph && alt_ds.size() >= 2) {
+        int c_ref_tot = c0[3] + c1[3];
+        int top1 = 0, top2 = 0;
+        for (int i : alt_ds) {
+            int ci = c0[i] + c1[i];
+            if (ci > top1) { top2 = top1; top1 = ci; }
+            else if (ci > top2) { top2 = ci; }
+        }
+        if (top2 >= 4 && c_ref_tot * 2 < top2) has_clean_unph_ma = true;
+    }
+    double w_ma_tot = (ploidy == 2 && (use_soft_ph || has_clean_unph_ma) && alt_ds.size() >= 2) ? 0.05 : 0.0;
     res.ma_evaluated = (w_ma_tot > 0.0);
     double w_bi_tot = 1.0 - w_ma_tot;
     double ll_00 = ll_mat[3][3];
@@ -1121,7 +1138,7 @@ inline HpDmResult score_hp_dm_diploid(
                 double lij = pair_ll(i, j) + dph;
                 double lp = lij + std::log(w_ma_tot * (w_d[i] * w_d[j]) / std::max(1e-12, w_pair_sum));
                 ll_dip_bma = log_sum_exp(ll_dip_bma, lp);
-                if (lp > best_ma_post && dph >= 0.5) { best_ma_post = lp; best_ma_ll = lij; best_ma_i = i; best_ma_j = j; }
+                if (lp > best_ma_post && (dph >= 0.5 || (has_clean_unph_ma && std::min(c0[i]+c1[i], c0[j]+c1[j]) >= 4 && (c0[3]+c1[3]) * 2 < std::min(c0[i]+c1[i], c0[j]+c1[j])))) { best_ma_post = lp; best_ma_ll = lij; best_ma_i = i; best_ma_j = j; }
             }
         }
     }

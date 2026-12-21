@@ -86,6 +86,70 @@ struct TrioJointSummary {
 
 namespace trio_detail {
 
+struct LazyRefStore {
+    std::string ref_path;
+    FaidxPtr fai;
+    std::vector<std::string> names;
+    std::vector<int64_t> lens;
+    std::map<std::string, int> tid_map;
+    mutable std::vector<std::string> cache;
+
+    explicit LazyRefStore(const std::string& path) : ref_path(path) {
+        fai.reset(fai_load(path.c_str()));
+        if (!fai && fai_build(path.c_str()) == 0) fai.reset(fai_load(path.c_str()));
+        if (!fai) throw std::runtime_error("Cannot load or index reference FASTA: " + path);
+        int nseq = faidx_nseq(fai.get());
+        names.reserve(static_cast<size_t>(nseq));
+        lens.reserve(static_cast<size_t>(nseq));
+        cache.resize(static_cast<size_t>(nseq));
+        for (int i = 0; i < nseq; ++i) {
+            std::string nm = faidx_iseq(fai.get(), i);
+#if defined(HTS_VERSION) && HTS_VERSION >= 101700
+            int64_t ln = faidx_seq_len64(fai.get(), nm.c_str());
+#else
+            int64_t ln = static_cast<int64_t>(faidx_seq_len(fai.get(), nm.c_str()));
+#endif
+            tid_map[nm] = i;
+            names.push_back(std::move(nm));
+            lens.push_back(ln);
+        }
+    }
+
+    const std::string& get_contig(int tid) const {
+        size_t t = static_cast<size_t>(tid);
+        if (cache[t].empty() && lens[t] > 0) {
+            int rl = 0;
+            char* raw = faidx_fetch_seq(fai.get(), names[t].c_str(), 0, static_cast<int>(lens[t] - 1), &rl);
+            if (!raw || rl <= 0) { free(raw); throw std::runtime_error("faidx_fetch_seq failed for " + names[t]); }
+            cache[t].resize(static_cast<size_t>(rl));
+            for (int i = 0; i < rl; ++i) cache[t][static_cast<size_t>(i)] = align_detail::upper_nt(raw[i]);
+            free(raw);
+        }
+        return cache[t];
+    }
+
+    std::string fetch_slice(int tid, int64_t beg, int64_t end_excl, faidx_t* local_fai = nullptr) const {
+        size_t t = static_cast<size_t>(tid);
+        int64_t b = std::max<int64_t>(0, beg);
+        int64_t e = std::min<int64_t>(lens[t], end_excl);
+        if (e <= b) return {};
+        if (!cache[t].empty()) return cache[t].substr(static_cast<size_t>(b), static_cast<size_t>(e - b));
+        faidx_t* f = local_fai ? local_fai : fai.get();
+        int rl = 0;
+        char* raw = faidx_fetch_seq(f, names[t].c_str(), static_cast<int>(b), static_cast<int>(e - 1), &rl);
+        if (!raw || rl <= 0) { free(raw); return {}; }
+        std::string s(static_cast<size_t>(rl), 'N');
+        for (int i = 0; i < rl; ++i) s[static_cast<size_t>(i)] = align_detail::upper_nt(raw[i]);
+        free(raw);
+        return s;
+    }
+
+    void clear_cache() const {
+        for (auto& s : cache) { std::string().swap(s); }
+    }
+};
+
+
 struct BgzfCloser { void operator()(BGZF* g) const { if (g) bgzf_close(g); } };
 using BgzfPtr = std::unique_ptr<BGZF, BgzfCloser>;
 
@@ -353,7 +417,7 @@ static inline void extract_hap_bam_variants(
     const std::string& ref_path,
     int hap_idx,
     const std::map<std::string, int>& ref_tid_map,
-    const std::vector<std::string>& ref_seqs,
+    const LazyRefStore& ref_store,
     const RegionFilter& reg_flt,
     HapCovMap& cov_map,
     std::vector<RawVariant>& vars_out
@@ -391,7 +455,7 @@ static inline void extract_hap_bam_variants(
     for (const auto& r : recs) {
         std::string cname = hdr->target_name[r->core.tid];
         int rtid = ref_tid_map.at(cname);
-        const std::string& rseq = ref_seqs[(size_t)rtid];
+        const std::string& rseq = ref_store.get_contig(rtid);
         int64_t rlen = (int64_t)rseq.size();
         int64_t ps_id = qname_ps[bam_get_qname(r.get())];
 
@@ -510,7 +574,7 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
     const std::string& ref_path,
     const ChannelModel& cm,
     const std::vector<RawVariant>& cands,
-    const std::vector<std::string>& ref_seqs,
+    const LazyRefStore& ref_store,
     [[maybe_unused]] int threads
 ) {
     const size_t Nc = cands.size();
@@ -530,7 +594,8 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
         int64_t start_p = cands[i].pos0;
         size_t j = i;
         int64_t max_p = cands[i].end0;
-        while (j < Nc && cands[j].tid == tid && cands[j].pos0 - start_p <= 250000) {
+        const int64_t max_chunk_span = static_cast<int64_t>(std::clamp(250000.0 * 35.0 / std::max(35.0, cm.median_depth), 15000.0, 250000.0));
+        while (j < Nc && cands[j].tid == tid && cands[j].pos0 - start_p <= max_chunk_span) {
             max_p = std::max(max_p, cands[j].end0);
             ++j;
         }
@@ -598,7 +663,11 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
                 return a.pos < b.pos;
             });
 
-            const std::string& rseq = ref_seqs[(size_t)ch.tid];
+            FaidxPtr local_fai(fai_load(ref_path.c_str()));
+            if (!local_fai) throw std::runtime_error("Cannot open faidx in genotype_candidates_on_bam: " + ref_path);
+            const int64_t sl_beg = std::max<int64_t>(0, ch.r_beg - 512);
+            const int64_t sl_end = std::min<int64_t>(ref_store.lens[(size_t)ch.tid], ch.r_end + 1024);
+            const std::string rseq = ref_store.fetch_slice(ch.tid, sl_beg, sl_end, local_fai.get());
             size_t r_head = 0;
 
             for (size_t vi = ch.i_beg; vi < ch.i_end; ++vi) {
@@ -648,16 +717,16 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
                     }
                 } else if (!rv.alt.empty() && rv.alt[0] != '<') {
                     int64_t pad = rv.is_sv ? 300 : 12;
-                    int64_t w_beg = std::max<int64_t>(0, rv.pos0 - pad);
-                    int64_t w_end = std::min<int64_t>((int64_t)rseq.size(), rv.pos0 + (int64_t)rv.ref.size() + pad);
+                    int64_t w_beg = std::max<int64_t>(sl_beg, rv.pos0 - pad);
+                    int64_t w_end = std::min<int64_t>(sl_beg + (int64_t)rseq.size(), rv.pos0 + (int64_t)rv.ref.size() + pad);
                     int tol = rv.is_sv ? std::max(10, std::abs(exp_delta) / 5) : 0;
 
                     std::string local_ref, local_alt;
                     if (!rv.is_sv && w_beg <= rv.pos0 && rv.pos0 + (int64_t)rv.ref.size() <= w_end) {
-                        local_ref = rseq.substr((size_t)w_beg, (size_t)(w_end - w_beg));
-                        local_alt = rseq.substr((size_t)w_beg, (size_t)(rv.pos0 - w_beg))
+                        local_ref = rseq.substr((size_t)(w_beg - sl_beg), (size_t)(w_end - w_beg));
+                        local_alt = rseq.substr((size_t)(w_beg - sl_beg), (size_t)(rv.pos0 - w_beg))
                                   + rv.alt
-                                  + rseq.substr((size_t)(rv.pos0 + (int64_t)rv.ref.size()), (size_t)(w_end - (rv.pos0 + (int64_t)rv.ref.size())));
+                                  + rseq.substr((size_t)(rv.pos0 + (int64_t)rv.ref.size() - sl_beg), (size_t)(w_end - (rv.pos0 + (int64_t)rv.ref.size())));
                     }
 
                     for (size_t ri = r_head; ri < lreads.size(); ++ri) {
@@ -710,9 +779,9 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
                                     if (rv2.tid != rv.tid || rv2.is_sv || rv2.vt == "SNP") continue;
                                     if (std::abs(rv2.pos0 - rv.pos0) > 5) continue;
                                     if (w_beg <= rv2.pos0 && rv2.pos0 + (int64_t)rv2.ref.size() <= w_end) {
-                                        std::string alt2 = rseq.substr((size_t)w_beg, (size_t)(rv2.pos0 - w_beg))
+                                        std::string alt2 = rseq.substr((size_t)(w_beg - sl_beg), (size_t)(rv2.pos0 - w_beg))
                                                          + rv2.alt
-                                                         + rseq.substr((size_t)(rv2.pos0 + (int64_t)rv2.ref.size()), (size_t)(w_end - (rv2.pos0 + (int64_t)rv2.ref.size())));
+                                                         + rseq.substr((size_t)(rv2.pos0 + (int64_t)rv2.ref.size() - sl_beg), (size_t)(w_end - (rv2.pos0 + (int64_t)rv2.ref.size())));
                                         d_other = std::min(d_other, edit_dist(rsub, alt2));
                                     }
                                 }
@@ -777,10 +846,12 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
 
                 // Exact calibrated channel parameters matching caller.hpp & channel.hpp conventions (signed indel_len!)
                 bool is_indel = (rv.vt == "INDEL" || rv.is_sv);
-                int tr_len = (is_indel && rv.pos0 >= 0 && (size_t)rv.pos0 < rseq.size())
-                           ? local_tandem_repeat_len(rseq, (size_t)rv.pos0)
+                int64_t rv_rel = rv.pos0 - sl_beg;
+                int tr_len = (is_indel && rv_rel >= 0 && (size_t)rv_rel < rseq.size())
+                           ? local_tandem_repeat_len(rseq, (size_t)rv_rel)
                            : 1;
-                bool pure_hp = is_indel && is_pure_hp_indel(rseq, rv.pos0, rv.ref, rv.alt);
+                bool pure_hp = is_indel && rv_rel >= 0 && (size_t)rv_rel < rseq.size()
+                             && is_pure_hp_indel(rseq, rv_rel, rv.ref, rv.alt);
                 double e0 = 0.002, e1 = 0.002, kap0 = 40.0, kap1 = 40.0;
                 double e_hom_use = cm.e_hom_sub_emp;
                 double het_bias_use = 0.0;
@@ -862,38 +933,11 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
     bool has_mat = !cfg.maternal_bam.empty();
     bool has_pat = !cfg.paternal_bam.empty();
 
-    // 1. Load reference FASTA safely via RAII GzFilePtr + EOF verification
-    std::vector<std::string> ref_names;
-    std::vector<std::string> ref_seqs;
-    std::map<std::string, int> ref_tid_map;
-    {
-        align_detail::GzFilePtr gz(gzopen(cfg.ref_path.c_str(), "rb"));
-        if (!gz) throw std::runtime_error("Cannot open reference FASTA: " + cfg.ref_path);
-        gzbuffer(gz.get(), 1 << 20);
-        std::vector<char> buf(65536);
-        std::string line, cur_name, cur_seq;
-        while (align_detail::gz_readline_fast(gz.get(), line, buf)) {
-            if (line.empty()) continue;
-            if (line[0] == '>') {
-                if (!cur_name.empty()) {
-                    ref_tid_map[cur_name] = (int)ref_names.size();
-                    ref_names.push_back(std::move(cur_name));
-                    ref_seqs.push_back(std::move(cur_seq));
-                    cur_seq.clear();
-                }
-                size_t sp = line.find_first_of(" \t", 1);
-                cur_name = (sp == std::string::npos) ? line.substr(1) : line.substr(1, sp - 1);
-            } else {
-                for (char c : line) cur_seq.push_back(align_detail::upper_nt(c));
-            }
-        }
-        if (!cur_name.empty()) {
-            ref_tid_map[cur_name] = (int)ref_names.size();
-            ref_names.push_back(std::move(cur_name));
-            ref_seqs.push_back(std::move(cur_seq));
-        }
-        align_detail::check_gz_eof(gz, cfg.ref_path);
-    }
+    // 1. Load reference contig metadata via .fai (O(1) RAM — never loads 3.1 GB whole genome!)
+    LazyRefStore ref_store(cfg.ref_path);
+    const auto& ref_names = ref_store.names;
+    const auto& ref_lens = ref_store.lens;
+    const auto& ref_tid_map = ref_store.tid_map;
 
     // Parse optional genomic region filter consistently for BOTH read and assembly candidates
     RegionFilter reg_flt;
@@ -905,7 +949,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
         reg_flt.active = true;
         reg_flt.tid = it->second;
         reg_flt.beg = 0;
-        reg_flt.end = (int64_t)ref_seqs[(size_t)reg_flt.tid].size();
+        reg_flt.end = ref_lens[(size_t)reg_flt.tid];
         if (colon != std::string::npos) {
             std::string span = cfg.region.substr(colon + 1);
             size_t dash = span.find('-');
@@ -946,11 +990,12 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
     HapCovMap cov_h1, cov_h2;
     std::vector<RawVariant> asm_vars;
     if (!cfg.hap1_bam.empty()) {
-        extract_hap_bam_variants(cfg.hap1_bam, cfg.ref_path, 0, ref_tid_map, ref_seqs, reg_flt, cov_h1, asm_vars);
+        extract_hap_bam_variants(cfg.hap1_bam, cfg.ref_path, 0, ref_tid_map, ref_store, reg_flt, cov_h1, asm_vars);
     }
     if (!cfg.hap2_bam.empty()) {
-        extract_hap_bam_variants(cfg.hap2_bam, cfg.ref_path, 1, ref_tid_map, ref_seqs, reg_flt, cov_h2, asm_vars);
+        extract_hap_bam_variants(cfg.hap2_bam, cfg.ref_path, 1, ref_tid_map, ref_store, reg_flt, cov_h2, asm_vars);
     }
+    ref_store.clear_cache();
 
     // 4. Unified deduplicated candidate union (Assembly + Proband Germline/SV Reads + Parent Reads)
     struct VarKey {
@@ -1038,7 +1083,14 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
                 rv.ref = r.ref;
                 rv.alt = alt_tok;
                 if (!r.is_sv) {
-                    left_normalize_variant(ref_seqs[(size_t)rtid], rv.pos0, rv.ref, rv.alt);
+                    {
+                        int64_t lb = std::max<int64_t>(0, rv.pos0 - 512);
+                        int64_t le = std::min<int64_t>(ref_lens[(size_t)rtid], rv.pos0 + (int64_t)rv.ref.size() + 64);
+                        std::string lsl = ref_store.fetch_slice(rtid, lb, le);
+                        int64_t rel_p0 = rv.pos0 - lb;
+                        left_normalize_variant(lsl, rel_p0, rv.ref, rv.alt);
+                        rv.pos0 = lb + rel_p0;
+                    }
                     rv.vt = classify_vt(rv.ref, rv.alt, rv.is_sv, rv.svtype, rv.svlen);
                     rv.end0 = rv.pos0 + (int64_t)rv.ref.size();
                 } else {
@@ -1063,8 +1115,9 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
     };
 
     ingest_chiasm_records(prob_col.calls, true);
-    if (has_mat) ingest_chiasm_records(mat_col.calls, false);
-    if (has_pat) ingest_chiasm_records(pat_col.calls, false);
+    { std::vector<VcfRecord>().swap(prob_col.calls); }
+    if (has_mat) { ingest_chiasm_records(mat_col.calls, false); std::vector<VcfRecord>().swap(mat_col.calls); }
+    if (has_pat) { ingest_chiasm_records(pat_col.calls, false); std::vector<VcfRecord>().swap(pat_col.calls); }
 
     std::vector<RawVariant> cands;
     cands.reserve(small_map.size() + sv_list.size());
@@ -1085,7 +1138,6 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
             bool merged = false;
             if (cur.vt == "INDEL" && !cur.is_sv) {
                 int cur_delta = (int)cur.alt.size() - (int)cur.ref.size();
-                const std::string& rseq = ref_seqs[(size_t)cur.tid];
                 for (int back = (int)dedup.size() - 1; back >= 0; --back) {
                     auto& prev = dedup[(size_t)back];
                     if (prev.tid != cur.tid || cur.pos0 - prev.pos0 > 25) break;
@@ -1094,11 +1146,13 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
                     if (prev_delta != cur_delta) continue;
                     int64_t w0 = std::min(prev.pos0, cur.pos0);
                     int64_t w1 = std::max(prev.pos0 + (int64_t)prev.ref.size(), cur.pos0 + (int64_t)cur.ref.size());
-                    if (w0 < 0 || w1 > (int64_t)rseq.size() || w1 - w0 > 120) continue;
-                    std::string h_prev = rseq.substr((size_t)w0, (size_t)(prev.pos0 - w0)) + prev.alt
-                                       + rseq.substr((size_t)(prev.pos0 + (int64_t)prev.ref.size()), (size_t)(w1 - (prev.pos0 + (int64_t)prev.ref.size())));
-                    std::string h_cur  = rseq.substr((size_t)w0, (size_t)(cur.pos0 - w0)) + cur.alt
-                                       + rseq.substr((size_t)(cur.pos0 + (int64_t)cur.ref.size()), (size_t)(w1 - (cur.pos0 + (int64_t)cur.ref.size())));
+                    if (w0 < 0 || w1 > ref_lens[(size_t)cur.tid] || w1 - w0 > 120) continue;
+                    std::string wseq = ref_store.fetch_slice(cur.tid, w0, w1);
+                    if ((int64_t)wseq.size() != w1 - w0) continue;
+                    std::string h_prev = wseq.substr(0, (size_t)(prev.pos0 - w0)) + prev.alt
+                                       + wseq.substr((size_t)(prev.pos0 + (int64_t)prev.ref.size() - w0));
+                    std::string h_cur  = wseq.substr(0, (size_t)(cur.pos0 - w0)) + cur.alt
+                                       + wseq.substr((size_t)(cur.pos0 + (int64_t)cur.ref.size() - w0));
                     if (h_prev == h_cur) {
                         prev.asm_h1 = prev.asm_h1 || cur.asm_h1;
                         prev.asm_h2 = prev.asm_h2 || cur.asm_h2;
@@ -1127,7 +1181,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
     int64_t max_read_ps = 0;
     for (const auto& c_ps : cands) if (c_ps.read_ps_id > max_read_ps) max_read_ps = c_ps.read_ps_id;
     int64_t max_ref_len = 0;
-    for (const auto& rsq : ref_seqs) if (static_cast<int64_t>(rsq.size()) > max_ref_len) max_ref_len = static_cast<int64_t>(rsq.size());
+    for (int64_t rln : ref_lens) if (rln > max_ref_len) max_ref_len = rln;
     int64_t next_asm_ps = (max_ref_len < 1500000000LL) ? (std::max(max_read_ps, max_ref_len) + 1) : (max_read_ps + 1);
     for (auto& rv : cands) {
         auto [c1, ps1] = cov_h1.query(rv.tid, rv.pos0);
@@ -1152,10 +1206,10 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
     }
 
     // 5. Direct multi-sample read-backed genotyping across ALL supplied samples
-    auto gl_prob = genotype_candidates_on_bam(cfg.proband_bam, cfg.ref_path, prob_col.cm, cands, ref_seqs, nt);
+    auto gl_prob = genotype_candidates_on_bam(cfg.proband_bam, cfg.ref_path, prob_col.cm, cands, ref_store, nt);
     std::vector<SampleGL> gl_mat, gl_pat;
-    if (has_mat) gl_mat = genotype_candidates_on_bam(cfg.maternal_bam, cfg.ref_path, mat_col.cm, cands, ref_seqs, nt);
-    if (has_pat) gl_pat = genotype_candidates_on_bam(cfg.paternal_bam, cfg.ref_path, pat_col.cm, cands, ref_seqs, nt);
+    if (has_mat) gl_mat = genotype_candidates_on_bam(cfg.maternal_bam, cfg.ref_path, mat_col.cm, cands, ref_store, nt);
+    if (has_pat) gl_pat = genotype_candidates_on_bam(cfg.paternal_bam, cfg.ref_path, pat_col.cm, cands, ref_store, nt);
 
     // 6. Unified Joint Bayesian Assembly + Read Reconciliation & Exact Mendelian Posterior
     // Fixed biological / model constants (documented openly):
@@ -1259,8 +1313,18 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
 
         // Calibrated assembly haplotype evidence weight derived smoothly from Pass-0 channel error rate
         bool is_indel = (rv.vt == "INDEL" || rv.is_sv);
-        int tr_l = (is_indel && rv.pos0 >= 0 && (size_t)rv.pos0 < ref_seqs[(size_t)rv.tid].size()) ? local_tandem_repeat_len(ref_seqs[(size_t)rv.tid], (size_t)rv.pos0) : 1;
-        bool pure_hp_l = is_indel && is_pure_hp_indel(ref_seqs[(size_t)rv.tid], rv.pos0, rv.ref, rv.alt);
+        int tr_l = 1;
+        bool pure_hp_l = false;
+        if (is_indel && rv.pos0 >= 0 && rv.pos0 < ref_lens[(size_t)rv.tid]) {
+            int64_t lb6 = std::max<int64_t>(0, rv.pos0 - 32);
+            int64_t le6 = std::min<int64_t>(ref_lens[(size_t)rv.tid], rv.pos0 + 128);
+            std::string sl6 = ref_store.fetch_slice(rv.tid, lb6, le6);
+            int64_t rp6 = rv.pos0 - lb6;
+            if (rp6 >= 0 && (size_t)rp6 < sl6.size()) {
+                tr_l = local_tandem_repeat_len(sl6, (size_t)rp6);
+                pure_hp_l = is_pure_hp_indel(sl6, rp6, rv.ref, rv.alt);
+            }
+        }
         int s_delta = (int)rv.alt.size() - (int)rv.ref.size();
         if (s_delta == 0) s_delta = 1;
         double e_ch = is_indel
@@ -1626,7 +1690,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
     hdr_ss << "##fileformat=VCFv4.3\n";
     hdr_ss << "##source=CHIASM-TrioJoint-v" << CHIASM_VERSION << "\n";
     for (size_t t = 0; t < ref_names.size(); ++t) {
-        hdr_ss << "##contig=<ID=" << ref_names[t] << ",length=" << ref_seqs[t].size() << ">\n";
+        hdr_ss << "##contig=<ID=" << ref_names[t] << ",length=" << ref_lens[t] << ">\n";
     }
     hdr_ss << "##ALT=<ID=DEL,Description=\"Deletion\">\n";
     hdr_ss << "##ALT=<ID=INS,Description=\"Insertion\">\n";
@@ -1693,11 +1757,20 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
             int ma_dp = std::max(gp.dp, gp2.dp);
             int ma_a1 = gp.ad_alt, ma_a2 = gp2.ad_alt;
             int ma_ref = std::max(0, ma_dp - ma_a1 - ma_a2);
-            int ma_tr_l = (!ma_is_snp && rv.pos0 >= 0 && (size_t)rv.pos0 < ref_seqs[(size_t)rv.tid].size())
-                ? local_tandem_repeat_len(ref_seqs[(size_t)rv.tid], (size_t)rv.pos0) : 1;
+            int ma_tr_l = 1;
+            bool ma_php = false;
+            if (!ma_is_snp && rv.pos0 >= 0 && rv.pos0 < ref_lens[(size_t)rv.tid]) {
+                int64_t lbm = std::max<int64_t>(0, rv.pos0 - 32);
+                int64_t lem = std::min<int64_t>(ref_lens[(size_t)rv.tid], rv.pos0 + 128);
+                std::string slm = ref_store.fetch_slice(rv.tid, lbm, lem);
+                int64_t rpm = rv.pos0 - lbm;
+                if (rpm >= 0 && (size_t)rpm < slm.size()) {
+                    ma_tr_l = local_tandem_repeat_len(slm, (size_t)rpm);
+                    ma_php = is_pure_hp_indel(slm, rpm, rv.ref, rv.alt);
+                }
+            }
             int ma_dl = static_cast<int>(rv.alt.size()) - static_cast<int>(rv.ref.size());
             if (ma_dl == 0) ma_dl = 1;
-            bool ma_php = !ma_is_snp && is_pure_hp_indel(ref_seqs[(size_t)rv.tid], rv.pos0, rv.ref, rv.alt);
             double e_ma = ma_is_snp ? prob_col.cm.e_sub_mean[0] : prob_col.cm.indel_err(0, ma_tr_l, ma_dl, ma_php);
             auto mpl = compute_multiallelic_pl(ma_ref, ma_a1, ma_a2, e_ma, prob_col.cm.e_hom_sub_emp, 0.0, prob_col.cm.k_het_emp);
             // Guarantee PL[1/2] == 0 strictly on coalesced multiallelics

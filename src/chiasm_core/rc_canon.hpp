@@ -35,6 +35,49 @@ inline uint8_t bam_comp4(uint8_t c) {
     return TBL[c & 0xF];
 }
 
+// Strictly RC-symmetric canonical sequence hash on full read sequence (for thinning tie-breaks).
+inline uint64_t canon_seq_hash_bam1(const bam1_t* b) {
+    static constexpr uint8_t C4_T[16] = {0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15};
+    uint64_t sf = 1469598103934665603ULL, sr = 1469598103934665603ULL;
+    const uint8_t* sq = bam_get_seq(b);
+    int ql = b->core.l_qseq;
+    for (int qi = 0; qi < ql; ++qi) {
+        sf ^= bam_seqi(sq, qi); sf *= 1099511628211ULL;
+        sr ^= C4_T[bam_seqi(sq, ql - 1 - qi)]; sr *= 1099511628211ULL;
+    }
+    return std::min(sf, sr);
+}
+
+// Strip all aux tags (MM/ML/mv/fi/ri/MD/etc. — never read inside ActiveComp/STEP 1B/1C)
+// while preserving QNAME, CIGAR, SEQ, QUAL, FLAG, MAPQ, and mate fields bit-identically!
+inline Bam1Ptr strip_bam1_aux(const bam1_t* src) {
+    Bam1Ptr dst(bam_init1());
+    if (!dst) throw std::runtime_error("bam_init1 failed in strip_bam1_aux");
+    const char* qn = bam_get_qname(src);
+    const size_t l_qname = std::strlen(qn);
+    const uint32_t n_cig = src->core.n_cigar;
+    const uint32_t* scig = bam_get_cigar(src);
+    const int32_t qlen = src->core.l_qseq;
+    const uint8_t* sseq = bam_get_seq(src);
+    const uint8_t* squal = bam_get_qual(src);
+    static constexpr char B2C[16] = {'=','A','C','M','G','R','S','V','T','W','Y','H','K','D','B','N'};
+    std::string seq_buf(static_cast<size_t>(std::max(0, qlen)), 'N');
+    std::string qual_buf(static_cast<size_t>(std::max(0, qlen)), '\0');
+    for (int32_t q = 0; q < qlen; ++q) {
+        seq_buf[q] = B2C[bam_seqi(sseq, q) & 0xF];
+        qual_buf[q] = static_cast<char>(squal[q]);
+    }
+    if (bam_set1(dst.get(), l_qname, qn, src->core.flag, src->core.tid, src->core.pos, src->core.qual,
+                 n_cig, n_cig > 0 ? scig : nullptr,
+                 src->core.mtid, src->core.mpos, src->core.isize,
+                 static_cast<size_t>(std::max(0, qlen)),
+                 qlen > 0 ? seq_buf.data() : nullptr,
+                 qlen > 0 ? qual_buf.data() : nullptr, 0) < 0) {
+        throw std::runtime_error("bam_set1 failed in strip_bam1_aux");
+    }
+    return dst;
+}
+
 // Exact Z_2 involution mapping a BAM alignment record into a local window [cb, ce):
 //   - forward (flip == false): shifts pos by -cb (all sequence/cigar/qual/flag unchanged).
 //   - mirrored (flip == true): pos' = ce - bam_endpos(src), reversed CIGAR, revcomp 4-bit SEQ,

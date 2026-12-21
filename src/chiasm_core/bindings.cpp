@@ -128,7 +128,7 @@ PYBIND11_MODULE(_core, m) {
         });
 
     m.def("calibrate_channel", &chiasm::calibrate_channel,
-          py::arg("bam_path"), py::arg("ref_path"), py::arg("region") = "");
+          py::arg("bam_path"), py::arg("ref_path"), py::arg("region") = "", py::arg("threads") = 1);
 
     m.def("run_call", [](const std::string& bam_path,
                          const std::string& ref_path,

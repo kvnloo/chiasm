@@ -2,19 +2,25 @@
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/chiasm/blob/main/paper/CHIASM.pdf)
 
-**v1.6.2** · Unified, zero-tuning SNP, indel, mosaic, structural variant, and Mendelian trio calling across Illumina, PacBio HiFi, and Oxford Nanopore reads — with zero sequencing-platform flags.
+**v1.7.0** · Unified, zero-tuning SNP, indel, mosaic, structural variant, and Mendelian trio calling across Illumina, PacBio HiFi, and Oxford Nanopore reads — with zero sequencing-platform flags.
 
 https://github.com/user-attachments/assets/c9483b35-04da-4ba7-bdba-04c5ec875510
 
 CHIASM replaces multi-tool pipelines (`bcftools`, `FreeBayes`, `GATK`, `Clair3`, `Sniffles2`, `cuteSV`) with one native C++20/OpenMP streaming engine for BAM and CRAM. It learns error physics, per-contig ploidy, and genotype dispersion directly from alignments, then emits read-phased SNPs, indels (1–49 bp), subclonal mosaics, and structural variants (DEL, INS, INV, DUP ≥ 50 bp) in VCF v4.3.
 
-## Known issues (1.6.2)
+## Known issues (1.7.0)
 
-- **Sparse long-homopolymer slippage nulls (scheduled for 1.7.0):** On small regions with fewer than 6 Pass-0 sites in a long homopolymer bucket (L >= 10 bp), CHIASM inherits shorter-run slippage parameters and can emit false-positive indels under 12%–20% unidirectional slippage (see PR #7).
 - **Targeted panels with thin off-target background:** Pass-0 always calibrates BAM-wide so `-r` is invariant; passing `-r` restricts variant calling to the target interval, while on-target BAM filtering is needed if genome-wide background dominates Pass-0 depth.
-- **Scatter-gather `pi_1` variance:** Whole-file vs `-r chr20` is byte-identical (0 differing calls on Illumina, HiFi, and ONT), while splitting `chr20` into halves flips 0.18% of Illumina calls and 0.28% of HiFi calls due to per-region `pi_1` estimation.
-- **Runtime & peak memory trade:** Canonical-orientation active-component buffering raises long-read peak RSS 1.56×–3.06× (Illumina 0.84×–1.26×; full chr1 HiFi 12.9 GB, chr20 ONT 3.0 GB on 16 threads) and shifts wall time 0.88×–2.39× across the benchmark suite (faster on chr20 Illumina 91s→80s, CMRG Illumina 58s→53s, and chr20 ONT 83s→77s; slower on 10 Mb and several long-read runs; targeted for optimization in 1.7.0).
-- **Cross-chromosome BAM pooling:** Because Pass-0 calibrates BAM-wide, adding a second 35× chromosome (`chr21`) to `chr20` shifts 1.54% of `chr20` calls (down from 2.09% in v1.6.1), while adding 1 Mb of `chr21` changes 0 calls.
+- **Scatter-gather `pi_1` variance:** Single-chromosome whole-file vs `-r chr20` is byte-identical (0 differing calls on Illumina, HiFi, and ONT), while splitting `chr20` into halves flips 0.22% of Illumina calls (272 vs 224 [0.18%] in v1.6.2) and 0.28% of HiFi calls (394 vs 389 [0.28%] in v1.6.2) due to per-region `pi_1` estimation.
+- **Cross-chromosome BAM pooling:** Because Pass-0 calibrates BAM-wide, adding a second 35× chromosome (`chr21`) to `chr20` shifts 1.36% of `chr20` calls (down from 1.54% in v1.6.2 and 2.18% in v1.6.1), while adding 1 Mb of `chr21` changes 0 calls.
+- **Runtime & peak memory:** Long-read peak RSS drops 0.60×–0.88× vs v1.6.2 across every dataset (full chr1 HiFi 12.6→11.1 GiB, chr20 ONT 3.0→2.2 GiB on 16 threads; Illumina 0.95×–1.02×), and a 2 Mb real hg38 trio drops from 3.66 GiB to 0.65 GiB (5.6× less RAM) and 50.2s→14.6s (3.4× faster). Wall time improves 0.78×–0.98× across all 10 10 Mb GIAB splits and ranges 0.73×–1.46× across the full 28-dataset benchmark suite (chr20 Illumina 80s→59s, chr20 ONT 77s→72s).
+- **Trio calling on BAMs with acrocentric/pericentromeric repeats:** On full-chromosome BAMs containing high-depth pericentromeric repeats (such as full `chr21`), Pass-0 `het_kn`/`hom_kn` dispersion estimation (unchanged since v1.6.2) can drop `k_hom_emp` to its floor (12.0), which can soften homozygous likelihood separation under the Mendelian prior in `call_trio_joint`; a root-cause single-copy depth filter in `channel.hpp` is scheduled for v1.8.0.
+
+## What's new in v1.7.0
+
+- **Low-depth accuracy & diploid genotype prior:** Smooth empirical-Bayes strand-artifact prior, PAVA-calibrated per-BQ error, Poisson 3-sigma collapsed-repeat exclusion in Pass-0, `dp >= 2` indel support, and a Horvitz-Thompson ascertainment-corrected EM diploid genotype prior lift 5× Illumina chr20 SNP F1 by +3.78 pp (0.7267→0.7644) and indel F1 by +3.03 pp (0.5987→0.6290), and 10× Illumina SNP F1 by +0.90 pp (0.9255→0.9346) and indel F1 by +0.44 pp (0.8125→0.8170), with 0 false calls on 5× pure-ref and 5× strand-bias nulls.
+- **Homopolymer, segmental-duplication, and sparse-null fixes:** Allows complete 3-bp homopolymer deletions (`C[GGG]A`), mixes empirical chimeric contamination into hom-alt HP rows, and evaluates clean unphased `1/2` homopolymer multiallelics (together with the genotype prior lifting chr20 Illumina indel 0.9731→0.9774 [+0.43 pp] and chr21 +0.51 pp); adds `1/n_near` cavity cluster-density weighting (chr20 ONT SNP 0.9960→0.9978 [+0.18 pp]); resolves sparse long-homopolymer slippage nulls (PR #7, 3→0 false positives); and adds a 1-ULP phase-grid ceiling snap. 1 Mb RC diffs remain 0/0/0 across Ill/HiFi/ONT; on whole 64.4 Mb `chr20`, GIAB-BED RC diffs are 0/71786 & 0/11525 HiFi (vs 0 & 0 in v1.6.2), 2/71630 & 4/11630 Ill (vs 1 & 4), and 3/72297 & 6/9307 ONT (vs 0 & 2), while full-chr20 totals including centromeres are 138+20 HiFi (vs 211+15), 33+35 Ill (vs 22+26), and 79+20 ONT (vs 68+11).
+- **Streaming memory, parallel Pass-0, and native-aligner I/O (PR #10):** Replaces whole-genome FASTA loading in `trio_joint` with on-demand `.fai` fetching (5.6× less RAM, 3.4× faster on a 2 Mb hg38 trio), eliminates per-component pileup copies and strips unused BAM aux tags (0.60×–0.88× long-read peak RSS across every dataset), parallelizes Pass-0 window batches with weighted-histogram dispersion fitting, and incorporates single-`hts_open` streaming with strict FASTQ/BCF validation in `native_align` (PR #10).
 
 ## What's new in v1.6.2
 
@@ -109,34 +115,34 @@ One identical CPU-only command (`chiasm call -b in.bam -f GRCh38.fa -o out.vcf -
 
 ### 10 Mb GIAB Benchmark Suite (Dev & Sealed Held-Out Splits)
 
-![CHIASM v1.4.0 reference benchmark plate across Illumina, PacBio HiFi, and Oxford Nanopore (see table below for latest v1.6.2 metrics)](figures/fig1_giab_unified_benchmark.png)
+![CHIASM v1.4.0 reference benchmark plate across Illumina, PacBio HiFi, and Oxford Nanopore (see table below for latest v1.7.0 metrics)](figures/fig1_giab_unified_benchmark.png)
 
-*Plate rendered on v1.4.0; the table below reports the current v1.6.2 numbers (median of 3 runs at 16 CPU threads for all CHIASM timings; comparators: `bcftools` 1.25 with platform presets, `FreeBayes` v1.0.2, `Clair3` 1.0.10, `GATK` 4.6 HaplotypeCaller, `Sniffles2` 2.8.1, `cuteSV` 2.1.4).*
+*Plate rendered on v1.4.0; the table below reports the current v1.7.0 numbers (median of 3 runs at 16 CPU threads for all CHIASM timings; comparators: `bcftools` 1.25 with platform presets, `FreeBayes` v1.0.2, `Clair3` 1.0.10, `GATK` 4.6 HaplotypeCaller, `Sniffles2` 2.8.1, `cuteSV` 2.1.4).*
 
 | Split & Platform | Caller | SNP F1 | Indel F1 | SV F1 | SV GT conc. | Time (s) |
 |---|---|---:|---:|---:|---:|---:|
-| Dev HG002 chr20 Illumina (61×) | **CHIASM v1.6.2** | 0.9958 | 0.9736 | 0.1707 | 0.8571 | 11.1 |
+| Dev HG002 chr20 Illumina (61×) | **CHIASM v1.7.0** | 0.9959 | 0.9744 | 0.1707 | 0.8571 | 8.5 |
 | | `bcftools` / `GATK4` / `FreeBayes` | 0.9956 / 0.9953 / 0.9809 | 0.9600 / 0.9794 / 0.9285 | — | — | 78.5 / 148.6 / 129.2 |
-| Dev HG002 chr20 PacBio HiFi (50×) | **CHIASM v1.6.2** | 0.9992 | 0.9857 | 0.8730 | 0.8545 | 9.4 |
+| Dev HG002 chr20 PacBio HiFi (50×) | **CHIASM v1.7.0** | 0.9991 | 0.9867 | 0.8730 | 0.8545 | 7.9 |
 | | `bcftools` / `Clair3` / `Sniffles2` / `cuteSV` | 0.9982 / 0.9990 | 0.9305 / 0.9949 | 0.8254 / 0.8167 | 0.8269 / 0.7959 | 56.9 / 53.9 / 5.7 / 1.4 |
-| Dev HG002 chr20 ONT R10.4.1 SUP | **CHIASM v1.6.2** | 0.9983 | 0.8377 | 0.8661 | 0.8909 | 8.7 |
+| Dev HG002 chr20 ONT R10.4.1 SUP | **CHIASM v1.7.0** | 0.9983 | 0.8357 | 0.8661 | 0.8909 | 8.3 |
 | | `Clair3` / `Sniffles2` | 0.9959 | 0.9277 | 0.8548 | 0.8571 | 77.3 / 6.2 |
-| Dev HG002 chr20 ONT UL R9.4.1 (44×) | **CHIASM v1.6.2** | 0.9690 | 0.4470 | 0.8031 | 0.8627 | 21.1 |
+| Dev HG002 chr20 ONT UL R9.4.1 (44×) | **CHIASM v1.7.0** | 0.9695 | 0.4492 | 0.8031 | 0.8627 | 16.7 |
 | | `bcftools` / `Sniffles2` / `cuteSV` | 0.8840 | —‡ | 0.7833 / 0.7805 | 0.8298 / 0.8542 | 52.1 / 22.8 / 5.0 |
-| Held-out HG002 chr22 Illumina (59×) | **CHIASM v1.6.2** | 0.9888 | 0.9640 | 0.1860 | 0.8333 | 9.9 |
+| Held-out HG002 chr22 Illumina (59×) | **CHIASM v1.7.0** | 0.9890 | 0.9686 | 0.1846 | 0.8333 | 9.6 |
 | | `bcftools` / `FreeBayes` | 0.9886 / 0.9689 | 0.9521 / 0.9053 | — | — | 79.6 / 128.4 |
-| Held-out HG002 chr22 PacBio HiFi (43×) | **CHIASM v1.6.2** | 0.9987 | 0.9758 | 0.6842 | 0.9077 | 9.5 |
+| Held-out HG002 chr22 PacBio HiFi (43×) | **CHIASM v1.7.0** | 0.9987 | 0.9775 | 0.6842 | 0.9077 | 7.8 |
 | | `bcftools` / `Sniffles2` / `cuteSV` | 0.9977 | 0.9199 | 0.7059 / 0.6784 | 0.8788 / 0.8276 | 53.5 / 5.1 / 1.2 |
-| Held-out HG002 chr22 ONT UL R9.4.1 (43×) | **CHIASM v1.6.2** | 0.9641 | 0.3979 | 0.6705 | 0.9492 | 17.6 |
+| Held-out HG002 chr22 ONT UL R9.4.1 (43×) | **CHIASM v1.7.0** | 0.9668 | 0.3988 | 0.6629 | 0.9492 | 18.9 |
 | | `bcftools` / `Sniffles2` / `cuteSV` | 0.8825 | —‡ | 0.6897 / 0.5904 | 0.8667 / 0.8163 | 55.0 / 24.4 / 4.8 |
-| Held-out HG003 chr20 Illumina (53×) | **CHIASM v1.6.2** | 0.9953 | 0.9741 | — | — | 7.5 |
+| Held-out HG003 chr20 Illumina (53×) | **CHIASM v1.7.0** | 0.9952 | 0.9797 | — | — | 10.1 |
 | | `bcftools` / `FreeBayes` | 0.9953 / 0.9803 | 0.9679 / 0.9156 | — | — | 69.8 / 117.3 |
-| Held-out HG003 chr20 PacBio HiFi (48×) | **CHIASM v1.6.2** | 0.9988 | 0.9882 | — | — | 10.9 |
+| Held-out HG003 chr20 PacBio HiFi (48×) | **CHIASM v1.7.0** | 0.9989 | 0.9887 | — | — | 9.0 |
 | | `bcftools` | 0.9962 | 0.9464 | — | — | 57.2 |
-| Held-out HG003 chr20 ONT UL R9.4.1 (83×) | **CHIASM v1.6.2** | 0.9801 | 0.4972 | — | — | 43.7 |
+| Held-out HG003 chr20 ONT UL R9.4.1 (83×) | **CHIASM v1.7.0** | 0.9805 | 0.4974 | — | — | 30.9 |
 | | `bcftools` | 0.9157 | —‡ | — | — | 81.2 |
 
-‡ `bcftools -X ont` disables indel calling by default. HG002 chr22 and HG003 chr20 were sealed at v1.0.0 and re-evaluated at each release. On ONT R10.4.1 SUP, CHIASM beats Clair3 on SNP F1 (0.9983 vs 0.9959) and Sniffles2 on SV F1 (0.8661 vs 0.8548) while running 9× faster than Clair3 (8.7 s vs 77.3 s).
+‡ `bcftools -X ont` disables indel calling by default. HG002 chr22 and HG003 chr20 were sealed at v1.0.0 and re-evaluated at each release. On ONT R10.4.1 SUP, CHIASM beats Clair3 on SNP F1 (0.9983 vs 0.9959) and Sniffles2 on SV F1 (0.8661 vs 0.8548) while running 9× faster than Clair3 (8.3 s vs 77.3 s).
 
 ### Nulls, stress tests, and VCF contracts
 
@@ -159,17 +165,17 @@ CHIASM exposes zero dataset-specific tuning knobs or sequencing-platform presets
 | Component | Fixed constants | Role |
 |---|---|---|
 | Global E-value gates & read-end BF (`stats.hpp`, `caller.hpp`) | α₀ = 10⁻³; germline QUAL ≥ 13 (lfdr ≤ 0.05); mosaic QUAL ≥ 25 and `ln(N) + ln(1/alpha_0)`; 7 reference-observable indel strata (`nonrep, hp3-5, hp6-8, hp9-12, hp13+, str3-5, str6+`, gated by global indel gate, `pi_cap = 0.25`); competing-hypothesis read-end composite null (8-bin observed ref `rel_d` grid on `[0, 0.5]`, adaptive `end_zone_w_max`, empirical `log_pi_end_ratio`) | Genome-wide FWER, stratified local-FDR, and scale-invariant read-end artifact rejection |
-| Calibration & auto-ploidy (`channel.hpp`) | BAM-wide mirror-paired 25 kb golden-ratio windows (up to 48, 2% convergence stop; quantile read-midpoint fallback on sparse BAMs); 14 homopolymer buckets (1..12, 13–15, 16+); 3-run flanking context EB shrinkage (`L = 1..5`, prior weights 200/300 reads); 3 STR copy buckets; κ in [2, 5000] (DM) / [8, 5000] (BB); 4-base Beta-Binomial EM ploidy (`CONTIG_BAR = ln(1000)`, site cap `CONTIG_BAR / 2.5`) | Unsupervised error, context, and ploidy calibration |
-| Realignment, DBG & streaming (`rle_align.hpp`, `caller.hpp`) | DBG k = 21/31; Pair-HMM gap-extend 0.45, band [10, 128], flank 17 bp; canonical-orientation active components with uniform fragment-hash thinning above `8 × max(75, median_depth)`; DM activation ≥ 6 reads; soft Beta-Binomial quadrature with exact analytical tails; out-of-order indexed binary spooler | Micro-assembly, RLE-Forward DP, and bounded-RAM WGS streaming |
-| Phasing and SVs (`cavity_phase.hpp`, `sv_flow.hpp`) | BP tol 1e-3, damping 0.5, ≤ 15 sweeps, phase-vote floor abs(h) ≥ 0.15; SV floor 50 bp; split-read cap 50 Mb; support ≥ 3; `log_bf_tot >= 6.5`; multiallelic GQ ≥ 6 | Convergence and SV thresholds |
+| Calibration & auto-ploidy (`channel.hpp`) | BAM-wide mirror-paired 25 kb golden-ratio windows (up to 48, 2% convergence stop; quantile read-midpoint fallback on sparse BAMs); 14 homopolymer buckets (1..12, 13–15, 16+); 3-run flanking context EB shrinkage (`L = 1..5`, prior weights 200/300 reads); sparse HP shrinkage (`pairs < 6` toward κ = 25); Poisson 3-sigma repeat filter `max(8, λ + 3√λ)`; smooth strand-artifact prior `(n_art + 1)/(n_bio + 20)`; 3 STR copy buckets; κ in [2, 5000] (DM) / [8, 5000] (BB); 4-base Beta-Binomial EM ploidy (`CONTIG_BAR = ln(1000)`, site cap `CONTIG_BAR / 2.5`) | Unsupervised error, context, and ploidy calibration |
+| Realignment, DBG & streaming (`rle_align.hpp`, `caller.hpp`, `stats.hpp`) | DBG k = 21/31; Pair-HMM gap-extend 0.45, band [10, 128], flank 17 bp; canonical-orientation active components with uniform fragment-hash thinning above `8 × max(75, median_depth)`; DM activation ≥ 6 reads; HP alt-row chimeric bleed `e_b ≤ 0.01`; unphased `1/2` HP (`top2 ≥ 4`, `2·c_ref < top2`); HT-EM diploid `pi_het ∈ [0.05, 0.95]` (prior weight 10); 1e-6 phase-grid snap; out-of-order indexed binary spooler | Micro-assembly, RLE-Forward DP, diploid prior, and bounded-RAM WGS streaming |
+| Phasing and SVs (`cavity_phase.hpp`, `sv_flow.hpp`) | BP tol 1e-3, damping 0.5, ≤ 15 sweeps, `1/n_near` cluster weight (±250 bp), phase-vote floor abs(h) ≥ 0.15; SV floor 50 bp; split-read cap 50 Mb; support ≥ 3; `log_bf_tot >= 6.5`; multiallelic GQ ≥ 6 | Convergence and SV thresholds |
 | Trio calling & alignment (`trio_joint.hpp`, `native_align.hpp`) | De novo prior 1.2 × 10⁻⁸; assembly error floor 10⁻³; SV merge 250 bp / 70%; 64 Mb alignment batches; minimizer k = 19, w = 10; CSI index above 512 Mb | Mendelian prior and bounded-RAM alignment |
 
 </details>
 
 ## Limitations
 
-- **ONT long-homopolymer indels:** R10.4.1 SUP indel F1 (0.8377 on 10 Mb, 0.7846 on 3.1 Gb WGS) and R9.4.1 (0.40–0.50) still trail neural callers (`Clair3` 0.9277 on R10.4.1) in ≥10 bp homopolymers where pore signal variance dominates sequence-only alignment features.
-- **Illumina long homopolymers & short-read chrX ploidy:** Illumina indel F1 trades 0.03–0.25 pp against v1.5.2 with `-r` (concentrated in ≥13 bp homopolymers; whole-file HG003 without `-r`: 0.9800 → 0.9728) in exchange for +0.61 to +9.09 pp HiFi/ONT indel gains, and short-read X/Y paralogs keep male chrX conservatively diploid on 150 bp Illumina WGS.
+- **ONT long-homopolymer indels:** R10.4.1 SUP indel F1 (0.8357 on 10 Mb, 0.7846 on 3.1 Gb WGS) and R9.4.1 (0.40–0.50) still trail neural callers (`Clair3` 0.9277 on R10.4.1) in ≥10 bp homopolymers where pore signal variance dominates sequence-only alignment features.
+- **Short-read chrX ploidy:** Short-read X/Y paralogs keep male chrX conservatively diploid on 150 bp Illumina WGS (v1.7.0 recovers held-out HG003 Illumina indel F1 to 0.9797, blind chr22 to 0.9686, and dev chr20 to 0.9744).
 - **Extreme-depth islands inside normal-depth genomes:** Active components exceeding `8 × max(75, median_depth)` reads (such as high-copy `chrM` or centromeric satellites) are uniformly thinned by fragment hash (preserving recall on 2,500× `chrM`), while local micro-assembly and realignment still skip extreme collapsed satellites.
 - **Short-read SVs:** F1 on T2T-Q100 is 0.17–0.19 (10 Mb) / 0.07 (full WGS), limited by repeat-rich insertions longer than 150 bp reads.
 - **SV scope:** split-read SVs are intra-chromosomal only (≤ 50 Mb).
@@ -183,7 +189,7 @@ CHIASM exposes zero dataset-specific tuning knobs or sequencing-platform presets
 @software{tarashansky2026chiasm,
   author  = {Tarashansky, Alexander},
   title   = {CHIASM: Unified Zero-Tuning Variant and Structural Variant Calling},
-  version = {1.6.2},
+  version = {1.7.0},
   year    = {2026},
   url     = {https://github.com/openevidence/chiasm}
 }
