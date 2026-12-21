@@ -162,13 +162,22 @@ static inline bool hts_next_line(htsFile* fp, kstring_t& ks, std::string& out, c
     out.assign(ks.s, (ks.l > 0 && ks.s[ks.l - 1] == '\r') ? ks.l - 1 : ks.l);
     return true;
 }
+static inline void validate_text_query_format(const htsFormat* fmt, const std::string& path) {
+    if (!fmt) throw std::runtime_error("Cannot determine query format: " + path);
+    if (fmt->compression != no_compression && fmt->compression != gzip && fmt->compression != bgzf) {
+        throw std::runtime_error("Unsupported query compression in: " + path);
+    }
+    if (fmt->format == cram || fmt->format == htsget || fmt->format == hts_crypt4gh_format || fmt->format == binary_format) {
+        throw std::runtime_error("Unsupported query format in: " + path);
+    }
+}
 
 static inline std::vector<QuerySeq> load_query_sequences(const std::string& path) {
     std::vector<QuerySeq> out;
     SamFileLocalPtr fp(hts_open(path.c_str(), "r"));
     if (!fp) throw std::runtime_error("Cannot open query sequence file: " + path);
     const htsFormat* fmt = hts_get_format(fp.get());
-    if (fmt && (fmt->format == bam || fmt->format == sam || fmt->format == cram)) {
+    if (fmt && (fmt->format == bam || fmt->format == sam)) {
         BamHdrLocalPtr hdr(sam_hdr_read(fp.get()));
         if (!hdr) throw std::runtime_error("Cannot read BAM/uBAM header: " + path);
         Bam1LocalPtr b(bam_init1());
@@ -201,6 +210,7 @@ static inline std::vector<QuerySeq> load_query_sequences(const std::string& path
         return out;
     }
 
+    validate_text_query_format(fmt, path);
     KStrGuard ksg;
     std::string line;
     while (hts_next_line(fp.get(), ksg.ks, line, path)) {
@@ -255,17 +265,17 @@ struct StreamingQueryReader {
     std::string pending_line;
     bool has_pending = false;
 
-    explicit StreamingQueryReader(const std::string& p, const std::string& ref_fasta = "") : path(p) {
+    explicit StreamingQueryReader(const std::string& p) : path(p) {
         sam_fp.reset(hts_open(path.c_str(), "r"));
         if (!sam_fp) throw std::runtime_error("Cannot open query sequence file: " + path);
         const htsFormat* fmt = hts_get_format(sam_fp.get());
-        is_sam = (fmt && (fmt->format == bam || fmt->format == sam || fmt->format == cram));
+        is_sam = (fmt && (fmt->format == bam || fmt->format == sam));
         if (is_sam) {
-            if (fmt->format == cram && !ref_fasta.empty() && hts_set_fai_filename(sam_fp.get(), ref_fasta.c_str()) != 0)
-                throw std::runtime_error("Cannot attach reference FASTA for CRAM query: " + ref_fasta);
             sam_hdr.reset(sam_hdr_read(sam_fp.get()));
             if (!sam_hdr) throw std::runtime_error("Cannot read BAM/uBAM header: " + path);
             sam_b.reset(bam_init1());
+        } else {
+            validate_text_query_format(fmt, path);
         }
     }
 
@@ -1507,7 +1517,7 @@ inline AlignStats native_align_to_bam(
 
     // Stream queries in bounded 64 Mb batches (~256 MB peak per batch regardless of WGS coverage!)
     constexpr size_t BATCH_MAX_BASES = 64ULL << 20;
-    StreamingQueryReader reader(query_path, ref_fasta);
+    StreamingQueryReader reader(query_path);
     AlignStats stats;
     std::vector<QuerySeq> queries;
     std::vector<BuiltAln> batch_alns;
