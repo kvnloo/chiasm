@@ -188,6 +188,8 @@ CHIASM exposes zero dataset-specific tuning knobs or sequencing-platform presets
 
 ## Limitations
 
+- Known issue (1.8.0 and 1.9.0): on samples at about 5 to 10x, the estimated error rate can be far too high on chromosomes with collapsed repeats. On HG002 chr21 at 5x this gave 5,564 wrong SNP genotypes, against 2,162 with a corrected rate (measured on v1.8.0; same code in v1.9.0). The low-depth results shown here are from chr20, which is not affected. A fix is in progress.
+
 - **ONT long-homopolymer indels:** R10.4.1 SUP indel F1 (0.8398 on 10 Mb, 0.7846 on 3.1 Gb WGS) and R9.4.1 (0.40–0.50) still trail neural callers (`Clair3` 0.9277 on R10.4.1) in ≥10 bp homopolymers where pore signal variance dominates sequence-only alignment features.
 - **Short-read chrX ploidy:** Short-read X/Y paralogs keep male chrX conservatively diploid on 150 bp Illumina WGS (v1.9.0 reaches 0.9807 held-out HG003 Illumina indel F1, 0.9732 blind chr22, and 0.9746 dev chr20).
 - **Extreme-depth islands inside normal-depth genomes:** Active components exceeding `8 × max(75, median_depth)` reads (such as high-copy `chrM` or centromeric satellites) are uniformly thinned by fragment hash (preserving recall on 2,500× `chrM`), while local micro-assembly and realignment still skip extreme collapsed satellites.
