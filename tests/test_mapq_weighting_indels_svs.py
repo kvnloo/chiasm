@@ -298,3 +298,61 @@ def test_mapq0_indels_and_svs_rejected_while_true_and_intermediate_mq_preserved(
             assert s["PL"][b * (b + 1) // 2 + a] == 0
         else:
             assert s["PL"][gt[0]] == 0
+
+
+@pytest.mark.parametrize("tied_fr", [False, True])
+def test_equal_length_insertion_split_keeps_mapq_weights(tmp_path: Path, tied_fr: bool) -> None:
+    """A same-position 1/2 insertion must get the same MAPQ-weighted support whether its two alleles
+    have equal lengths (split into two groups in STEP 1B) or different lengths (grouped by length)."""
+    rng = random.Random(1909)
+    L = 60_000
+    seq = [rng.choice("ACGT") for _ in range(L)]
+    true_dels = [2_000 + 1_500 * i for i in range(12)]
+    for p in true_dels:
+        seq[p : p + 12] = "CGATCAGTCGAT"
+    # (MAPQ, second allele) -> 3 loci each; the first allele is always A->AATGT.
+    loci = {}
+    for mapq in (60, 5, 1):
+        for ins2 in ("CTGT", "CTGTC"):
+            for _ in range(3):
+                p = 24_000 + 1_500 * len(loci)
+                seq[p : p + 24] = "AGATACGCTAGTCGATACGCTAGT"
+                loci[p] = (mapq, ins2)
+    ref = "".join(seq)
+    fa = _write_fa(tmp_path / "eq.fa", "chr1", ref)
+
+    recs: list[pysam.AlignedSegment] = []
+    for p in true_dels + list(loci):
+        mapq, ins2 = loci.get(p, (60, ""))
+        for i in range(40):
+            st, rev = p - 95 + i, bool((i // 2) % 2)
+            left = p + 1 - st
+            if p in loci:
+                ins = "ATGT" if i % 2 else ins2
+                s = ref[st : p + 1] + ins + ref[p + 1 : st + 150]
+                cig = [(0, left), (1, len(ins)), (0, 150 - left)]
+            elif i % 2:
+                s = ref[st : p + 1] + ref[p + 4 : st + 153]
+                cig = [(0, left), (2, 3), (0, 150 - left)]
+            else:
+                s, cig = ref[st : st + 150], [(0, 150)]
+            if tied_fr:  # fully overlapping mates: one molecule, no strand of its own
+                r1, r2 = (0x40, 0x80) if not rev else (0x80, 0x40)
+                recs.append(_mk_read(f"r{p}_{i}", st, s, cig, False, mapq, 0x23 | r1, st, 150))
+                recs.append(_mk_read(f"r{p}_{i}", st, s, cig, True, mapq, 0x3 | r2, st, -150))
+            else:
+                recs.append(_mk_read(f"r{p}_{i}", st, s, cig, rev, mapq))
+    bam = _write_bam(tmp_path / "eq.bam", "chr1", L, recs)
+    vcf = tmp_path / "eq.vcf"
+    chiasm.call_variants(bam, fa, str(vcf), threads=1, verbose=False)
+
+    got: dict[tuple[int, str], list] = {key: [] for key in loci.values()}
+    with pysam.VariantFile(str(vcf)) as fh:
+        for r in fh:
+            if r.pos - 1 in loci:
+                smp = r.samples[0]
+                got[loci[r.pos - 1]].append((sorted(smp["GT"]), smp["AD"][0], sorted(smp["AD"][1:])))
+    for ins2 in ("CTGT", "CTGTC"):
+        assert got[60, ins2] == [([1, 2], 0, [20, 20])] * 3
+        assert got[5, ins2] == [([1, 2], 12, [14, 14])] * 3  # w_mq = 0.684
+        assert got[1, ins2] == []  # w_mq = 0.206

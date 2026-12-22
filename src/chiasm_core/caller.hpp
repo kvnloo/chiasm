@@ -1135,6 +1135,45 @@ inline ChunkResult process_chunk(
         std::vector<std::string> seqs;
         std::vector<std::pair<uint32_t, uint8_t>> reads;
         std::vector<int> alt_d_raw;
+        double ws0 = 0.0, ws1 = 0.0, ws0_insp = 0.0, ws1_insp = 0.0;
+        int n_tied = 0;
+
+        // MAPQ-weighted support of one molecule; tied FR mates split 0.5/0.5 across strands.
+        bool add(const NormIndel& x) {
+            double w_mq = 1.0 - std::pow(10.0, -0.1 * static_cast<double>(x.mapq));
+            if (w_mq <= 0.0) return false;
+            bool x_insp = ((x.flags & 1) != 0);
+            if ((x.flags & 2) != 0) {
+                ++n_tied;
+                ws0 += 0.5 * w_mq; ws1 += 0.5 * w_mq;
+                if (x_insp) { ws0_insp += 0.5 * w_mq; ws1_insp += 0.5 * w_mq; }
+            } else if (x.strand == 0) {
+                ws0 += w_mq; if (x_insp) ws0_insp += w_mq;
+            } else {
+                ws1 += w_mq; if (x_insp) ws1_insp += w_mq;
+            }
+            mq_sum += w_mq * x.mapq;
+            w_mq_sum += w_mq;
+            reads.push_back({x.read_id, x.strand});
+            alt_d_raw.push_back(x.d_raw);
+            return true;
+        }
+
+        // Round the accumulated weights to integer strand counts (molecule-conserving when tied mates are odd).
+        int finalize() {
+            if ((n_tied & 1) != 0) {
+                conserve_weighted_split(ws0, ws1, s0, s1, false);
+                conserve_weighted_split(ws0_insp, ws1_insp, s0_insp, s1_insp, false);
+            } else {
+                s0 = static_cast<int>(std::llround(ws0));
+                s1 = static_cast<int>(std::llround(ws1));
+                s0_insp = static_cast<int>(std::llround(ws0_insp));
+                s1_insp = static_cast<int>(std::llround(ws1_insp));
+            }
+            s0_insp = std::min(s0, s0_insp);
+            s1_insp = std::min(s1, s1_insp);
+            return s0 + s1;
+        }
     };
 
     size_t ni_i = 0;
@@ -1194,43 +1233,14 @@ inline ChunkResult process_chunk(
             g.pos0 = p0; g.len = cur_len;
             g.ref_s = norm_indels[gi_s].ref_s;
             g.alt_s = norm_indels[gi_s].alt_s;
-            double ws0 = 0.0, ws1 = 0.0, ws0_insp = 0.0, ws1_insp = 0.0;
-            int n_tied_g = 0;
             uint32_t prev_rid = UINT32_MAX;
             for (size_t k = gi_s; k < gi_e; ++k) {
                 const auto& x = norm_indels[k];
                 if (x.read_id == prev_rid) continue;
                 prev_rid = x.read_id;
-                double w_mq = 1.0 - std::pow(10.0, -0.1 * static_cast<double>(x.mapq));
-                if (w_mq <= 0.0) continue;
-                bool x_insp = ((x.flags & 1) != 0);
-                if ((x.flags & 2) != 0) {
-                    ++n_tied_g;
-                    ws0 += 0.5 * w_mq; ws1 += 0.5 * w_mq;
-                    if (x_insp) { ws0_insp += 0.5 * w_mq; ws1_insp += 0.5 * w_mq; }
-                } else if (x.strand == 0) {
-                    ws0 += w_mq; if (x_insp) ws0_insp += w_mq;
-                } else {
-                    ws1 += w_mq; if (x_insp) ws1_insp += w_mq;
-                }
-                g.mq_sum += w_mq * x.mapq;
-                g.w_mq_sum += w_mq;
-                if (cur_len > 0) g.seqs.push_back(x.alt_s.substr(1));
-                g.reads.push_back({x.read_id, x.strand});
-                g.alt_d_raw.push_back(x.d_raw);
+                if (g.add(x) && cur_len > 0) g.seqs.push_back(x.alt_s.substr(1));
             }
-            if ((n_tied_g & 1) != 0) {
-                conserve_weighted_split(ws0, ws1, g.s0, g.s1, false);
-                conserve_weighted_split(ws0_insp, ws1_insp, g.s0_insp, g.s1_insp, false);
-            } else {
-                g.s0 = static_cast<int>(std::llround(ws0));
-                g.s1 = static_cast<int>(std::llround(ws1));
-                g.s0_insp = static_cast<int>(std::llround(ws0_insp));
-                g.s1_insp = static_cast<int>(std::llround(ws1_insp));
-            }
-            int tot = g.s0 + g.s1;
-            g.s0_insp = std::min(g.s0, g.s0_insp);
-            g.s1_insp = std::min(g.s1, g.s1_insp);
+            int tot = g.finalize();
             if (tot >= 2) {
                 bool split_eq_ins = false;
                 if (g.len > 0 && g.seqs.size() >= 6) {
@@ -1265,15 +1275,9 @@ inline ChunkResult process_chunk(
                             };
                             size_t da = ham(iseq, top1_s), db = ham(iseq, top2_s);
                             if (da == db) continue;
-                            IndelGroup& tgt = (da < db) ? ga : gb;
-                            if (x.strand == 0) { tgt.s0++; if (x.flags & 1) tgt.s0_insp++; }
-                            else               { tgt.s1++; if (x.flags & 1) tgt.s1_insp++; }
-                            double w_mq = 1.0 - std::pow(10.0, -0.1 * static_cast<double>(x.mapq));
-                            tgt.mq_sum += w_mq * x.mapq; tgt.w_mq_sum += w_mq;
-                            tgt.reads.push_back({x.read_id, x.strand});
-                            tgt.alt_d_raw.push_back(x.d_raw);
+                            ((da < db) ? ga : gb).add(x);
                         }
-                        if (ga.s0 + ga.s1 >= 2 && gb.s0 + gb.s1 >= 2) {
+                        if (ga.finalize() >= 2 && gb.finalize() >= 2) {
                             groups.push_back(std::move(ga));
                             groups.push_back(std::move(gb));
                             split_eq_ins = true;
