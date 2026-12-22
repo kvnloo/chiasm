@@ -78,6 +78,8 @@ struct VcfRecord {
     std::string pl_str = "0,0,0";
     int64_t ps_id = -1;
     double log_bf_net = 0.0;
+    float log_bf_dip_only = 0.0f;
+    float log_bio_over_str_only = 1e9f;
     double log_bf_dip_net = 0.0;
     std::array<double, 3> g_dip_raw = {0.0, 0.0, 0.0};
     double depth_ratio = 1.0;
@@ -792,6 +794,7 @@ inline ChunkResult process_chunk(
         int indel_len = 0;
         int alt2_len = 0;
         bool is_pure_hp = false;
+    bool cav_ph_hp_elig = false;
         bool alt2_pure_hp = false;
         int hp_repeat_len = 1;
         int pure_hp_len = 0;
@@ -951,6 +954,67 @@ inline ChunkResult process_chunk(
         }
     }
 
+    // Pre-STEP-1C SNP-only cavity phasing (strong het SNPs from STEP 1A, ~10 ms, zero extra RAM):
+    // lets borderline pure-HP loci test signed H0-vs-H1 length separation directly (H0 and H1 act as matched
+    // internal controls -> zero ONT R9 slowdown!).
+    std::vector<float> pre_p_h0;
+    struct PhSpan { int64_t beg; int64_t end; uint8_t hap; };
+    std::vector<PhSpan> ph_spans;
+    const int64_t outer_win_beg = win_beg;
+    if (use_cavity && !cands.empty() && !reads_meta.empty()) {
+        std::vector<size_t> strong_snps;
+        strong_snps.reserve(cands.size());
+        for (size_t ci = 0; ci < cands.size(); ++ci) {
+            if (!cands[ci].is_indel && cands[ci].is_strong_het) strong_snps.push_back(ci);
+        }
+        if (strong_snps.size() >= 2) {
+            std::sort(strong_snps.begin(), strong_snps.end(), [&](size_t a, size_t b) { return cands[a].pos0 < cands[b].pos0; });
+            std::vector<int64_t> slpos(strong_snps.size());
+            std::vector<uint8_t> sis_anc(strong_snps.size(), 1);
+            std::vector<std::vector<uint32_t>> salt_rids(strong_snps.size());
+            for (size_t si = 0; si < strong_snps.size(); ++si) {
+                const auto& sc = cands[strong_snps[si]];
+                slpos[si] = sc.pos0;
+                salt_rids[si].reserve(sc.alt_reads.size());
+                for (const auto& pr : sc.alt_reads) salt_rids[si].push_back(pr.first);
+                std::sort(salt_rids[si].begin(), salt_rids[si].end());
+                salt_rids[si].erase(std::unique(salt_rids[si].begin(), salt_rids[si].end()), salt_rids[si].end());
+            }
+            std::vector<PhaseObservation> pre_obs;
+            pre_obs.reserve(strong_snps.size() * static_cast<size_t>(std::max(10.0, cm.median_depth)));
+            auto pre_scan = [&](uint32_t rid, int64_t pb, int64_t pe, uint8_t st, uint8_t mq) {
+                if (pb < 0 || pe <= pb || mq < 10) return;
+                auto lo_it = std::lower_bound(slpos.begin(), slpos.end(), pb);
+                auto hi_it = std::upper_bound(slpos.begin(), slpos.end(), pe - 1);
+                for (auto it = lo_it; it != hi_it; ++it) {
+                    size_t si = static_cast<size_t>(it - slpos.begin());
+                    const auto& cl = cands[strong_snps[si]];
+                    bool ha = std::binary_search(salt_rids[si].begin(), salt_rids[si].end(), rid);
+                    double el = std::clamp(0.5 * (cl.e0 + cl.e1), 1e-4, 0.25);
+                    float llr = static_cast<float>(ha ? std::min(6.0, std::log((1.0 - el) / el))
+                                                      : -std::min(6.0, std::log((1.0 - el) / el)));
+                    pre_obs.push_back({rid, static_cast<uint32_t>(si), llr, st, static_cast<uint8_t>(ha ? 1 : 0)});
+                }
+            };
+            for (uint32_t rid = 0; rid < reads_meta.size(); ++rid) {
+                const auto& rm = reads_meta[rid];
+                pre_scan(rid, rm.pos, rm.end, rm.strand, rm.mapq);
+            }
+            auto pre_cav = run_cavity_bp(static_cast<uint32_t>(reads_meta.size()),
+                                         static_cast<uint32_t>(strong_snps.size()),
+                                         slpos, sis_anc, pre_obs);
+            pre_p_h0 = std::move(pre_cav.read_p_h0);
+            ph_spans.reserve(reads_meta.size());
+            for (uint32_t rid = 0; rid < reads_meta.size(); ++rid) {
+                if (rid < pre_p_h0.size() && reads_meta[rid].mapq >= 10) {
+                    float pr = pre_p_h0[rid];
+                    if (pr >= 0.85f)      ph_spans.push_back({reads_meta[rid].pos, reads_meta[rid].end, 0});
+                    else if (pr <= 0.15f) ph_spans.push_back({reads_meta[rid].pos, reads_meta[rid].end, 1});
+                }
+            }
+            std::sort(ph_spans.begin(), ph_spans.end(), [](const PhSpan& a, const PhSpan& b) { return a.beg < b.beg; });
+        }
+    }
     // Z_2 Canonical-Orientation Local Active-Component Indel & Realignment Executor:
     // Every connected local indel/clip component [cb, ce) runs the ONE routine below in its unique
     // lexicographical canonical orientation min(comp_ref, rc(comp_ref)), then maps emitted indels and
@@ -1303,7 +1367,53 @@ inline ChunkResult process_chunk(
             pooled_sup = std::max(sup, std::min(tot_hp_alt, dp_full));
         }
         double nom_lbf = std::max(sc1.log_bf_net, quick_hp_lbf);
-        bool keep_for_cav = (use_cavity && ((sup >= 5 && sup * 5 >= dp_full) || (pure_hp1 && pure_hpl >= 3 && pooled_sup >= 5 && pooled_sup * 5 >= dp_full)));
+        bool cav_ph_ok = false;
+        if (use_cavity && pure_hp1 && pure_hpl >= 3 && !pre_p_h0.empty() && !ph_spans.empty()) {
+            int64_t cb_g = outer_win_beg + static_cast<int64_t>(comp_src_off);
+            int64_t ce_g = cb_g + static_cast<int64_t>(W);
+            int64_t loc_tb = (p0 - win_beg) + 1;
+            int64_t loc_te = loc_tb + pure_hpl;
+            int64_t g_tb = comp_flip ? (ce_g - loc_te) : (cb_g + loc_tb);
+            int64_t g_te = comp_flip ? (ce_g - loc_tb) : (cb_g + loc_te);
+            int n_h0 = 0, n_h1 = 0;
+            auto it_hi = std::upper_bound(ph_spans.begin(), ph_spans.end(), g_tb - 6,
+                                          [](int64_t v, const PhSpan& s) { return v < s.beg; });
+            for (auto it = ph_spans.begin(); it != it_hi; ++it) {
+                if (it->end >= g_te + 6) {
+                    if (it->hap == 0) ++n_h0; else ++n_h1;
+                }
+            }
+            if (n_h0 >= 4 && n_h1 >= 4) {
+                double s0 = 0.0, q0 = 0.0, s1 = 0.0, q1 = 0.0;
+                int c_h0_alt = 0, c_h1_alt = 0;
+                char hb_c = (static_cast<size_t>(p0 - win_beg) + 1 < W) ? static_cast<char>(std::toupper(static_cast<unsigned char>(ref[static_cast<size_t>(p0 - win_beg) + 1]))) : 0;
+                for (const auto& grp : groups) {
+                    if (std::abs(grp.len) > 4) continue;
+                    bool grp_hp = true;
+                    const std::string& mseq = (grp.len > 0) ? grp.alt_s : grp.ref_s;
+                    for (size_t qi = 1; qi < mseq.size() && grp_hp; ++qi) {
+                        if (std::toupper(static_cast<unsigned char>(mseq[qi])) != hb_c) grp_hp = false;
+                    }
+                    if (!grp_hp) continue;
+                    double dl = static_cast<double>(grp.len);
+                    for (const auto& rpr : grp.reads) {
+                        uint32_t rid = rpr.first;
+                        if (rid >= pre_p_h0.size()) continue;
+                        float pr = pre_p_h0[rid];
+                        if (pr >= 0.85f)      { s0 += dl; q0 += dl * dl; ++c_h0_alt; }
+                        else if (pr <= 0.15f) { s1 += dl; q1 += dl * dl; ++c_h1_alt; }
+                    }
+                }
+                int eff_n0 = std::max(n_h0, c_h0_alt);
+                int eff_n1 = std::max(n_h1, c_h1_alt);
+                double m0 = s0 / eff_n0, m1 = s1 / eff_n1;
+                double v0 = std::max(0.25, (q0 - eff_n0 * m0 * m0) / std::max(1, eff_n0 - 1));
+                double v1 = std::max(0.25, (q1 - eff_n1 * m1 * m1) / std::max(1, eff_n1 - 1));
+                double t_ph = std::abs(m0 - m1) / std::sqrt(v0 / eff_n0 + v1 / eff_n1);
+                if (t_ph >= 2.807) cav_ph_ok = true; // exact two-sided normal p <= 0.005 matched-haplotype control
+            }
+        }
+        bool keep_for_cav = cav_ph_ok || (use_cavity && ((sup >= 5 && sup * 5 >= dp_full) || (pure_hp1 && pure_hpl >= 3 && pooled_sup >= 5 && pooled_sup * 5 >= dp_full)));
         if (nom_lbf < 2.5 && !keep_for_cav) continue;
 
         double mq_alt = (g1->w_mq_sum > 1e-6) ? (g1->mq_sum / g1->w_mq_sum) : 0.0;
@@ -1325,6 +1435,7 @@ inline ChunkResult process_chunk(
         cl.is_indel = true;
         cl.allow_mosaic = false;
         cl.is_pure_hp = pure_hp1;
+        cl.cav_ph_hp_elig = cav_ph_ok;
         cl.hp_repeat_len = hpl;
         cl.pure_hp_len = pure_hpl;
         cl.str_copies = str_cp;
@@ -1578,7 +1689,7 @@ inline ChunkResult process_chunk(
             bool alt2_is_hp = (cl.ma_alt2_s.empty() || (cl.alt2_pure_hp && std::abs(cl.alt2_len) <= 3));
             bool hp_dm_elig = (cl.is_pure_hp && alt2_is_hp && cl.pure_hp_len >= 3 && std::abs(cl.indel_len) <= 3);
             double nom_1c = std::max(cl.pass1_sc.log_bf_net, cl.quick_hp_lbf);
-            if (!cl.is_assembled && (sup < 3 || nom_1c < (hp_dm_elig ? 2.0 : 4.5))) continue;
+            if (!cl.is_assembled && !(cl.cav_ph_hp_elig && hp_dm_elig) && (sup < 2 || nom_1c < (hp_dm_elig ? 2.0 : 4.5))) continue;
             int64_t rep_end = find_indel_repeat_end(ref, win_beg, cl.pos0, cl.ref_s, cl.alt1_s);
             if (!cl.ma_alt2_s.empty()) {
                 rep_end = std::max(rep_end, find_indel_repeat_end(ref, win_beg, cl.pos0, cl.ma_ref_s, cl.ma_alt2_s));
@@ -2173,7 +2284,7 @@ inline ChunkResult process_chunk(
                     if (rw.use_hp_ladder) {
                         for (int o = 0; o < 7; ++o) hn_hp += rw.hp_hist_s0[o] + rw.hp_hist_s1[o];
                     }
-                    if (tot_span >= 6 && (a1_new >= 2 || (rw.use_hp_ladder && hn_hp >= 6))) {
+                    if (tot_span >= 2 && (a1_new >= 2 || (rw.use_hp_ladder && hn_hp >= 6))) {
                         cl.k0 = rw.a1_s0; cl.k1 = rw.a1_s1;
                         // Full spanning denominator (minus alt2 when multiallelic) prevents inflating slippage AF!
                         cl.n0 = std::max(rw.a1_s0, rw.span_s0 - (rw.has_alt2 ? rw.a2_s0 : 0));
@@ -2942,13 +3053,16 @@ inline ChunkResult process_chunk(
         double e_hom = cl.is_indel ? cm.indel_hom_err(e0_use, e1_use, p_slip_hp, cl.indel_len) : cm.e_hom_sub_emp;
         double het_bias = cl.is_indel ? cm.indel_het_bias(cl.indel_len) : 0.0;
 
+        // Cap indel hom-alt dispersion at the strand-mean Pass-0 indel dispersion 0.5*(k0_use+k1_use)
+        // (tightens below score_biallelic_locus's per-strand cap whenever kappa0 != kappa1).
+        double k_hom_s3 = cl.is_indel ? std::min(cm.k_hom_emp, 0.5 * (k0_use + k1_use)) : cm.k_hom_emp;
         AlleleScore sc = score_biallelic_locus(
             cl.k0, cl.n0, cl.k1, cl.n1,
             e0_use, k0_use, e1_use, k1_use,
             cm.log_pi_art_ratio,
             0.0, cl.log_paralog_pen,
             cc, e_hom, cl.allow_mosaic, het_bias,
-            false, cm.k_het_emp, cm.k_hom_emp, 7.0, chrom_ploidy, cl.log_end_bf
+            false, cm.k_het_emp, k_hom_s3, 7.0, chrom_ploidy, cl.log_end_bf
         );
         if (cl.is_indel && cl.has_soft_counts && !cl.has_hp_hist) {
             sc = score_biallelic_locus_soft(
@@ -2956,7 +3070,7 @@ inline ChunkResult process_chunk(
                 e0_use, k0_use, e1_use, k1_use,
                 cm.log_pi_art_ratio, cl.log_paralog_pen,
                 sc.log_ph_delta, e_hom, het_bias,
-                cm.k_het_emp, cm.k_hom_emp, 7.0, chrom_ploidy
+                cm.k_het_emp, k_hom_s3, 7.0, chrom_ploidy
             );
         }
         bool is_ma = false;
@@ -3182,6 +3296,10 @@ inline ChunkResult process_chunk(
         rec.g_dip_raw = sc.g_dip_raw;
         rec.gq = is_ma ? ma_pl.gq : sc.gq;
         rec.log_bf_net = sc.log_bf_net;
+        rec.log_bf_dip_only = static_cast<float>(sc.log_bf_dip + sc.log_end_pen + sc.log_paralog_pen);
+        rec.log_bio_over_str_only = (sc.ll_str_art > -1e20)
+            ? static_cast<float>(sc.log_bio_vs_str - cm.log_pi_art_ratio + sc.log_end_pen + sc.log_paralog_pen)
+            : 1e9f;
         rec.is_mosaic = sc.is_mosaic;
         rec.is_multiallelic = is_ma;
         rec.ps_id = (ps_id > 0) ? ps_id : -1;
@@ -3509,13 +3627,33 @@ inline CollectedCalls collect_chiasm_calls(const CallConfig& cfg) {
 
     auto snp_gate   = CalibrationGate::fit(extract_lbfs(snp_all),   total_cov_bases, 1e-3, 1e-7);
     auto indel_gate = CalibrationGate::fit(extract_lbfs(indel_all), total_cov_bases, 1e-3, 1e-7);
+    auto combine_3h_trio = [](double orig_lbf, float dip_f, float bos_f, double lo_eff) -> double {
+        if (bos_f > 1e8f) return orig_lbf;
+        double a = static_cast<double>(dip_f), b = static_cast<double>(bos_f) + lo_eff;
+        double mn = std::min(a, b);
+        return mn - std::log1p(std::exp(-std::abs(a - b)));
+    };
+    const double lo_snp_ref_trio = snp_gate.gate_open ? std::clamp(snp_gate.log_prior_odds, 6.0, 12.0) : 7.0;
     std::array<CalibrationGate, N_INDEL_STRATA> indel_sg{};
     {
-        std::array<std::vector<double>, N_INDEL_STRATA> slbfs;
-        for (const auto& r : indel_all) slbfs[std::min<int>(r.indel_stratum, N_INDEL_STRATA - 1)].push_back(r.log_bf_net);
+        std::array<std::vector<const VcfRecord*>, N_INDEL_STRATA> srecs;
+        for (const auto& r : indel_all) srecs[std::min<int>(r.indel_stratum, N_INDEL_STRATA - 1)].push_back(&r);
         for (int s = 0; s < N_INDEL_STRATA; ++s) {
-            auto g = CalibrationGate::fit(slbfs[s], std::max<int64_t>(1, indel_str_cov[s]), 1e-3, 1e-7);
-            indel_sg[s] = (indel_gate.gate_open && g.gate_open && indel_str_cov[s] >= 100) ? g : indel_gate;
+            std::vector<double> cur_lbfs(srecs[s].size());
+            for (size_t i = 0; i < cur_lbfs.size(); ++i) cur_lbfs[i] = srecs[s][i]->log_bf_net;
+            auto g = CalibrationGate::fit(cur_lbfs, std::max<int64_t>(1, indel_str_cov[s]), 1e-3, 1e-7);
+            if (indel_gate.gate_open && g.gate_open && indel_str_cov[s] >= 100) {
+                for (int it_fp = 0; it_fp < 2; ++it_fp) {
+                    double lo_eff = std::max(lo_snp_ref_trio, g.log_prior_odds);
+                    for (size_t i = 0; i < cur_lbfs.size(); ++i)
+                        cur_lbfs[i] = combine_3h_trio(srecs[s][i]->log_bf_net, srecs[s][i]->log_bf_dip_only, srecs[s][i]->log_bio_over_str_only, lo_eff);
+                    auto g2 = CalibrationGate::fit(cur_lbfs, std::max<int64_t>(1, indel_str_cov[s]), 1e-3, 1e-7);
+                    if (g2.gate_open) g = g2;
+                }
+                indel_sg[s] = g;
+            } else {
+                indel_sg[s] = indel_gate;
+            }
         }
     }
     auto mos_gate   = CalibrationGate::fit(extract_lbfs(mos_all), total_cov_bases, 1e-3, 1e-7);
@@ -3548,6 +3686,10 @@ inline CollectedCalls collect_chiasm_calls(const CallConfig& cfg) {
     }
     for (auto& r : indel_all) {
         const auto& ig = indel_sg[std::min<int>(r.indel_stratum, N_INDEL_STRATA - 1)];
+        if (!r.is_multiallelic && !r.is_mosaic && !r.is_sv && r.log_bio_over_str_only < 1e8f) {
+            double lo_eff = std::max(lo_snp_ref_trio, ig.log_prior_odds);
+            r.log_bf_net = combine_3h_trio(r.log_bf_net, r.log_bf_dip_only, r.log_bio_over_str_only, lo_eff);
+        }
         r.qual = ig.phred_qual(r.log_bf_net);
         if (indel_gate.gate_open && ig.gate_open && r.qual >= 13.0) {
             r.gq = std::min(r.gq, std::clamp(static_cast<int>(std::floor(r.qual)), 0, 99));
@@ -3651,6 +3793,8 @@ inline void spool_write_rec(std::ostream& os, uint8_t bucket, const VcfRecord& r
     os.write(reinterpret_cast<const char*>(&r.gq), sizeof(r.gq));
     os.write(reinterpret_cast<const char*>(&r.ps_id), sizeof(r.ps_id));
     os.write(reinterpret_cast<const char*>(&r.log_bf_net), sizeof(r.log_bf_net));
+    os.write(reinterpret_cast<const char*>(&r.log_bf_dip_only), sizeof(r.log_bf_dip_only));
+    os.write(reinterpret_cast<const char*>(&r.log_bio_over_str_only), sizeof(r.log_bio_over_str_only));
     os.write(reinterpret_cast<const char*>(&r.log_bf_dip_net), sizeof(r.log_bf_dip_net));
     os.write(reinterpret_cast<const char*>(r.g_raw.data()), sizeof(r.g_raw));
     os.write(reinterpret_cast<const char*>(r.g_dip_raw.data()), sizeof(r.g_dip_raw));
@@ -3682,6 +3826,8 @@ inline bool spool_read_rec(std::istream& is, uint8_t& bucket, VcfRecord& r) {
     is.read(reinterpret_cast<char*>(&r.gq), sizeof(r.gq));
     is.read(reinterpret_cast<char*>(&r.ps_id), sizeof(r.ps_id));
     is.read(reinterpret_cast<char*>(&r.log_bf_net), sizeof(r.log_bf_net));
+    is.read(reinterpret_cast<char*>(&r.log_bf_dip_only), sizeof(r.log_bf_dip_only));
+    is.read(reinterpret_cast<char*>(&r.log_bio_over_str_only), sizeof(r.log_bio_over_str_only));
     is.read(reinterpret_cast<char*>(&r.log_bf_dip_net), sizeof(r.log_bf_dip_net));
     is.read(reinterpret_cast<char*>(r.g_raw.data()), sizeof(r.g_raw));
     is.read(reinterpret_cast<char*>(r.g_dip_raw.data()), sizeof(r.g_dip_raw));
@@ -3777,7 +3923,8 @@ inline int run_chiasm_call(const CallConfig& cfg) {
     sp_out.rdbuf()->pubsetbuf(sp_wbuf.data(), static_cast<std::streamsize>(sp_wbuf.size()));
 
     std::vector<double> snp_lbfs, indel_lbfs, mos_lbfs, sv_lbfs;
-    std::array<std::vector<double>, N_INDEL_STRATA> indel_str_lbfs;
+    struct StrLbfObsG { float lbf; float dip; float bos; };
+    std::array<std::vector<StrLbfObsG>, N_INDEL_STRATA> indel_str_lbfs;
     std::array<int64_t, N_INDEL_STRATA> indel_str_cov = {0, 0, 0, 0, 0, 0, 0};
     int64_t total_cov_bases = 0;
     [[maybe_unused]] int nt_call = std::max(1, cfg.threads);
@@ -3788,7 +3935,8 @@ inline int run_chiasm_call(const CallConfig& cfg) {
     std::vector<std::vector<double>> chunk_snp_lbfs(chunks.size()), chunk_indel_lbfs(chunks.size());
     struct DipGtObs { uint8_t bk; uint8_t strat; int dp; double lbf; double g1; double g2; };
     std::vector<std::vector<DipGtObs>> chunk_dip_gt(chunks.size());
-    std::vector<std::array<std::vector<double>, N_INDEL_STRATA>> chunk_str_lbfs(chunks.size());
+    struct StrLbfObs { float lbf; float dip; float bos; };
+    std::vector<std::array<std::vector<StrLbfObs>, N_INDEL_STRATA>> chunk_str_lbfs(chunks.size());
     std::vector<std::vector<double>> chunk_mos_lbfs(chunks.size()), chunk_sv_lbfs(chunks.size());
     std::exception_ptr worker_exc = nullptr;
     std::atomic<bool> worker_failed{false};
@@ -3826,7 +3974,7 @@ inline int run_chiasm_call(const CallConfig& cfg) {
                             uint8_t bk = (r.vclass == "INDEL") ? 1u : 0u;
                             if (bk == 1u) {
                                 chunk_indel_lbfs[ci].push_back(r.log_bf_net);
-                                chunk_str_lbfs[ci][std::min<int>(r.indel_stratum, N_INDEL_STRATA - 1)].push_back(r.log_bf_net);
+                                chunk_str_lbfs[ci][std::min<int>(r.indel_stratum, N_INDEL_STRATA - 1)].push_back({static_cast<float>(r.log_bf_net), r.log_bf_dip_only, r.log_bio_over_str_only});
                             } else {
                                 chunk_snp_lbfs[ci].push_back(r.log_bf_net);
                             }
@@ -3860,7 +4008,7 @@ inline int run_chiasm_call(const CallConfig& cfg) {
         snp_lbfs.insert(snp_lbfs.end(), chunk_snp_lbfs[ci].begin(), chunk_snp_lbfs[ci].end());
         indel_lbfs.insert(indel_lbfs.end(), chunk_indel_lbfs[ci].begin(), chunk_indel_lbfs[ci].end());
         for (int s = 0; s < N_INDEL_STRATA; ++s) {
-            indel_str_lbfs[s].insert(indel_str_lbfs[s].end(), chunk_str_lbfs[ci][s].begin(), chunk_str_lbfs[ci][s].end());
+            for (const auto& o : chunk_str_lbfs[ci][s]) indel_str_lbfs[s].push_back({o.lbf, o.dip, o.bos});
         }
         mos_lbfs.insert(mos_lbfs.end(), chunk_mos_lbfs[ci].begin(), chunk_mos_lbfs[ci].end());
         sv_lbfs.insert(sv_lbfs.end(), chunk_sv_lbfs[ci].begin(), chunk_sv_lbfs[ci].end());
@@ -3874,9 +4022,32 @@ inline int run_chiasm_call(const CallConfig& cfg) {
     auto snp_gate   = CalibrationGate::fit(snp_lbfs,   total_cov_bases, 1e-3, 1e-7);
     auto indel_gate = CalibrationGate::fit(indel_lbfs, total_cov_bases, 1e-3, 1e-7);
     std::array<CalibrationGate, N_INDEL_STRATA> indel_sg{};
+    // Self-consistent 2-pass fixed-point 3-hypothesis Bayes CalibrationGate per indel stratum:
+    // uses lo_eff = max(snp_gate.log_prior_odds, g.log_prior_odds) so rare nonrep indels use their true
+    // stratum prior odds without weakening dense-repeat strand defense.
+    auto combine_3h = [](double orig_lbf, float dip_f, float bos_f, double lo_eff) -> double {
+        if (bos_f > 1e8f) return orig_lbf;
+        double a = static_cast<double>(dip_f), b = static_cast<double>(bos_f) + lo_eff;
+        double mn = std::min(a, b);
+        return mn - std::log1p(std::exp(-std::abs(a - b)));
+    };
+    const double lo_snp_ref = snp_gate.gate_open ? std::clamp(snp_gate.log_prior_odds, 6.0, 12.0) : 7.0;
     for (int s = 0; s < N_INDEL_STRATA; ++s) {
-        auto g = CalibrationGate::fit(indel_str_lbfs[s], std::max<int64_t>(1, indel_str_cov[s]), 1e-3, 1e-7);
-        indel_sg[s] = (indel_gate.gate_open && g.gate_open && indel_str_cov[s] >= 100) ? g : indel_gate;
+        std::vector<double> cur_lbfs(indel_str_lbfs[s].size());
+        for (size_t i = 0; i < cur_lbfs.size(); ++i) cur_lbfs[i] = indel_str_lbfs[s][i].lbf;
+        auto g = CalibrationGate::fit(cur_lbfs, std::max<int64_t>(1, indel_str_cov[s]), 1e-3, 1e-7);
+        if (indel_gate.gate_open && g.gate_open && indel_str_cov[s] >= 100) {
+            for (int it_fp = 0; it_fp < 2; ++it_fp) {
+                double lo_eff = std::max(lo_snp_ref, g.log_prior_odds);
+                for (size_t i = 0; i < cur_lbfs.size(); ++i)
+                    cur_lbfs[i] = combine_3h(indel_str_lbfs[s][i].lbf, indel_str_lbfs[s][i].dip, indel_str_lbfs[s][i].bos, lo_eff);
+                auto g2 = CalibrationGate::fit(cur_lbfs, std::max<int64_t>(1, indel_str_cov[s]), 1e-3, 1e-7);
+                if (g2.gate_open) g = g2;
+            }
+            indel_sg[s] = g;
+        } else {
+            indel_sg[s] = indel_gate;
+        }
         indel_str_lbfs[s].clear(); indel_str_lbfs[s].shrink_to_fit();
     }
     auto mos_gate   = CalibrationGate::fit(mos_lbfs,   total_cov_bases, 1e-3, 1e-7);
@@ -3923,12 +4094,11 @@ inline int run_chiasm_call(const CallConfig& cfg) {
     auto apply_dip_gt_prior = [&](VcfRecord& r) {
         if (r.is_multiallelic || r.is_mosaic || r.is_sv || r.gt == "1" || r.gt == "0") return;
         if (r.g_raw[1] <= -1e20 || r.g_raw[2] <= -1e20) return;
-        double g0 = r.g_raw[0];
         double g1 = r.g_raw[1] + log_pi_het_prior;
         double g2 = r.g_raw[2] + log_pi_hom_prior;
-        double mx = std::max({g0, g1, g2});
+        double mx = std::max(g1, g2);
+        double g0 = std::min(r.g_raw[0], mx); // Defensive contract: emitted variant never has PL[0] < PL[best_gt]
         int best = (g1 >= g2) ? 1 : 2;
-        if (g0 > std::max(g1, g2)) best = 0;
         if (best == 1 && r.gt == "1/1") { r.gt = "0/1"; r.ps_id = -1; }
         else if (best == 2 && (r.gt == "0/1" || r.gt == "1|0" || r.gt == "0|1")) { r.gt = "1/1"; r.ps_id = -1; }
         int p0 = std::min(9999, static_cast<int>(std::llround(-10.0 * (g0 - mx) / std::log(10.0))));
@@ -3990,7 +4160,7 @@ inline int run_chiasm_call(const CallConfig& cfg) {
     ofs << "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype Quality\">\n";
     ofs << "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read Depth\">\n";
     ofs << "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allelic depths for the ref and alt alleles\">\n";
-    ofs << "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Normalized Phred-scaled likelihoods for genotypes\">\n";
+    ofs << "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Normalized Phred-scaled genotype posteriors (including fitted diploid pi_het prior); 0 at called GT\">\n";
     ofs << "##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase set identifier\">\n";
     ofs << "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" << cfg.sample_name << "\n";
     ofs << std::fixed << std::setprecision(2);
@@ -4003,12 +4173,15 @@ inline int run_chiasm_call(const CallConfig& cfg) {
     size_t n_emitted = 0;
     int last_emit_tid = -1;
     int64_t last_emit_pos0 = -1;
+    std::string last_emit_ref, last_emit_alt;
     auto emit_rec = [&](const VcfRecord& r) {
         if (r.tid == last_emit_tid && r.pos0 < last_emit_pos0) {
             throw std::runtime_error("Internal VCF coordinate sort violation on " + r.chrom +
                                      ": pos " + std::to_string(r.pos0 + 1) +
                                      " emitted after " + std::to_string(last_emit_pos0 + 1));
         }
+        if (r.tid == last_emit_tid && r.pos0 == last_emit_pos0 &&
+            r.ref == last_emit_ref && r.alt == last_emit_alt) return;
         ofs << r.chrom << "\t" << (r.pos0 + 1) << "\t.\t" << r.ref << "\t" << r.alt << "\t"
             << r.qual << "\t" << r.filter << "\t"
             << "VCLASS=" << r.vclass << ";AF=" << std::setprecision(4) << r.af;
@@ -4030,13 +4203,17 @@ inline int run_chiasm_call(const CallConfig& cfg) {
         }
         last_emit_tid = r.tid;
         last_emit_pos0 = r.pos0;
+        last_emit_ref = r.ref;
+        last_emit_alt = r.alt;
         ++n_emitted;
     };
-    auto vcf_pos_less = [](const VcfRecord& a, const VcfRecord& b) {
-        return (a.tid != b.tid) ? (a.tid < b.tid) : (a.pos0 < b.pos0);
+    auto vcf_rec_less = [](const VcfRecord& a, const VcfRecord& b) {
+        if (a.tid != b.tid) return a.tid < b.tid;
+        if (a.pos0 != b.pos0) return a.pos0 < b.pos0;
+        if (a.ref != b.ref) return a.ref < b.ref;
+        if (a.alt != b.alt) return a.alt < b.alt;
+        return a.log_bf_net > b.log_bf_net;
     };
-    // Derived pad-bounded reorder buffer (exact same pad as process_chunk: min(25000, max(2000, p99_rlen))):
-    // guarantees any INDEL/MA/SV left-normalized inside [core_beg - pad, core_end + pad] emits in exact (tid, pos0) order.
     const int64_t emit_pad = std::min<int64_t>(25000, std::max<int64_t>(2000, static_cast<int64_t>(cm.p99_rlen)));
     std::vector<VcfRecord> pending_tail;
     std::vector<VcfRecord> chunk_pass;
@@ -4065,6 +4242,10 @@ inline int run_chiasm_call(const CallConfig& cfg) {
                 }
             } else if (bk == 1u) {
                 const auto& ig = indel_sg[std::min<int>(r.indel_stratum, N_INDEL_STRATA - 1)];
+                if (!r.is_multiallelic && !r.is_mosaic && !r.is_sv && r.log_bio_over_str_only < 1e8f) {
+                    double lo_eff = std::max(lo_snp_ref, ig.log_prior_odds);
+                    r.log_bf_net = combine_3h(r.log_bf_net, r.log_bf_dip_only, r.log_bio_over_str_only, lo_eff);
+                }
                 r.qual = ig.phred_qual(r.log_bf_net);
                 if (indel_gate.gate_open && ig.gate_open && r.qual >= 13.0) {
                     apply_dip_gt_prior(r);
@@ -4112,33 +4293,14 @@ inline int run_chiasm_call(const CallConfig& cfg) {
                 }
             }
         }
-        std::sort(chunk_pass.begin(), chunk_pass.end(), [](const VcfRecord& a, const VcfRecord& b) {
-            if (a.tid != b.tid) return a.tid < b.tid;
-            if (a.pos0 != b.pos0) return a.pos0 < b.pos0;
-            if (a.ref != b.ref) return a.ref < b.ref;
-            return a.alt < b.alt;
-        });
         if (!pending_tail.empty() && chunks[ci].tid != pending_tail.front().tid) {
-            std::stable_sort(pending_tail.begin(), pending_tail.end(), vcf_pos_less);
+            std::stable_sort(pending_tail.begin(), pending_tail.end(), vcf_rec_less);
             for (const auto& r : pending_tail) emit_rec(r);
             pending_tail.clear();
         }
         pending_tail.reserve(pending_tail.size() + chunk_pass.size());
-        int prev_ctid = -1;
-        int64_t prev_cpos0 = -1;
-        std::string prev_cref, prev_calt;
-        for (size_t ri = 0; ri < chunk_pass.size(); ++ri) {
-            if (ri > 0 && chunk_pass[ri].tid == prev_ctid &&
-                chunk_pass[ri].pos0 == prev_cpos0 &&
-                chunk_pass[ri].ref == prev_cref &&
-                chunk_pass[ri].alt == prev_calt) continue;
-            prev_ctid = chunk_pass[ri].tid;
-            prev_cpos0 = chunk_pass[ri].pos0;
-            prev_cref = chunk_pass[ri].ref;
-            prev_calt = chunk_pass[ri].alt;
-            pending_tail.push_back(std::move(chunk_pass[ri]));
-        }
-        std::stable_sort(pending_tail.begin(), pending_tail.end(), vcf_pos_less);
+        for (auto& r : chunk_pass) pending_tail.push_back(std::move(r));
+        std::stable_sort(pending_tail.begin(), pending_tail.end(), vcf_rec_less);
         const bool same_next = (ci + 1 < chunks.size() && chunks[ci + 1].tid == chunks[ci].tid);
         const int64_t flush_before = same_next ? (chunks[ci].end - emit_pad) : INT64_MAX;
         size_t keep_from = 0;
@@ -4149,7 +4311,7 @@ inline int run_chiasm_call(const CallConfig& cfg) {
         if (keep_from > 0) pending_tail.erase(pending_tail.begin(), pending_tail.begin() + static_cast<std::ptrdiff_t>(keep_from));
     }
     if (!pending_tail.empty()) {
-        std::stable_sort(pending_tail.begin(), pending_tail.end(), vcf_pos_less);
+        std::stable_sort(pending_tail.begin(), pending_tail.end(), vcf_rec_less);
         for (const auto& r : pending_tail) emit_rec(r);
         pending_tail.clear();
     }

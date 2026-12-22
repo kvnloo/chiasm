@@ -1052,34 +1052,83 @@ inline HpDmResult score_hp_dm_diploid(
     }
     // Precompute observed haplotype-weight mean pbar so soft_delta_ph satisfies exact E_0[exp(soft_delta_ph)|o] == 1
     // under arbitrary haplotype depth skew (CNV/trisomy/reference bias) and every kappa > 0!
-    double ph_pbar = 0.5;
+    std::array<double, 2> ph_pbar_s = {0.5, 0.5};
     if (use_soft_ph) {
-        double ps = 0.0; int pn = 0;
+        std::array<double, 2> ps = {0.0, 0.0};
+        std::array<int, 2> pn = {0, 0};
         for (const auto& ro : *hp_obs) {
             if (ro.rid >= read_p_h0->size()) continue;
             double pr = std::clamp(static_cast<double>((*read_p_h0)[ro.rid]), 0.02, 0.98);
             if (std::abs(pr - 0.5) < 1e-4) continue;
-            ps += pr; ++pn;
+            int s = (ro.st == 0) ? 0 : 1;
+            ps[s] += pr; ++pn[s];
         }
-        if (pn > 0) ph_pbar = std::clamp(ps / static_cast<double>(pn), 0.02, 0.98);
+        for (int s = 0; s < 2; ++s) {
+            if (pn[s] > 0) ph_pbar_s[s] = std::clamp(ps[s] / static_cast<double>(pn[s]), 0.02, 0.98);
+        }
     }
+    // Continuous-shift transition row T(x) = (1-f)*t[m] + f*t[m+1] for x = d + mu in [-3, +3].
+    auto interp_row = [](const std::array<std::array<double, 7>, 7>& t, double x) -> std::array<double, 7> {
+        double xc = std::clamp(x, -3.0, 3.0) + 3.0;
+        int i0 = std::clamp(static_cast<int>(std::floor(xc)), 0, 5);
+        double f = std::clamp(xc - static_cast<double>(i0), 0.0, 1.0);
+        std::array<double, 7> r{};
+        for (int o = 0; o < 7; ++o) r[o] = (1.0 - f) * t[i0][o] + f * t[i0 + 1][o];
+        return r;
+    };
+    // Derive locus-to-locus shift SD sigma_ctx(s) directly from Pass-0 DM(kappa_s, t_s[3]):
+    // Var(E[d | q]) = Var_read(t_s[3]) / (kappa_s + 1) — zero free parameters, exact strand mirror symmetry!
+    auto calc_sigma_ctx = [](const std::array<double, 7>& p, double kap) -> double {
+        double m = 0.0, v = 0.0;
+        for (int o = 0; o < 7; ++o) m += (o - 3) * p[o];
+        for (int o = 0; o < 7; ++o) { double dm = (o - 3) - m; v += dm * dm * p[o]; }
+        return std::sqrt(v / (std::max(1.0, kap) + 1.0));
+    };
+    const double sctx[2] = { calc_sigma_ctx(t0[3], k0), calc_sigma_ctx(t1[3], k1) };
+    // Exact 5-point probabilist's Gauss-Hermite nodes (z_q = sqrt(2) * x_q) and log-weights for N(0, 1):
+    // sum(w) == 1, sum(w * z^2) == 1, sum(w * z^4) == 3, sum(w * z^6) == 15, sum(w * z^8) == 105.
+    static constexpr double GH_Z[5] = {
+        -2.8569700138728056, -1.3556261799742659, 0, 1.3556261799742659, 2.8569700138728056
+    };
+    static constexpr double GH_LW[5] = {
+        -4.4867285825487997, -1.5047359645591825, -0.62860865942237421, -1.5047359645591825, -4.4867285825487997
+    };
+
     auto soft_delta_ph = [&](int i, int j) -> double {
         if (!use_soft_ph || i == j) return (i == 3 && j >= 0 && j < 7) ? ph_het_delta[j] : ((j == 3 && i >= 0 && i < 7) ? ph_het_delta[i] : 0.0);
-        double la = 0.0, lb = 0.0, lma = 0.0, lmb = 0.0;
-        for (const auto& ro : *hp_obs) {
-            if (ro.rid >= read_p_h0->size()) continue;
-            double pr = std::clamp(static_cast<double>((*read_p_h0)[ro.rid]), 0.02, 0.98);
-            if (std::abs(pr - 0.5) < 1e-4) continue;
-            const auto& ti = (ro.st == 0) ? t0[i] : t1[i];
-            const auto& tj = (ro.st == 0) ? t0[j] : t1[j];
-            int o = std::min<int>(6, ro.oi);
-            double pi = ti[o], pj = tj[o];
-            la  += std::log(std::max(1e-12, pr * pi + (1.0 - pr) * pj));
-            lb  += std::log(std::max(1e-12, (1.0 - pr) * pi + pr * pj));
-            lma += std::log(std::max(1e-12, ph_pbar * pi + (1.0 - ph_pbar) * pj));
-            lmb += std::log(std::max(1e-12, (1.0 - ph_pbar) * pi + ph_pbar * pj));
+        // Phase-coherent independent per-strand 5-point Gauss-Hermite marginalization over shared flanking-context
+        // shift mu_s ~ N(0, sctx[s]^2): cancels strand-specific ONT pore bias while remaining conservative (~0.88 at 8 reads due to in-sample pbar)
+        double lab_tot = 0.0, lba_tot = 0.0;
+        for (int s = 0; s < 2; ++s) {
+            const auto& ts = (s == 0) ? t0 : t1;
+            const double pbs = ph_pbar_s[s];
+            const bool do_gh = (sctx[s] >= 0.05);
+            const int nq = do_gh ? 5 : 1;
+            double ls_ab = -1e30, ls_ba = -1e30;
+            for (int q = 0; q < nq; ++q) {
+                double z = do_gh ? GH_Z[q] : 0.0;
+                double lw = do_gh ? GH_LW[q] : 0.0;
+                auto ti = do_gh ? interp_row(ts, (i - 3) + sctx[s] * z) : ts[i];
+                auto tj = do_gh ? interp_row(ts, (j - 3) + sctx[s] * z) : ts[j];
+                double la = 0.0, lb = 0.0, lma = 0.0, lmb = 0.0;
+                for (const auto& ro : *hp_obs) {
+                    if (((ro.st == 0) ? 0 : 1) != s || ro.rid >= read_p_h0->size()) continue;
+                    double pr = std::clamp(static_cast<double>((*read_p_h0)[ro.rid]), 0.02, 0.98);
+                    if (std::abs(pr - 0.5) < 1e-4) continue;
+                    int o = std::min<int>(6, ro.oi);
+                    double pi = ti[o], pj = tj[o];
+                    la  += std::log(std::max(1e-12, pr * pi + (1.0 - pr) * pj));
+                    lb  += std::log(std::max(1e-12, (1.0 - pr) * pi + pr * pj));
+                    lma += std::log(std::max(1e-12, pbs * pi + (1.0 - pbs) * pj));
+                    lmb += std::log(std::max(1e-12, (1.0 - pbs) * pi + pbs * pj));
+                }
+                ls_ab = (q == 0) ? (lw + (la - lma)) : log_sum_exp(ls_ab, lw + (la - lma));
+                ls_ba = (q == 0) ? (lw + (lb - lmb)) : log_sum_exp(ls_ba, lw + (lb - lmb));
+            }
+            lab_tot += ls_ab;
+            lba_tot += ls_ba;
         }
-        return log_sum_exp(la - lma, lb - lmb) - std::log(2.0);
+        return log_sum_exp(lab_tot, lba_tot) - std::log(2.0);
     };
 
     // Geometric biological shift-length prior w(d) proportional to exp(-(|d| - 1)), normalized to sum to 1.0

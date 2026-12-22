@@ -272,9 +272,8 @@ struct ChannelModel {
     }
 
     // Unified indel hom-alt error & read-truncation het-bias helpers (shared by single-sample caller & trio!)
-    inline double indel_hom_err(double e0, double e1, double slip, int signed_len) const {
-        double geom_trunc = std::clamp(std::abs(signed_len) / std::max(100.0, mean_rlen), 0.0, 0.15);
-        return std::clamp(e_hom_ind_emp + 0.65 * (e0 + e1) + 0.35 * slip + geom_trunc, 0.025, 0.28);
+    inline double indel_hom_err(double e0, double e1, double slip, int /*signed_len*/) const {
+        return std::clamp(e_hom_ind_emp + 0.50 * (e0 + e1) + 0.35 * slip, 0.025, 0.28);
     }
 
     inline double indel_het_bias(int signed_len) const {
@@ -522,7 +521,7 @@ inline ChannelModel mirror_channel(const ChannelModel& cm) {
 }
 
 // Method-of-Moments Beta-Binomial concentration with exact unbiased finite-sample denominator
-inline double estimate_bb_kappa(const std::vector<std::pair<int, int>>& kn, double& out_mu, double default_mu = 0.002) {
+inline double estimate_bb_kappa(const std::vector<std::pair<int, int>>& kn, double& out_mu, double default_mu = 0.002, double lam_1x = 0.0, double phi_dp = 0.05) {
     if (kn.size() < 15) { out_mu = default_mu; return 500.0; }
     // Aggregate identical (k, n) pairs into exact weighted histogram (~500x faster on 1M Pass-0 sites, bit-exact!)
     struct KNBin { int k, n; double w; };
@@ -547,7 +546,19 @@ inline double estimate_bb_kappa(const std::vector<std::pair<int, int>>& kn, doub
             return (a.n != b.n) ? (a.n < b.n) : (a.k < b.k);
         });
     }
-    const double n_tot_obs = static_cast<double>(kn.size());
+    double n_tot_obs = 0.0;
+    const double r_nb = 1.0 / std::clamp(phi_dp, 1e-4, 2.0);
+    for (auto& b : bins) {
+        if (lam_1x > 0.0) {
+            // Exact Bayesian 1x vs 2x Negative-Binomial single-copy posterior using Pass-0's measured phi_depth
+            double log_r = static_cast<double>(b.n) * std::log(2.0 * (r_nb + lam_1x) / (r_nb + 2.0 * lam_1x))
+                         + r_nb * std::log((r_nb + lam_1x) / (r_nb + 2.0 * lam_1x));
+            double w1x = (log_r > 40.0) ? 0.0 : (log_r < -40.0 ? 1.0 : 1.0 / (1.0 + std::exp(log_r)));
+            b.w *= w1x;
+        }
+        n_tot_obs += b.w;
+    }
+    if (n_tot_obs < 15.0) { out_mu = default_mu; return 500.0; }
     double mu = std::clamp(default_mu, 1e-4, 0.25);
     double pi_null = 0.95;
     std::vector<double> resp(bins.size(), 1.0);
@@ -564,7 +575,7 @@ inline double estimate_bb_kappa(const std::vector<std::pair<int, int>>& kn, doub
         double num = 0.0, den = 0.0, rsum = 0.0;
         for (size_t i = 0; i < bins.size(); ++i) {
             int k = bins[i].k, n = bins[i].n;
-            if (n < 6) { resp[i] = 0.0; continue; }
+            if (n < (lam_1x > 0.0 ? 3 : 6)) { resp[i] = 0.0; continue; }
             double ll0 = k * lp0 + (n - k) * lq0;
             double ll_hom = k * l_92 + (n - k) * l_08;
             double ll1 = ll_hom;
@@ -611,19 +622,30 @@ inline double estimate_bb_kappa(const std::vector<std::pair<int, int>>& kn, doub
     return std::clamp(kappa, 8.0, 5000.0);
 }
 
-inline double estimate_bb_dispersion_at_mu(const std::vector<std::pair<int, int>>& kn, double mu, double default_k, double k_lo, double k_hi) {
+inline double estimate_bb_dispersion_at_mu(const std::vector<std::pair<int, int>>& kn, double mu, double default_k, double k_lo, double k_hi,
+                                           double lam_1x = 0.0, double phi_dp = 0.05) {
     if (kn.size() < 15) return default_k;
     mu = std::clamp(mu, 1e-3, 1.0 - 1e-3);
-    double num = 0.0, den = 0.0;
+    const double r_nb = 1.0 / std::clamp(phi_dp, 1e-4, 2.0);
+    double num = 0.0, den = 0.0, n_eff = 0.0;
     for (const auto& [k, n] : kn) {
         if (n < 10) continue;
+        double w1x = 1.0;
+        if (lam_1x > 0.0) {
+            double log_r = static_cast<double>(n) * std::log(2.0 * (r_nb + lam_1x) / (r_nb + 2.0 * lam_1x))
+                         + r_nb * std::log((r_nb + lam_1x) / (r_nb + 2.0 * lam_1x));
+            w1x = (log_r > 40.0) ? 0.0 : (log_r < -40.0 ? 1.0 : 1.0 / (1.0 + std::exp(log_r)));
+        }
+        if (w1x <= 1e-6) continue;
         double p = static_cast<double>(k) / n;
         double var_obs = (p - mu) * (p - mu);
         double var_bin = mu * (1.0 - mu) / n;
-        double w = static_cast<double>(n);
+        double w = static_cast<double>(n) * w1x;
         num += w * (var_obs - var_bin);
         den += w * (mu * (1.0 - mu) * static_cast<double>(n - 1) / n);
+        n_eff += w1x;
     }
+    if (n_eff < 15.0) return default_k;
     if (den <= 1e-12) return default_k;
     double rho = std::clamp(num / den, 1e-4, 0.25);
     if (rho <= 1e-4) return k_hi;
@@ -1074,7 +1096,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
     std::array<std::vector<SiteRLPair>, ChannelModel::N_HPB> site_rl_pairs;
     std::array<std::array<std::vector<std::pair<int,int>>, ChannelModel::N_STRB>, 2> str_del_kn, str_ins_kn;
     std::array<double, 2> tot_sub_mm = {0, 0}, tot_ins = {0, 0}, tot_del = {0, 0}, tot_bases = {0, 0};
-    int64_t n_highdp_bio = 0, n_highdp_str_art = 0, n_highdp_end_art = 0;
+    int64_t n_highdp_bio = 0, n_str_bio = 0, n_highdp_str_art = 0, n_highdp_end_art = 0;
     std::array<double, 16> end_mm_bin{}, end_tot_bin{};
     double prev_conv_sub = -1.0, prev_conv_ins = -1.0, prev_conv_del = -1.0, prev_conv_dp = -1.0;
     size_t wins_scanned = 0;
@@ -1087,7 +1109,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
     struct Pass0WinAcc {
         bool valid = false;
         int64_t n_reads = 0, n_paired = 0, n_chim = 0, n_spliced = 0;
-        int64_t n_highdp_bio = 0, n_highdp_str_art = 0, n_highdp_end_art = 0;
+        int64_t n_highdp_bio = 0, n_str_bio = 0, n_highdp_str_art = 0, n_highdp_end_art = 0;
         std::vector<int> rlens, ins_sizes, depths_all, bin_starts;
         std::vector<double> nm_rates, hom_bleeds, hom_ind_bleeds, ins_sizes_wide;
         std::vector<std::pair<int, int>> het_kn, hom_kn;
@@ -1136,11 +1158,11 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             ++wa.n_reads;
             if (flg & BAM_FPAIRED) ++wa.n_paired;
             wa.rlens.push_back(qlen);
-            if ((flg & BAM_FPROPER_PAIR) && w_b->core.isize > 0 && w_b->core.isize < 5000 && true) {
+            if ((flg & BAM_FPROPER_PAIR) && w_b->core.isize > 0 && w_b->core.isize < 5000) {
                 wa.ins_sizes.push_back(w_b->core.isize);
             }
             if ((flg & BAM_FPAIRED) && !(flg & BAM_FMUNMAP) && w_b->core.tid == w_b->core.mtid &&
-                w_b->core.isize > 0 && w_b->core.isize < 50000 && true) {
+                w_b->core.isize > 0 && w_b->core.isize < 50000) {
                 wa.ins_sizes_wide.push_back(w_b->core.isize);
             }
             uint32_t* cigar = bam_get_cigar(w_b);
@@ -1295,7 +1317,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                     rpos += ol;
                 }
             }
-            if (read_aligned >= 50 && true) {
+            if (read_aligned >= 50) {
                 wa.nm_rates.push_back(static_cast<double>(read_edits) / read_aligned);
             }
         }
@@ -1420,6 +1442,10 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                     }
                 }
             }
+            if (d0 >= 4 && d1 >= 4) {
+                double f0_l = static_cast<double>(m0) / d0, f1_l = static_cast<double>(m1) / d1;
+                if (f0_l >= 0.30 && f1_l >= 0.30) ++wa.n_str_bio;
+            }
             if (d0 >= 12 && d1 >= 12) {
                 double f0 = static_cast<double>(m0) / d0;
                 double f1 = static_cast<double>(m1) / d1;
@@ -1431,10 +1457,10 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                     double mr_rf = sum_reld_ref_w[i] / static_cast<double>(r_tot_i);
                     if (mr_rf > 1000.0 && mr_mm < 0.25 * mr_rf) ++wa.n_highdp_end_art;
                 }
-                if (f0 >= 0.72 && f1 >= 0.72 && true) {
+                if (f0 >= 0.72 && f1 >= 0.72) {
                     wa.hom_bleeds.push_back(1.0 - static_cast<double>(m0 + m1) / dp);
                     wa.hom_kn.push_back({m0 + m1, dp});
-                } else if (f0 >= 0.25 && f0 <= 0.75 && f1 >= 0.25 && f1 <= 0.75 && true) {
+                } else if (f0 >= 0.25 && f0 <= 0.75 && f1 >= 0.25 && f1 <= 0.75) {
                     wa.het_kn.push_back({m0 + m1, dp});
                 }
             }
@@ -1551,7 +1577,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             auto& wa = b_acc[j];
             if (!wa.valid) continue;
             n_reads += wa.n_reads; n_paired += wa.n_paired; n_chim += wa.n_chim; n_spliced += wa.n_spliced;
-            n_highdp_bio += wa.n_highdp_bio; n_highdp_str_art += wa.n_highdp_str_art; n_highdp_end_art += wa.n_highdp_end_art;
+            n_highdp_bio += wa.n_highdp_bio; n_str_bio += wa.n_str_bio; n_highdp_str_art += wa.n_highdp_str_art; n_highdp_end_art += wa.n_highdp_end_art;
             for (int v : wa.rlens) { if (rlens.size() < 200000) rlens.push_back(v); else break; }
             for (int v : wa.ins_sizes) { if (ins_sizes.size() < 100000) ins_sizes.push_back(v); else break; }
             for (double v : wa.ins_sizes_wide) { if (ins_sizes_wide.size() < 100000) ins_sizes_wide.push_back(v); else break; }
@@ -1632,14 +1658,19 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
     }
     if (!depths_all.empty()) {
         std::sort(depths_all.begin(), depths_all.end());
-        cm.median_depth = std::max(1.0, static_cast<double>(depths_all[depths_all.size() / 2]));
-    }
-    if (!bin_starts.empty()) {
-        double m = std::accumulate(bin_starts.begin(), bin_starts.end(), 0.0) / bin_starts.size();
-        double v = 0.0;
-        m *= 0.5; for (int c : bin_starts) { double cd = 0.5 * c; v += (cd - m) * (cd - m); }
-        v /= std::max<size_t>(1, bin_starts.size());
-        cm.phi_depth = (m > 1.0 && v > m) ? std::clamp((v - m) / (m * m), 0.01, 2.0) : 0.05;
+        const size_t nd = depths_all.size();
+        cm.median_depth = std::max(1.0, static_cast<double>(depths_all[nd / 2]));
+        if (nd >= 16) {
+            // Robust IQR overdispersion from per-base depth (2*Phi^{-1}(0.75) = 1.3489795...):
+            // immune to pericentromeric 200-5000x collapsed repeats that otherwise inflate bin_starts variance!
+            double q25 = static_cast<double>(depths_all[nd / 4]);
+            double q75 = static_cast<double>(depths_all[(3 * nd) / 4]);
+            double sigma_dp = (q75 - q25) / 1.3489795003921634;
+            double v_rob = sigma_dp * sigma_dp;
+            cm.phi_depth = (v_rob > cm.median_depth)
+                ? std::clamp((v_rob - cm.median_depth) / (cm.median_depth * cm.median_depth), 0.01, 2.0)
+                : 0.01;
+        }
     }
     cm.depth_bin_size = std::clamp(static_cast<int>(25.0 * cm.mean_rlen / std::max(1.0, cm.median_depth)), 250, 2500);
     cm.eps_chim = std::clamp(static_cast<double>(n_chim) / std::max<int64_t>(1, n_reads), 1e-4, 0.25);
@@ -1682,19 +1713,11 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                                cm.e_ins_mean[0] + cm.e_ins_mean[1] +
                                cm.e_del_mean[0] + cm.e_del_mean[1]);
 
-    // Exclude collapsed-repeat pileups (n > 2.5 * max(8, med_dp/2)) from Beta-Binomial dispersion fitting
-    // so low-depth BAMs fit sequencing dispersion on normal diploid sites rather than collapsed repeats.
+    // Weight sub_kn by exact Bayesian 1x vs 2x Negative-Binomial single-copy posterior (zero hard depth cutoff!)
     const double lam_kn = std::max(1.0, 0.5 * cm.median_depth);
-    const int max_kn_n = std::max<int>(8, static_cast<int>(std::llround(lam_kn + 3.0 * std::sqrt(lam_kn))));
-    auto filt_kn = [&](const std::vector<std::pair<int, int>>& v) {
-        std::vector<std::pair<int, int>> f; f.reserve(v.size());
-        for (const auto& pr : v) if (pr.second <= max_kn_n) f.push_back(pr);
-        return (f.size() >= 30) ? std::move(f) : v;
-    };
     for (int s = 0; s < 2; ++s) {
         double mu_s = cm.e_sub_mean[s];
-        auto sk_use = filt_kn(sub_kn[s]);
-        cm.kappa_sub[s] = estimate_bb_kappa(sk_use, mu_s, cm.e_sub_mean[s]);
+        cm.kappa_sub[s] = estimate_bb_kappa(sub_kn[s], mu_s, cm.e_sub_mean[s], lam_kn, cm.phi_depth);
         double prev_d = cm.e_del_mean[s], prev_i = cm.e_ins_mean[s];
         std::array<double, 4> prev_d_b = {prev_d, prev_d, prev_d, prev_d};
         std::array<double, 4> prev_i_b = {prev_i, prev_i, prev_i, prev_i};
@@ -2097,10 +2120,10 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
     double e_ind_both = 0.5 * (cm.e_ins_mean[0] + cm.e_ins_mean[1] + cm.e_del_mean[0] + cm.e_del_mean[1]);
     cm.sigma_pos = std::clamp(5.0 + 300.0 * e_ind_both, 5.0, 60.0);
 
-    // Smooth empirical-Bayes strand-artifact prior (matches log_pi_end_ratio — zero cliff at n_highdp_bio == 5!)
+    // Smooth empirical-Bayes strand-artifact prior ratio (d0>=4,d1>=4 denominator covers 5x/10x without weakening 35x ONT defense)
     cm.log_pi_art_ratio = std::clamp(
         std::log((static_cast<double>(n_highdp_str_art) + 1.0) /
-                 (static_cast<double>(n_highdp_bio) + 20.0)),
+                 (static_cast<double>(n_str_bio) + 20.0)),
         -3.5, 0.0);
     // Smooth empirical-Bayes end-artifact prior (no discontinuous step at n_highdp_bio == 5!)
     cm.log_pi_end_ratio = std::clamp(
@@ -2154,8 +2177,10 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
     } else {
         cm.e_hom_sub_emp = std::clamp(0.5 * (cm.e_sub_mean[0] + cm.e_sub_mean[1]) + 0.015, 0.015, 0.20);
     }
-    cm.k_het_emp = estimate_bb_dispersion_at_mu(het_kn, 0.5, 45.0, 18.0, 250.0);
-    cm.k_hom_emp = estimate_bb_dispersion_at_mu(hom_kn, 1.0 - cm.e_hom_sub_emp, 35.0, 12.0, 150.0);
+    // het_kn and hom_kn record both-strand total depth (d0 + d1), whose 1x single-copy mean is cm.median_depth!
+    const double lam_tot = std::max(1.0, cm.median_depth);
+    cm.k_het_emp = estimate_bb_dispersion_at_mu(het_kn, 0.5, 45.0, 18.0, 250.0, lam_tot, cm.phi_depth);
+    cm.k_hom_emp = estimate_bb_dispersion_at_mu(hom_kn, 1.0 - cm.e_hom_sub_emp, 35.0, 12.0, 150.0, lam_tot, cm.phi_depth);
     return cm;
 }
 
