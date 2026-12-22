@@ -298,3 +298,63 @@ def test_mapq0_indels_and_svs_rejected_while_true_and_intermediate_mq_preserved(
             assert s["PL"][b * (b + 1) // 2 + a] == 0
         else:
             assert s["PL"][gt[0]] == 0
+
+
+@pytest.mark.parametrize("tied_fr", [False, True])
+def test_equal_length_insertion_split_keeps_mapq_weights(tmp_path: Path, tied_fr: bool) -> None:
+    """Same-position insertions must get identical MAPQ-weighted support whether equal-length or not."""
+    rng, L = random.Random(1909), 60_000
+    seq = [rng.choice("ACGT") for _ in range(L)]
+    true_dels = [2_000 + 1_500 * i for i in range(12)]
+    for p in true_dels:
+        seq[p : p + 12] = "CGATCAGTCGAT"
+    # mapq in (60, 5, 1): 3 symmetric 1/2 loci each; mapq=-1: low-MAPQ ATGT + MAPQ-60 ins2 + REF.
+    loci: dict[int, tuple[int, str]] = {}
+    for mapq in (60, 5, 1, -1):
+        for ins2 in ("CTGT", "CTGTC"):
+            for _ in range(3 if mapq >= 0 else 1):
+                p = 24_000 + 1_500 * len(loci)
+                seq[p : p + 24] = "AGATACGCTAGTCGATACGCTAGT"
+                loci[p] = (mapq, ins2)
+    ref = "".join(seq)
+    fa = _write_fa(tmp_path / "eq.fa", "chr1", ref)
+
+    recs: list[pysam.AlignedSegment] = []
+    n_low, n_hi = (7, 6) if tied_fr else (9, 8)
+    for p in true_dels + list(loci):
+        mapq, ins2 = loci.get(p, (60, ""))
+        for i in range((n_low + n_hi + 10) if mapq < 0 else 40):
+            st, rev, left, mq = p - 95 + i, bool((i // 2) % 2), 96 - i, mapq
+            if p in loci:
+                if mapq < 0:
+                    ins, mq, rev = ("ATGT", 1, i >= 7) if i < n_low else (ins2 if i < n_low + n_hi else "", 60, bool(i % 2))
+                else:
+                    ins = "ATGT" if i % 2 else ins2
+                s, cig = ref[st : p + 1] + ins + ref[p + 1 : st + 150], ([(0, left), (1, len(ins)), (0, 150 - left)] if ins else [(0, 150)])
+            elif i % 2:
+                s, cig = ref[st : p + 1] + ref[p + 4 : st + 153], [(0, left), (2, 3), (0, 150 - left)]
+            else:
+                s, cig = ref[st : st + 150], [(0, 150)]
+            if tied_fr:  # fully overlapping mates: one molecule, no strand of its own
+                r1, r2 = (0x40, 0x80) if not rev else (0x80, 0x40)
+                recs.append(_mk_read(f"r{p}_{i}", st, s, cig, False, mq, 0x23 | r1, st, 150))
+                recs.append(_mk_read(f"r{p}_{i}", st, s, cig, True, mq, 0x3 | r2, st, -150))
+            else:
+                recs.append(_mk_read(f"r{p}_{i}", st, s, cig, rev, mq))
+    vcf = tmp_path / "eq.vcf"
+    chiasm.call_variants(_write_bam(tmp_path / "eq.bam", "chr1", L, recs), fa, str(vcf), threads=1, verbose=False)
+
+    got: dict[tuple[int, str], list] = {key: [] for key in loci.values()}
+    with pysam.VariantFile(str(vcf)) as fh:
+        for r in fh:
+            if r.pos - 1 in loci:
+                smp = r.samples[0]
+                got[loci[r.pos - 1]].append((sorted(smp["GT"]), smp["AD"][0], sorted(smp["AD"][1:]), r.qual, r.alts))
+    for mq in (60, 5, 1):
+        assert [x[:4] for x in got[mq, "CTGT"]] == [x[:4] for x in got[mq, "CTGTC"]]
+    for ins2 in ("CTGT", "CTGTC"):
+        assert [x[:3] for x in got[60, ins2]] == [([1, 2], 0, [20, 20])] * 3
+        assert [(x[0], x[2]) for x in got[5, ins2]] == [([1, 2], [14, 14])] * 3  # w_mq = 0.684
+        assert got[1, ins2] == []  # w_mq = 0.206
+        assert len(got[-1, ins2]) == 1 and got[-1, ins2][0][4] == (f"A{ins2}",)
+    assert got[-1, "CTGT"][0][:3] == got[-1, "CTGTC"][0][:3]
