@@ -527,7 +527,7 @@ inline ChunkResult process_chunk(
         float nm_rate = (r_aligned >= 30) ? (static_cast<float>(r_edits) / r_aligned) : static_cast<float>(cm.mu_nm_rate);
 
         uint32_t rid = 0;
-        if (cm.is_paired) {
+        {
             const char* qn = bam_get_qname(b.get());
             auto qit = qname_to_id.find(qn);
             if (qit == qname_to_id.end()) {
@@ -546,14 +546,6 @@ inline ChunkResult process_chunk(
                     rm.nm_rate = 0.5f * (rm.nm_rate + nm_rate);
                 }
             }
-
-        } else {
-            rid = static_cast<uint32_t>(reads_meta.size());
-            qname_to_id.emplace(bam_get_qname(b.get()), rid);
-            ReadMeta rm;
-            rm.pos = aln_pos; rm.end = aln_end; rm.strand = static_cast<uint8_t>(strand);
-            rm.mapq = mapq; rm.nm_rate = nm_rate;
-            reads_meta.push_back(rm);
         }
 
         if (aln_pos >= win_beg && aln_pos < win_end && mapq >= 10) {
@@ -820,6 +812,7 @@ inline ChunkResult process_chunk(
         int n_ref_realigned = -1;
         int hp_base = -1;
         bool has_hp_hist = false;
+        bool is_str_dm = false;
         std::array<int, 7> hp_hist_s0 = {0, 0, 0, 0, 0, 0, 0};
         std::array<int, 7> hp_hist_s1 = {0, 0, 0, 0, 0, 0, 0};
         bool has_soft_counts = false;
@@ -1239,12 +1232,63 @@ inline ChunkResult process_chunk(
             g.s0_insp = std::min(g.s0, g.s0_insp);
             g.s1_insp = std::min(g.s1, g.s1_insp);
             if (tot >= 2) {
-                if (g.len > 0 && !g.seqs.empty()) {
+                bool split_eq_ins = false;
+                if (g.len > 0 && g.seqs.size() >= 6) {
+                    std::sort(g.seqs.begin(), g.seqs.end());
+                    std::string top1_s, top2_s;
+                    int top1_c = 0, top2_c = 0;
+                    for (size_t si = 0; si < g.seqs.size(); ) {
+                        size_t sj = si + 1;
+                        while (sj < g.seqs.size() && g.seqs[sj] == g.seqs[si]) ++sj;
+                        int cnt = static_cast<int>(sj - si);
+                        if (cnt > top1_c) { top2_c = top1_c; top2_s = top1_s; top1_c = cnt; top1_s = g.seqs[si]; }
+                        else if (cnt > top2_c) { top2_c = cnt; top2_s = g.seqs[si]; }
+                        si = sj;
+                    }
+                    // Genuine equal-length distinct-sequence 1/2 insertion (e.g., A->AATGT / A->AGTGT):
+                    // split into two candidate groups so STEP 1B + STEP 1C sequence-aware HMM score both directly!
+                    if (top1_c >= 3 && top2_c >= 3 && top2_c * 4 >= (top1_c + top2_c) && top1_s != top2_s) {
+                        std::string anc = g.ref_s.substr(0, 1);
+                        IndelGroup ga, gb;
+                        ga.pos0 = p0; ga.len = cur_len; ga.ref_s = g.ref_s; ga.alt_s = anc + top1_s;
+                        gb.pos0 = p0; gb.len = cur_len; gb.ref_s = g.ref_s; gb.alt_s = anc + top2_s;
+                        uint32_t prid2 = UINT32_MAX;
+                        for (size_t k = gi_s; k < gi_e; ++k) {
+                            const auto& x = norm_indels[k];
+                            if (x.read_id == prid2) continue;
+                            prid2 = x.read_id;
+                            std::string iseq = x.alt_s.substr(1);
+                            auto ham = [](const std::string& u, const std::string& v) {
+                                size_t d = 0, L = std::min(u.size(), v.size());
+                                for (size_t z = 0; z < L; ++z) if (u[z] != v[z]) ++d;
+                                return d;
+                            };
+                            size_t da = ham(iseq, top1_s), db = ham(iseq, top2_s);
+                            if (da == db) continue;
+                            IndelGroup& tgt = (da < db) ? ga : gb;
+                            if (x.strand == 0) { tgt.s0++; if (x.flags & 1) tgt.s0_insp++; }
+                            else               { tgt.s1++; if (x.flags & 1) tgt.s1_insp++; }
+                            double w_mq = 1.0 - std::pow(10.0, -0.1 * static_cast<double>(x.mapq));
+                            tgt.mq_sum += w_mq * x.mapq; tgt.w_mq_sum += w_mq;
+                            tgt.reads.push_back({x.read_id, x.strand});
+                            tgt.alt_d_raw.push_back(x.d_raw);
+                        }
+                        if (ga.s0 + ga.s1 >= 2 && gb.s0 + gb.s1 >= 2) {
+                            groups.push_back(std::move(ga));
+                            groups.push_back(std::move(gb));
+                            split_eq_ins = true;
+                        }
+                    }
+                    if (!split_eq_ins) {
+                        std::string cons = consensus_insertion_seq(g.seqs);
+                        if (!cons.empty()) g.alt_s = g.ref_s.substr(0, 1) + cons;
+                    }
+                } else if (g.len > 0 && !g.seqs.empty()) {
                     std::sort(g.seqs.begin(), g.seqs.end());
                     std::string cons = consensus_insertion_seq(g.seqs);
                     if (!cons.empty()) g.alt_s = g.ref_s.substr(0, 1) + cons;
                 }
-                groups.push_back(std::move(g));
+                if (!split_eq_ins) groups.push_back(std::move(g));
             }
             gi_s = gi_e;
         }
@@ -1409,8 +1453,20 @@ inline ChunkResult process_chunk(
                 double m0 = s0 / eff_n0, m1 = s1 / eff_n1;
                 double v0 = std::max(0.25, (q0 - eff_n0 * m0 * m0) / std::max(1, eff_n0 - 1));
                 double v1 = std::max(0.25, (q1 - eff_n1 * m1 * m1) / std::max(1, eff_n1 - 1));
-                double t_ph = std::abs(m0 - m1) / std::sqrt(v0 / eff_n0 + v1 / eff_n1);
-                if (t_ph >= 2.807) cav_ph_ok = true; // exact two-sided normal p <= 0.005 matched-haplotype control
+                // Pass-0 context-shift variance sigma_ctx^2 = Var_read(p_rl) / (kappa + 1) symmetrically across strands:
+                // prevents high-depth R9 (83x) haplotype-linked basecaller drift from inflating Welch t as sqrt(dp)!
+                double sctx2 = 0.0;
+                const int hbk_w = hp_bucket(pure_hpl);
+                for (int s_ctx = 0; s_ctx < 2; ++s_ctx) {
+                    double m_rl = 0.0, v_rl = 0.0;
+                    for (int o = 0; o < 7; ++o) m_rl += (o - 3) * cm.prl_at(s_ctx, hbk_w, eff_hb1, o);
+                    for (int o = 0; o < 7; ++o) { double dm = (o - 3) - m_rl; v_rl += dm * dm * cm.prl_at(s_ctx, hbk_w, eff_hb1, o); }
+                    double k_rl = cm.kappa_rl_at(s_ctx, pure_hpl, eff_hb1);
+                    sctx2 += 0.5 * v_rl / (std::max(1.0, k_rl) + 1.0);
+                }
+                double se2_ph = v0 / eff_n0 + v1 / eff_n1 + sctx2;
+                double t_ph = std::abs(m0 - m1) / std::sqrt(se2_ph);
+                if (std::abs(m0 - m1) >= 0.5 && t_ph >= 2.807) cav_ph_ok = true;
             }
         }
         bool keep_for_cav = cav_ph_ok || (use_cavity && ((sup >= 5 && sup * 5 >= dp_full) || (pure_hp1 && pure_hpl >= 3 && pooled_sup >= 5 && pooled_sup * 5 >= dp_full)));
@@ -1612,6 +1668,43 @@ inline ChunkResult process_chunk(
     // zero stream-order read caps -> bit-exact permutation invariance at any depth).
     // -------------------------------------------------------------------------
     if (!cands.empty()) {
+        // Merge distinct same-position indel candidates (e.g., equal-length different-sequence alleles from STEP 1B + 1B-ASM
+        // such as A->AATGT and A->AGTGT) into one multiallelic candidate before STEP 1C so both alleles compete directly!
+        for (size_t i = 0; i < cands.size(); ++i) {
+            if (!cands[i].is_indel || cands[i].realign_suppressed) continue;
+            for (size_t j = i + 1; j < cands.size(); ++j) {
+                if (!cands[j].is_indel || cands[j].realign_suppressed) continue;
+                if (cands[j].pos0 != cands[i].pos0) continue;
+                if (cands[j].ref_s == cands[i].ref_s && cands[j].alt1_s == cands[i].alt1_s) {
+                    cands[j].realign_suppressed = true;
+                    continue;
+                }
+                int si = cands[i].k0 + cands[i].k1, sj = cands[j].k0 + cands[j].k1;
+                size_t keep = (sj > si || (sj == si && cands[j].alt1_s < cands[i].alt1_s)) ? j : i;
+                size_t drop = (keep == i) ? j : i;
+                auto& ck = cands[keep];
+                const auto& cd = cands[drop];
+                if (ck.ma_alt2_s.empty() && cd.alt1_s != ck.alt1_s) {
+                    std::string mr = ck.ref_s, m1 = ck.alt1_s, m2 = cd.alt1_s;
+                    if (cd.ref_s.size() > mr.size()) {
+                        std::string ps = cd.ref_s.substr(mr.size());
+                        mr += ps; m1 += ps;
+                    } else if (mr.size() > cd.ref_s.size()) {
+                        m2 += mr.substr(cd.ref_s.size());
+                    }
+                    ck.ma_ref_s = std::move(mr);
+                    ck.ma_alt1_s = std::move(m1);
+                    ck.ma_alt2_s = std::move(m2);
+                    ck.alt2_len = cd.indel_len;
+                    ck.alt2_pure_hp = cd.is_pure_hp;
+                    ck.k2_0 = cd.k0; ck.k2_1 = cd.k1;
+                    ck.alt2_reads.clear();
+                    for (const auto& pr : cd.alt_reads) ck.alt2_reads.push_back(pr.first);
+                    cands[drop].realign_suppressed = true;
+                    if (drop == i) break;
+                }
+            }
+        }
         struct RealignWin {
             size_t cand_idx;
             bool is_snp_check;
@@ -1619,6 +1712,7 @@ inline ChunkResult process_chunk(
             std::vector<RleRun> rle_ref, rle_alt1, rle_alt2, rle_both;
             std::vector<RleRun> rle_ref_ext, rle_alt1_ext, rle_alt2_ext;
             std::vector<RleRun> rle_snp, rle_snp_ext, rle_alt1_snp, rle_alt1_snp_ext;
+            std::vector<RleRun> rle_sib, rle_sib_ext, rle_alt1_sib, rle_alt1_sib_ext;
             std::vector<RleRun> rle_nbr_lo, rle_nbr_hi; // +/-1bp homopolymer competitors (prevents +2 voting for +1)
             std::array<std::vector<RleRun>, 7> rle_hp;
             std::array<std::vector<RleRun>, 7> rle_hp_ext;
@@ -1626,7 +1720,9 @@ inline ChunkResult process_chunk(
             std::array<int, 7> hp_hist_s1 = {0, 0, 0, 0, 0, 0, 0};
             std::array<std::vector<std::pair<uint32_t, uint8_t>>, 7> hp_reads;
             bool use_hp_ladder = false;
+            bool is_str_ladder = false;
             bool has_snp = false, has_alt1_snp = false, snp_in_hp = false;
+            bool has_sib = false, has_alt1_sib = false;
             int snp_hp_len = 0, snp_hp_base = -1;
             int n_snp_wins = 0;
             int max_indel_abs = 1;
@@ -1812,6 +1908,56 @@ inline ChunkResult process_chunk(
                     }
                 }
             }
+            // Competing sibling-indel haplotype (trans & disjoint-cis) inside [env_beg+4, env_end-4):
+            // prevents two trans 0/1 indels 1-20 bp apart (e.g., +4bp & +6bp) from stealing each other's reads and calling dual 1/1!
+            {
+                int best_sib_sup = 1;
+                size_t best_sib_j = SIZE_MAX;
+                for (size_t oj = 0; oj < cands.size(); ++oj) {
+                    if (oj == ci || !cands[oj].is_indel || cands[oj].realign_suppressed) continue;
+                    const auto& cs = cands[oj];
+                    if (cs.pos0 < env_beg + 4 || cs.pos0 + static_cast<int64_t>(cs.ref_s.size()) > env_end - 4) continue;
+                    if (cs.pos0 == cl.pos0 && cs.ref_s == cl.ref_s && cs.alt1_s == cl.alt1_s) continue;
+                    int ssup = cs.k0 + cs.k1;
+                    if (ssup > best_sib_sup || (ssup == best_sib_sup && best_sib_j != SIZE_MAX &&
+                        std::abs(cs.pos0 - cl.pos0) < std::abs(cands[best_sib_j].pos0 - cl.pos0))) {
+                        best_sib_sup = ssup;
+                        best_sib_j = oj;
+                    }
+                }
+                if (best_sib_j != SIZE_MAX) {
+                    const auto& cs = cands[best_sib_j];
+                    size_t rel_s = static_cast<size_t>(cs.pos0 - env_beg);
+                    if (rel_s + cs.ref_s.size() <= h_ref.size()) {
+                        std::string h_sib = h_ref.substr(0, rel_s) + cs.alt1_s + h_ref.substr(rel_s + cs.ref_s.size());
+                        if (h_sib != h_ref && h_sib != h_alt1 && (!rw.has_alt2 || h_sib != h_alt2_str)) {
+                            rw.rle_sib = rle_encode(h_sib);
+                            rw.rle_sib_ext = rle_encode(lpad + h_sib + rpad);
+                            rw.has_sib = true;
+                            rw.max_indel_abs = std::max(rw.max_indel_abs, std::abs(cs.indel_len));
+                            int64_t a_beg = cl.pos0, a_end = cl.pos0 + static_cast<int64_t>(cl.ref_s.size());
+                            int64_t b_beg = cs.pos0, b_end = cs.pos0 + static_cast<int64_t>(cs.ref_s.size());
+                            if (a_end <= b_beg || b_end <= a_beg) {
+                                std::string h_cis;
+                                if (a_end <= b_beg) {
+                                    h_cis = h_ref.substr(0, rel_p) + cl.alt1_s
+                                          + h_ref.substr(rel_p + cl.ref_s.size(), rel_s - (rel_p + cl.ref_s.size()))
+                                          + cs.alt1_s + h_ref.substr(rel_s + cs.ref_s.size());
+                                } else {
+                                    h_cis = h_ref.substr(0, rel_s) + cs.alt1_s
+                                          + h_ref.substr(rel_s + cs.ref_s.size(), rel_p - (rel_s + cs.ref_s.size()))
+                                          + cl.alt1_s + h_ref.substr(rel_p + cl.ref_s.size());
+                                }
+                                if (h_cis != h_ref && h_cis != h_alt1 && h_cis != h_sib) {
+                                    rw.rle_alt1_sib = rle_encode(h_cis);
+                                    rw.rle_alt1_sib_ext = rle_encode(lpad + h_cis + rpad);
+                                    rw.has_alt1_sib = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // For pure homopolymers (L >= 3, |delta| <= 3), build the full 7-state delta ladder {-3..+3}
             // (including outer-padded haplotypes for clipped reads and loci with secondary HP slippage alleles).
             if (cl.is_pure_hp && rel_p + 1 < h_ref.size()) {
@@ -1855,6 +2001,66 @@ inline ChunkResult process_chunk(
                             rw.rle_nbr_lo = rle_encode(h_lo); rw.has_nbr_lo = true;
                         }
                     }
+                }
+            } else if (!cl.is_pure_hp && !rw.has_snp && cl.str_copies >= 3 && cl.str_unit >= 2 && cl.str_unit <= 6 &&
+                       rel_p + 1 + static_cast<size_t>(cl.str_unit) <= h_ref.size()) {
+                bool has_sib_ind = false;
+                for (size_t oj = 0; oj < cands.size(); ++oj) {
+                    if (oj == ci || !cands[oj].is_indel) continue;
+                    int64_t ob = (cands[oj].tract_beg >= 0) ? cands[oj].tract_beg : cands[oj].pos0;
+                    int64_t oe = (cands[oj].tract_end > ob) ? cands[oj].tract_end : (ob + 1);
+                    if (ob < rw.core_end + 10 && oe > rw.core_beg - 10) { has_sib_ind = true; break; }
+                }
+                if (!has_sib_ind) {
+                const int su = cl.str_unit;
+                std::string motif = h_ref.substr(rel_p + 1, static_cast<size_t>(su));
+                for (char& ch : motif) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                auto is_pure_str_allele = [&](int dl_a, const std::string& rf_a, const std::string& al_a) -> bool {
+                    if (dl_a == 0 || (std::abs(dl_a) % su) != 0 || std::abs(dl_a) > 3 * su) return false;
+                    const std::string& body_src = (dl_a < 0) ? rf_a : al_a;
+                    if (body_src.size() != 1 + static_cast<size_t>(std::abs(dl_a))) return false;
+                    for (size_t k = 0; k < static_cast<size_t>(std::abs(dl_a)); ++k) {
+                        if (std::toupper(static_cast<unsigned char>(body_src[1 + k])) != static_cast<unsigned char>(motif[k % su])) return false;
+                    }
+                    return true;
+                };
+                bool a1_str_ok = is_pure_str_allele(cl.indel_len, cl.ref_s, cl.alt1_s);
+                bool a2_str_ok = true;
+                if (rw.has_alt2) {
+                    size_t pref = 1, suff = 0;
+                    while (cl.ma_ref_s.size() > pref + suff && cl.ma_alt2_s.size() > pref + suff &&
+                           cl.ma_ref_s[cl.ma_ref_s.size() - 1 - suff] == cl.ma_alt2_s[cl.ma_alt2_s.size() - 1 - suff]) ++suff;
+                    std::string r2_m = cl.ma_ref_s.substr(0, cl.ma_ref_s.size() - suff);
+                    std::string a2_m = cl.ma_alt2_s.substr(0, cl.ma_alt2_s.size() - suff);
+                    a2_str_ok = is_pure_str_allele(cl.alt2_len, r2_m, a2_m);
+                }
+                if (a1_str_ok && a2_str_ok) {
+                    rw.use_hp_ladder = true;
+                    rw.is_str_ladder = true;
+                    for (int oi = 0; oi < 7; ++oi) {
+                        int du = oi - 3;
+                        if (du == 0) {
+                            rw.rle_hp[oi] = rw.rle_ref;
+                            rw.rle_hp_ext[oi] = rw.rle_ref_ext;
+                        } else if (du > 0) {
+                            std::string ins_s;
+                            ins_s.reserve(static_cast<size_t>(du * su));
+                            for (int c = 0; c < du; ++c) ins_s += motif;
+                            std::string hd = h_ref;
+                            hd.insert(rel_p + 1, ins_s);
+                            rw.rle_hp[oi] = rle_encode(hd);
+                            rw.rle_hp_ext[oi] = rle_encode(lpad + hd + rpad);
+                        } else {
+                            int rm_u = -du;
+                            size_t rm_bp = static_cast<size_t>(rm_u * su);
+                            if (cl.str_copies - rm_u >= 1 && rel_p + 1 + rm_bp <= h_ref.size()) {
+                                std::string hd = h_ref.substr(0, rel_p + 1) + h_ref.substr(rel_p + 1 + rm_bp);
+                                rw.rle_hp[oi] = rle_encode(hd);
+                                rw.rle_hp_ext[oi] = rle_encode(lpad + hd + rpad);
+                            }
+                        }
+                    }
+                }
                 }
             }
             rwins.push_back(std::move(rw));
@@ -1998,9 +2204,19 @@ inline ChunkResult process_chunk(
                         int8_t obs_cls = 3, obs_hp_oi = -1, obs_has_soft = 0, obs_snp_won = 0;
                         uint8_t obs_clipped = 0;
                         double obs_llr = 0.0;
-                        int32_t clean_len = read_clean_window_indel_indexed(rb_ptr, cidx, ref, win_beg, rw.env_beg, rw.env_end, rw.core_beg, rw.core_end);
+                        bool force_seq_hmm = rw.has_sib || (rw.has_alt2 && cl_ref.indel_len == cl_ref.alt2_len);
+                        int32_t clean_len = force_seq_hmm ? INT32_MIN : read_clean_window_indel_indexed(rb_ptr, cidx, ref, win_beg, rw.env_beg, rw.env_end, rw.core_beg, rw.core_end);
                         if (clean_len != INT32_MIN) {
-                            if (rw.use_hp_ladder) obs_hp_oi = static_cast<int8_t>(std::clamp(3 + clean_len, 0, 6));
+                            if (rw.use_hp_ladder) {
+                                if (rw.is_str_ladder) {
+                                    if ((clean_len % cl_ref.str_unit) == 0) {
+                                        int du_c = clean_len / cl_ref.str_unit;
+                                        if (du_c >= -3 && du_c <= 3) obs_hp_oi = static_cast<int8_t>(3 + du_c);
+                                    }
+                                } else {
+                                    obs_hp_oi = static_cast<int8_t>(std::clamp(3 + clean_len, 0, 6));
+                                }
+                            }
                             if (clean_len == cl_ref.indel_len) {
                                 obs_cls = 1; obs_has_soft = 1; obs_llr = 30.0;
                             } else if (rw.has_alt2 && clean_len == cl_ref.alt2_len) {
@@ -2017,7 +2233,7 @@ inline ChunkResult process_chunk(
                             auto r_rle = rle_encode(rslice);
                             double ll_r = -1e30, ll_a1 = -1e30, ll_a2 = -1e30, ll_nbr = -1e30;
                             if (rw.use_hp_ladder) {
-                                int alt_oi = 3 + cl_ref.indel_len;
+                                int alt_oi = 3 + (rw.is_str_ladder ? (cl_ref.indel_len / cl_ref.str_unit) : cl_ref.indel_len);
                                 int best_oi = 3;
                                 double best_v = -1e30;
                                 const auto& ladder = is_clipped ? rw.rle_hp_ext : rw.rle_hp;
@@ -2044,6 +2260,10 @@ inline ChunkResult process_chunk(
                                     ll_r = std::max(ll_r, ls);
                                 }
                                 if (rw.has_alt1_snp) ll_a1 = std::max(ll_a1, rle_forward_loglik(r_rle, rw.rle_alt1_snp_ext, cm, st, -1, true));
+                                if (rw.has_sib) {
+                                    ll_r = std::max(ll_r, rle_forward_loglik(r_rle, rw.rle_sib_ext, cm, st, -1, true));
+                                    if (rw.has_alt1_sib) ll_a1 = std::max(ll_a1, rle_forward_loglik(r_rle, rw.rle_alt1_sib_ext, cm, st, -1, true));
+                                }
                             } else {
                                 ll_r  = rle_forward_loglik(r_rle, rw.rle_ref,  cm, st, -1, false);
                                 ll_a1 = rle_forward_loglik(r_rle, rw.rle_alt1, cm, st, -1, false);
@@ -2056,6 +2276,10 @@ inline ChunkResult process_chunk(
                                     ll_r = std::max(ll_r, ls);
                                 }
                                 if (rw.has_alt1_snp) ll_a1 = std::max(ll_a1, rle_forward_loglik(r_rle, rw.rle_alt1_snp, cm, st, -1, false));
+                                if (rw.has_sib) {
+                                    ll_r = std::max(ll_r, rle_forward_loglik(r_rle, rw.rle_sib, cm, st, -1, false));
+                                    if (rw.has_alt1_sib) ll_a1 = std::max(ll_a1, rle_forward_loglik(r_rle, rw.rle_alt1_sib, cm, st, -1, false));
+                                }
                             }
                             double best_ll = std::max({ll_r, ll_a1, ll_a2, ll_nbr});
                             bool a2_won = (rw.has_alt2 && ll_a2 == best_ll && ll_a2 > std::max({ll_r, ll_a1, ll_nbr}) + 1e-6);
@@ -2304,26 +2528,39 @@ inline ChunkResult process_chunk(
                         }
                         if (rw.use_hp_ladder && hn_hp >= 6) {
                             cl.has_hp_hist = true;
+                            cl.is_str_dm = rw.is_str_ladder;
                             cl.hp_hist_s0 = rw.hp_hist_s0;
                             cl.hp_hist_s1 = rw.hp_hist_s1;
                             cl.hp_obs = rw.hp_obs;
-                            double kh0 = cm.kappa_rl_at(0, cl.pure_hp_len, cl.hp_base);
-                            double kh1 = cm.kappa_rl_at(1, cl.pure_hp_len, cl.hp_base);
+                            const int dm_su = cl.is_str_dm ? cl.str_unit : 1;
+                            const int dm_len = cl.is_str_dm ? cl.str_copies : cl.pure_hp_len;
+                            double kh0 = cl.is_str_dm
+                                ? 0.5 * (cm.kappa_del_str[0][str_bucket(cl.str_copies)] + cm.kappa_ins_str[0][str_bucket(cl.str_copies)])
+                                : cm.kappa_rl_at(0, cl.pure_hp_len, cl.hp_base);
+                            double kh1 = cl.is_str_dm
+                                ? 0.5 * (cm.kappa_del_str[1][str_bucket(cl.str_copies)] + cm.kappa_ins_str[1][str_bucket(cl.str_copies)])
+                                : cm.kappa_rl_at(1, cl.pure_hp_len, cl.hp_base);
                             static constexpr std::array<double, 7> PH_ZERO = {0, 0, 0, 0, 0, 0, 0};
-                            auto hres = score_hp_dm_diploid(rw.hp_hist_s0, rw.hp_hist_s1, cm, cl.pure_hp_len, cl.hp_base,
-                                                            kh0, kh1, 0.0, cm.log_pi_art_ratio, 0.0, 0.0, PH_ZERO, 7.0, chrom_ploidy);
+                            auto hres = score_hp_dm_diploid(rw.hp_hist_s0, rw.hp_hist_s1, cm, dm_len, cl.hp_base,
+                                                            kh0, kh1, 0.0, cm.log_pi_art_ratio, 0.0, 0.0, PH_ZERO, 7.0, chrom_ploidy,
+                                                            nullptr, nullptr, dm_su);
                             size_t wi_c = static_cast<size_t>(cl.pos0 - win_beg);
                             auto make_hp_ra = [&](int d, std::string& ra_o, std::string& aa_o) -> bool {
-                                if (d == 0 || wi_c + 1 >= W) return false;
+                                if (d == 0 || wi_c + 1 + static_cast<size_t>(dm_su) > W) return false;
                                 char anc = std::toupper(static_cast<unsigned char>(ref[wi_c]));
-                                char hbc = std::toupper(static_cast<unsigned char>(ref[wi_c + 1]));
+                                std::string motif(static_cast<size_t>(dm_su), 'N');
+                                for (int k = 0; k < dm_su; ++k) motif[k] = static_cast<char>(std::toupper(static_cast<unsigned char>(ref[wi_c + 1 + k])));
                                 if (d > 0) {
                                     ra_o = std::string(1, anc);
-                                    aa_o = ra_o + std::string(static_cast<size_t>(d), hbc);
+                                    aa_o = ra_o;
+                                    for (int c = 0; c < d; ++c) aa_o += motif;
                                 } else {
                                     int rm = -d;
-                                    if (rm > cl.pure_hp_len || wi_c + 1 + static_cast<size_t>(rm) > W) return false;
-                                    ra_o = std::string(1, anc) + std::string(static_cast<size_t>(rm), hbc);
+                                    int max_rm = cl.is_str_dm ? (cl.str_copies - 1) : cl.pure_hp_len;
+                                    size_t rm_bp = static_cast<size_t>(rm * dm_su);
+                                    if (rm > max_rm || wi_c + 1 + rm_bp > W) return false;
+                                    ra_o = std::string(1, anc);
+                                    for (int c = 0; c < rm; ++c) ra_o += motif;
                                     aa_o = std::string(1, anc);
                                 }
                                 return true;
@@ -2331,7 +2568,7 @@ inline ChunkResult process_chunk(
                             std::string nr1, na1;
                             if (hres.d1 != 0 && make_hp_ra(hres.d1, nr1, na1)) {
                                 int oi1 = 3 + hres.d1;
-                                cl.indel_len = hres.d1;
+                                cl.indel_len = hres.d1 * dm_su;
                                 cl.ref_s = std::move(nr1);
                                 cl.alt1_s = std::move(na1);
                                 cl.k0 = rw.hp_hist_s0[oi1];
@@ -2346,10 +2583,10 @@ inline ChunkResult process_chunk(
                                 cl.alt_d_raw = rw.hp_d_raw[oi1];
                                 cl.ref_d_cnt_1c = rw.ref_d_cnt;
                                 for (int bi = 0; bi < 8; ++bi) cl.ref_d_bin_1c[bi] = rw.ref_d_bin[bi];
-                                cl.e0 = cm.indel_err(0, cl.pure_hp_len, cl.indel_len, true, cl.hp_base);
-                                cl.e1 = cm.indel_err(1, cl.pure_hp_len, cl.indel_len, true, cl.hp_base);
-                                cl.kappa0 = cm.indel_kappa(0, cl.pure_hp_len, cl.indel_len, cl.hp_base);
-                                cl.kappa1 = cm.indel_kappa(1, cl.pure_hp_len, cl.indel_len, cl.hp_base);
+                                cl.e0 = cl.is_str_dm ? cm.str_indel_err(0, cl.str_copies, cl.indel_len, dm_su) : cm.indel_err(0, cl.pure_hp_len, cl.indel_len, true, cl.hp_base);
+                                cl.e1 = cl.is_str_dm ? cm.str_indel_err(1, cl.str_copies, cl.indel_len, dm_su) : cm.indel_err(1, cl.pure_hp_len, cl.indel_len, true, cl.hp_base);
+                                cl.kappa0 = cl.is_str_dm ? cm.str_indel_kappa(0, cl.str_copies, cl.indel_len) : cm.indel_kappa(0, cl.pure_hp_len, cl.indel_len, cl.hp_base);
+                                cl.kappa1 = cl.is_str_dm ? cm.str_indel_kappa(1, cl.str_copies, cl.indel_len) : cm.indel_kappa(1, cl.pure_hp_len, cl.indel_len, cl.hp_base);
                                 int best_d2 = 0, best_c2 = 1;
                                 for (int oi = 0; oi < 7; ++oi) {
                                     int d = oi - 3;
@@ -2368,8 +2605,8 @@ inline ChunkResult process_chunk(
                                     } else if (mr.size() > nr2.size()) {
                                         m2 += mr.substr(nr2.size());
                                     }
-                                    cl.alt2_len = hres.d2;
-                                    cl.alt2_pure_hp = true;
+                                    cl.alt2_len = hres.d2 * dm_su;
+                                    cl.alt2_pure_hp = !cl.is_str_dm;
                                     cl.ma_ref_s = std::move(mr);
                                     cl.ma_alt1_s = std::move(m1);
                                     cl.ma_alt2_s = std::move(m2);
@@ -3004,13 +3241,31 @@ inline ChunkResult process_chunk(
 
         for (uint32_t rid = 0; rid < reads_meta.size(); ++rid) {
             const auto& rm = reads_meta[rid];
-            if (rm.pos2 >= 0 && rm.mapq2 > rm.mapq) {
-                scan_mate(rid, rm.pos2, rm.end2, rm.strand2, rm.mapq2, -1, -1);
-                scan_mate(rid, rm.pos, rm.end, rm.strand, rm.mapq, rm.pos2, rm.end2);
-            } else {
+            if (rm.pos2 < 0) {
                 scan_mate(rid, rm.pos, rm.end, rm.strand, rm.mapq, -1, -1);
-                if (rm.pos2 >= 0) {
+            } else {
+                int64_t len1 = rm.end - rm.pos, len2 = rm.end2 - rm.pos2;
+                bool m2_better = (rm.mapq2 > rm.mapq) || (rm.mapq2 == rm.mapq && len2 > len1);
+                bool tied_both = (rm.mapq2 == rm.mapq && len2 == len1);
+                if (m2_better) {
+                    scan_mate(rid, rm.pos2, rm.end2, rm.strand2, rm.mapq2, -1, -1);
+                    scan_mate(rid, rm.pos, rm.end, rm.strand, rm.mapq, rm.pos2, rm.end2);
+                } else if (!tied_both) {
+                    scan_mate(rid, rm.pos, rm.end, rm.strand, rm.mapq, -1, -1);
                     scan_mate(rid, rm.pos2, rm.end2, rm.strand2, rm.mapq2, rm.pos, rm.end);
+                } else {
+                    // Exact RC-symmetric tied-evidence overlapping mates: scan non-overlapping regions with each mate's
+                    // strand, and the overlap (if any) once with strand = (s1==s2 ? s1 : 2) (neutral both-strand)!
+                    int64_t ov_b = std::max(rm.pos, rm.pos2), ov_e = std::min(rm.end, rm.end2);
+                    if (ov_b < ov_e) {
+                        uint8_t ov_st = (rm.strand == rm.strand2) ? rm.strand : static_cast<uint8_t>(2);
+                        scan_mate(rid, ov_b, ov_e, ov_st, rm.mapq, -1, -1);
+                        scan_mate(rid, rm.pos, rm.end, rm.strand, rm.mapq, ov_b, ov_e);
+                        scan_mate(rid, rm.pos2, rm.end2, rm.strand2, rm.mapq2, ov_b, ov_e);
+                    } else {
+                        scan_mate(rid, rm.pos, rm.end, rm.strand, rm.mapq, -1, -1);
+                        scan_mate(rid, rm.pos2, rm.end2, rm.strand2, rm.mapq2, -1, -1);
+                    }
                 }
             }
         }
@@ -3076,49 +3331,67 @@ inline ChunkResult process_chunk(
         bool is_ma = false;
         bool hp_dm_done = false;
         MultiallelicPL ma_pl;
-        if (cl.has_hp_hist && cl.is_pure_hp && (cl.ma_alt2_s.empty() || (cl.alt2_pure_hp && std::abs(cl.alt2_len) <= 3)) &&
-            cl.pure_hp_len >= 3 && std::abs(cl.indel_len) <= 3) {
+        const bool str_dm_ok = (cl.has_hp_hist && cl.is_str_dm && cl.str_copies >= 3 && cl.str_unit >= 2 && cl.str_unit <= 6 &&
+                                (std::abs(cl.indel_len) % cl.str_unit == 0) && std::abs(cl.indel_len) <= 3 * cl.str_unit &&
+                                (cl.ma_alt2_s.empty() || ((std::abs(cl.alt2_len) % cl.str_unit == 0) && std::abs(cl.alt2_len) <= 3 * cl.str_unit)));
+        const bool hp_dm_ok = (cl.has_hp_hist && cl.is_pure_hp && (cl.ma_alt2_s.empty() || (cl.alt2_pure_hp && std::abs(cl.alt2_len) <= 3)) &&
+                               cl.pure_hp_len >= 3 && std::abs(cl.indel_len) <= 3);
+        if (hp_dm_ok || str_dm_ok) {
+            const int dm_su = str_dm_ok ? cl.str_unit : 1;
+            const int dm_len = str_dm_ok ? cl.str_copies : cl.pure_hp_len;
+            const int d1_cur_u = cl.indel_len / dm_su;
             std::array<double, 7> ph_d = {0, 0, 0, 0, 0, 0, 0};
-            if (cl.indel_len >= -3 && cl.indel_len <= 3) ph_d[3 + cl.indel_len] = sc.log_ph_delta;
-            double kh0 = cm.kappa_rl_at(0, cl.pure_hp_len, cl.hp_base);
-            double kh1 = cm.kappa_rl_at(1, cl.pure_hp_len, cl.hp_base);
+            if (d1_cur_u >= -3 && d1_cur_u <= 3) ph_d[3 + d1_cur_u] = sc.log_ph_delta;
+            double kh0 = str_dm_ok
+                ? 0.5 * (cm.kappa_del_str[0][str_bucket(cl.str_copies)] + cm.kappa_ins_str[0][str_bucket(cl.str_copies)])
+                : cm.kappa_rl_at(0, cl.pure_hp_len, cl.hp_base);
+            double kh1 = str_dm_ok
+                ? 0.5 * (cm.kappa_del_str[1][str_bucket(cl.str_copies)] + cm.kappa_ins_str[1][str_bucket(cl.str_copies)])
+                : cm.kappa_rl_at(1, cl.pure_hp_len, cl.hp_base);
             double e_ind_m = 0.5 * (cm.e_ins_mean[0] + cm.e_ins_mean[1] + cm.e_del_mean[0] + cm.e_del_mean[1]);
             double e_hp_floor = std::min(0.05, e_mq_ind + 0.04 * e_ind_m);
             const bool loo_ph_ok = (use_cavity && !cl.is_strong_het && !cav.read_p_h0.empty() && !cl.hp_obs.empty());
             auto hres = score_hp_dm_diploid(
-                cl.hp_hist_s0, cl.hp_hist_s1, cm, cl.pure_hp_len, cl.hp_base,
+                cl.hp_hist_s0, cl.hp_hist_s1, cm, dm_len, cl.hp_base,
                 kh0, kh1, e_hp_floor, cm.log_pi_art_ratio, 0.0, cl.log_paralog_pen,
                 ph_d, 7.0, chrom_ploidy,
                 loo_ph_ok ? &cl.hp_obs : nullptr,
-                loo_ph_ok ? &cav.read_p_h0 : nullptr
+                loo_ph_ok ? &cav.read_p_h0 : nullptr,
+                dm_su
             );
             sc = hres.sc;
             size_t wi_c = static_cast<size_t>(cl.pos0 - win_beg);
             auto make_hp_ra3 = [&](int d, std::string& ra_o, std::string& aa_o) -> bool {
-                if (d == 0 || wi_c + 1 >= W) return false;
+                if (d == 0 || wi_c + 1 + static_cast<size_t>(dm_su) > W) return false;
                 char anc = std::toupper(static_cast<unsigned char>(ref[wi_c]));
-                char hbc = std::toupper(static_cast<unsigned char>(ref[wi_c + 1]));
+                std::string motif(static_cast<size_t>(dm_su), 'N');
+                for (int k = 0; k < dm_su; ++k) motif[k] = static_cast<char>(std::toupper(static_cast<unsigned char>(ref[wi_c + 1 + k])));
                 if (d > 0) {
                     ra_o = std::string(1, anc);
-                    aa_o = ra_o + std::string(static_cast<size_t>(d), hbc);
+                    aa_o = ra_o;
+                    for (int c = 0; c < d; ++c) aa_o += motif;
                 } else {
                     int rm = -d;
-                    if (rm > cl.pure_hp_len || wi_c + 1 + static_cast<size_t>(rm) > W) return false;
-                    ra_o = std::string(1, anc) + std::string(static_cast<size_t>(rm), hbc);
+                    int max_rm = str_dm_ok ? (cl.str_copies - 1) : cl.pure_hp_len;
+                    size_t rm_bp = static_cast<size_t>(rm * dm_su);
+                    if (rm > max_rm || wi_c + 1 + rm_bp > W) return false;
+                    ra_o = std::string(1, anc);
+                    for (int c = 0; c < rm; ++c) ra_o += motif;
                     aa_o = std::string(1, anc);
                 }
                 return true;
             };
             std::string nr1, na1;
             if (hres.d1 != 0 && make_hp_ra3(hres.d1, nr1, na1)) {
-                bool d1_changed = (hres.d1 != cl.indel_len);
+                int new_d1_bp = hres.d1 * dm_su;
+                bool d1_changed = (new_d1_bp != cl.indel_len);
                 int oi1 = 3 + hres.d1;
-                cl.indel_len = hres.d1;
+                cl.indel_len = new_d1_bp;
                 cl.ref_s = std::move(nr1);
                 cl.alt1_s = std::move(na1);
                 cl.k0 = cl.hp_hist_s0[oi1];
                 cl.k1 = cl.hp_hist_s1[oi1];
-                if (d1_changed && cl.alt2_len == hres.d1) {
+                if (d1_changed && cl.alt2_len == new_d1_bp) {
                     cl.ma_ref_s.clear(); cl.ma_alt1_s.clear(); cl.ma_alt2_s.clear(); cl.k2_0 = 0; cl.k2_1 = 0;
                 }
                 if (hres.is_ma && hres.d2 != 0 && hres.d2 != hres.d1) {
@@ -3138,12 +3411,13 @@ inline ChunkResult process_chunk(
                         cl.k2_0 = cl.hp_hist_s0[oi2];
                         cl.k2_1 = cl.hp_hist_s1[oi2];
                         is_ma = true;
+                        sc.ll_str_art = -1e30;
                         ma_pl = hres.ma_pl;
                         hp_dm_done = true;
                     }
-                } else if (d1_changed && !cl.ma_alt2_s.empty() && cl.alt2_len != 0 && cl.alt2_len != hres.d1) {
+                } else if (d1_changed && !cl.ma_alt2_s.empty() && cl.alt2_len != 0 && cl.alt2_len != new_d1_bp) {
                     std::string nr2, na2;
-                    if (make_hp_ra3(cl.alt2_len, nr2, na2)) {
+                    if (make_hp_ra3(cl.alt2_len / dm_su, nr2, na2)) {
                         std::string mr = cl.ref_s, m1 = cl.alt1_s, m2 = na2;
                         if (nr2.size() > mr.size()) {
                             std::string ps = nr2.substr(mr.size());
@@ -3218,22 +3492,49 @@ inline ChunkResult process_chunk(
             double k2_kap0 = !cl.is_indel ? cl.kappa0 : (a2_str ? cm.str_indel_kappa(0, cl.str_copies, cl.alt2_len) : cm.indel_kappa(0, cl.hp_repeat_len, cl.alt2_len, cl.alt2_pure_hp ? cl.hp_base : -1));
             double k2_kap1 = !cl.is_indel ? cl.kappa1 : (a2_str ? cm.str_indel_kappa(1, cl.str_copies, cl.alt2_len) : cm.indel_kappa(1, cl.hp_repeat_len, cl.alt2_len, cl.alt2_pure_hp ? cl.hp_base : -1));
 
-            int ldiff = std::abs(cl.indel_len - cl.alt2_len);
-            bool same_sgn = ((cl.indel_len > 0) == (cl.alt2_len > 0));
-            bool hp_slip_neighbor = (cl.is_indel && same_sgn &&
-                ((cl.is_pure_hp && cl.alt2_pure_hp && ldiff == 1) ||
-                 (!cl.is_pure_hp && cl.hp_repeat_len >= 5 && ldiff >= 1 && ldiff <= 5 &&
-                  (std::abs(cl.indel_len) % ldiff == 0) && (std::abs(cl.alt2_len) % ldiff == 0))));
-            double slip_floor = (cl.is_pure_hp && cl.alt2_pure_hp) ? 0.18 : 0.0;
-            double e_1to2 = hp_slip_neighbor ? std::max(slip_floor, 0.5 * (e2_0 + e2_1)) : std::clamp(0.5 * (e2_0 + e2_1), 1e-4, 0.15);
-            double e_ref_12 = std::clamp(std::max(e_hom, 0.06), 0.05, 0.28);
-
+            // Exact symmetric 3x3 allele transition matrix T[true_a][obs_b] derived from Pass-0 repeat-step physics:
+            // eliminates hardcoded asymmetric e_ref_12=0.06 vs e_1to2=0.002 bias while modeling STR/HP unit stutter!
+            std::array<std::array<double, 3>, 3> T_ma{};
+            if (!cl.is_indel) {
+                double es = std::clamp(0.5 * (e0_use + e1_use), 1e-4, 0.20);
+                double eh_s = std::clamp(cm.e_hom_sub_emp, es, 0.20);
+                T_ma[0] = {std::max(0.2, 1.0 - 2.0 * es), es, es};
+                T_ma[1] = {eh_s, std::max(0.2, 1.0 - eh_s - es), es};
+                T_ma[2] = {eh_s, es, std::max(0.2, 1.0 - eh_s - es)};
+            } else {
+                const int alen[3] = {0, cl.indel_len, cl.alt2_len};
+                auto step_err = [&](int a_true, int b_obs) -> double {
+                    int dl = alen[b_obs] - alen[a_true];
+                    double er = 0.0;
+                    if (cl.is_pure_hp && cl.alt2_pure_hp) {
+                        int eff_hpl = std::max(1, cl.pure_hp_len + alen[a_true]);
+                        er = 0.5 * (cm.indel_err(0, eff_hpl, dl, true, cl.hp_base) +
+                                    cm.indel_err(1, eff_hpl, dl, true, cl.hp_base));
+                    } else if (cl.str_copies >= 3 && cl.str_unit >= 2 && (std::abs(dl) % cl.str_unit == 0)) {
+                        int eff_scp = std::max(3, cl.str_copies + alen[a_true] / cl.str_unit);
+                        er = 0.5 * (cm.str_indel_err(0, eff_scp, dl, cl.str_unit) +
+                                    cm.str_indel_err(1, eff_scp, dl, cl.str_unit));
+                    } else {
+                        er = 0.5 * (cm.indel_err(0, cl.hp_repeat_len, dl, false, -1) +
+                                    cm.indel_err(1, cl.hp_repeat_len, dl, false, -1));
+                    }
+                    if (b_obs == 0) er = std::max(er, e_hom);
+                    return std::clamp(er, 1e-4, 0.25);
+                };
+                for (int a = 0; a < 3; ++a) {
+                    double off_sum = 0.0;
+                    for (int b = 0; b < 3; ++b) {
+                        if (b != a) { T_ma[a][b] = step_err(a, b); off_sum += T_ma[a][b]; }
+                    }
+                    T_ma[a][a] = std::max(0.2, 1.0 - off_sum);
+                }
+            }
 
             AlleleScore sc2 = score_biallelic_locus(
                 cl.k2_0, cl.k2_0 + ref_tot / 2, cl.k2_1, cl.k2_1 + (ref_tot - ref_tot / 2),
                 e2_0, k2_kap0, e2_1, k2_kap1,
                 cm.log_pi_art_ratio, 0.0, cl.log_paralog_pen, CavityCounts{}, e_hom, false, het_bias,
-                false, cm.k_het_emp, cm.k_hom_emp, 7.0, chrom_ploidy
+                false, cm.k_het_emp, k_hom_s3, 7.0, chrom_ploidy
             );
 
             int a1_h0 = 0, a1_h1 = 0, a2_h0 = 0, a2_h1 = 0;
@@ -3253,15 +3554,16 @@ inline ChunkResult process_chunk(
             }
             int r_h0 = std::max(0, cc.t0 - a1_h0 - a2_h0);
             int r_h1 = std::max(0, cc.t1 - a1_h1 - a2_h1);
-            if (chrom_ploidy == 2 && n_tri >= 6 && sc.log_bf_net >= 6.0 && sc2.log_bf_net >= 6.0 &&
-                k1_tot >= 3 && k2_tot >= 3) {
-                auto cand_pl = compute_multiallelic_pl(
-                    ref_tot, k1_tot, k2_tot, e_1to2, e_ref_12, 0.0, cm.k_het_emp,
+            if (chrom_ploidy == 2 && n_tri >= 4 && sc.log_bf_net >= 6.0 && sc2.log_bf_net >= 6.0 &&
+                k1_tot >= 2 && k2_tot >= 2) {
+                auto cand_pl = compute_multiallelic_pl_mat(
+                    ref_tot, k1_tot, k2_tot, T_ma, cm.k_het_emp,
                     r_h0, a1_h0, a2_h0, r_h1, a1_h1, a2_h1
                 );
                 if (cand_pl.pl[4] == 0 && cand_pl.gq >= 6) {
                     is_ma = true;
                     sc.log_bf_net = std::max(sc.log_bf_net, sc2.log_bf_net);
+                    sc.ll_str_art = -1e30;
                     ma_pl = cand_pl;
                 }
             }

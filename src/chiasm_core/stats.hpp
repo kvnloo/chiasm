@@ -344,6 +344,92 @@ inline MultiallelicPL compute_multiallelic_pl(
     return res;
 }
 
+// Exact symmetric 3x3 allele transition-matrix diploid multiallelic scorer:
+// T[a][b] = P(obs = b | true = a) for a, b in {0=REF, 1=ALT1, 2=ALT2}, normalized per row.
+// Eliminates the asymmetric REF-vs-ALT2 stutter bias (where hardcoded e_hom=0.06 >> e_1to2=0.002 caused
+// 0/1 STR hets like AD=(10,16,5) to call 1/2!) while scoring phased & unphased 1/2 compound hets cleanly.
+inline MultiallelicPL compute_multiallelic_pl_mat(
+    int n_ref, int n_a1, int n_a2,
+    const std::array<std::array<double, 3>, 3>& T_in,
+    double k_dm_in = 45.0,
+    int r_h0 = 0, int a1_h0 = 0, int a2_h0 = 0,
+    int r_h1 = 0, int a1_h1 = 0, int a2_h1 = 0
+) {
+    MultiallelicPL res;
+    std::array<std::array<double, 3>, 3> T{};
+    for (int a = 0; a < 3; ++a) {
+        double s = 0.0;
+        for (int b = 0; b < 3; ++b) {
+            T[a][b] = std::max(1e-4, T_in[a][b]);
+            s += T[a][b];
+        }
+        for (int b = 0; b < 3; ++b) T[a][b] /= s;
+    }
+    double k_dm = std::clamp(k_dm_in, 15.0, 250.0);
+    auto ll3_dm = [&](int c0, int c1, int c2, double p0, double p1, double p2) {
+        double s = p0 + p1 + p2;
+        p0 /= s; p1 /= s; p2 /= s;
+        double a0 = std::max(1e-4, p0 * k_dm);
+        double a1 = std::max(1e-4, p1 * k_dm);
+        double a2 = std::max(1e-4, p2 * k_dm);
+        double as = a0 + a1 + a2;
+        int ntot = c0 + c1 + c2;
+        return std::lgamma(ntot + 1.0) - std::lgamma(c0 + 1.0) - std::lgamma(c1 + 1.0) - std::lgamma(c2 + 1.0)
+             + std::lgamma(as) - std::lgamma(ntot + as)
+             + std::lgamma(c0 + a0) - std::lgamma(a0)
+             + std::lgamma(c1 + a1) - std::lgamma(a1)
+             + std::lgamma(c2 + a2) - std::lgamma(a2);
+    };
+    int n_ph_h0 = r_h0 + a1_h0 + a2_h0;
+    int n_ph_h1 = r_h1 + a1_h1 + a2_h1;
+    bool use_phased = (n_ph_h0 >= 2 && n_ph_h1 >= 2);
+    auto dip_ll = [&](int g0, int g1, int c0, int c1, int c2) {
+        return ll3_dm(c0, c1, c2,
+                      0.5 * (T[g0][0] + T[g1][0]),
+                      0.5 * (T[g0][1] + T[g1][1]),
+                      0.5 * (T[g0][2] + T[g1][2]));
+    };
+    static constexpr int GT_PAIR[6][2] = {{0,0}, {0,1}, {1,1}, {0,2}, {1,2}, {2,2}};
+    std::array<double, 6> ll{};
+    if (use_phased) {
+        int u_r  = std::max(0, n_ref - r_h0 - r_h1);
+        int u_a1 = std::max(0, n_a1  - a1_h0 - a1_h1);
+        int u_a2 = std::max(0, n_a2  - a2_h0 - a2_h1);
+        auto hap_ll = [&](int h_idx, int allele) {
+            int cr = (h_idx == 0) ? r_h0 : r_h1;
+            int c1 = (h_idx == 0) ? a1_h0 : a1_h1;
+            int c2 = (h_idx == 0) ? a2_h0 : a2_h1;
+            return ll3_dm(cr, c1, c2, T[allele][0], T[allele][1], T[allele][2]);
+        };
+        for (int gi = 0; gi < 6; ++gi) {
+            int g0 = GT_PAIR[gi][0], g1 = GT_PAIR[gi][1];
+            double ph_ll = (g0 == g1)
+                ? (hap_ll(0, g0) + hap_ll(1, g1))
+                : (log_sum_exp(hap_ll(0, g0) + hap_ll(1, g1), hap_ll(0, g1) + hap_ll(1, g0)) - std::log(2.0));
+            ll[gi] = ph_ll + dip_ll(g0, g1, u_r, u_a1, u_a2);
+        }
+    } else {
+        for (int gi = 0; gi < 6; ++gi) {
+            ll[gi] = dip_ll(GT_PAIR[gi][0], GT_PAIR[gi][1], n_ref, n_a1, n_a2);
+        }
+    }
+    double best_ll = ll[0];
+    int best_i = 0;
+    for (int i = 1; i < 6; ++i) {
+        if (ll[i] > best_ll) { best_ll = ll[i]; best_i = i; }
+    }
+    double second_ll = -1e18;
+    for (int i = 0; i < 6; ++i) {
+        if (i != best_i && ll[i] > second_ll) second_ll = ll[i];
+        int ph = static_cast<int>(std::llround(-10.0 * (ll[i] - best_ll) / std::log(10.0)));
+        res.pl[i] = std::clamp(ph, 0, 999);
+    }
+    res.pl[best_i] = 0;
+    res.gq = std::clamp(static_cast<int>(std::llround(10.0 * (best_ll - second_ll) / std::log(10.0))), 0, 99);
+    return res;
+}
+
+
 
 // Integrated Two-Zone Read-End Artifact Log Bayes Factor:
 //   log [ P(D_pos, D_cnt | H_end_art) / P(D_pos, D_cnt | H_bio) ]
@@ -976,6 +1062,42 @@ struct HpReadObs {
     uint8_t st = 0;
 };
 
+
+// Exact 7-state (-3..+3 repeat units) STR copy-number transition row derived from Pass-0 e_del_str / e_ins_str:
+// preserves strand-specific & direction-specific (del vs ins) polymerase stutter asymmetry with zero new constants!
+inline std::array<double, 7> str_transition_row(const ChannelModel& cm, int strand, int str_cp_ref, int true_du, int /*str_unit*/, double e_mq_floor = 0.0) {
+    std::array<double, 7> row{};
+    int s = strand ? 1 : 0;
+    int sb = str_bucket(std::max(3, str_cp_ref + true_du));
+    // Pass-0 e_del_str / e_ins_str measure TOTAL deletion / insertion mass across all step sizes;
+    // split each direction across steps k = 1, 2, 3 with exact normalized geometric weights (gamma = indel_len_decay)!
+    double e_del_tot = std::clamp(cm.e_del_str[s][sb], 1e-4, 0.30);
+    double e_ins_tot = std::clamp(cm.e_ins_str[s][sb], 1e-4, 0.30);
+    double gamma = std::clamp(cm.indel_len_decay(), 0.20, 0.60);
+    double z_del = 0.0, z_ins = 0.0;
+    for (int oi = 0; oi < 7; ++oi) {
+        int step_u = (oi - 3) - true_du;
+        if (step_u < 0) z_del += std::pow(gamma, static_cast<double>(-step_u - 1));
+        else if (step_u > 0) z_ins += std::pow(gamma, static_cast<double>(step_u - 1));
+    }
+    double sum_off = 0.0;
+    for (int oi = 0; oi < 7; ++oi) {
+        int step_u = (oi - 3) - true_du;
+        if (step_u == 0) continue;
+        double er = (step_u < 0)
+            ? (e_del_tot * std::pow(gamma, static_cast<double>(-step_u - 1)) / std::max(1e-12, z_del))
+            : (e_ins_tot * std::pow(gamma, static_cast<double>(step_u - 1)) / std::max(1e-12, z_ins));
+        row[oi] = std::max(1e-5, er + (e_mq_floor / 6.0));
+        sum_off += row[oi];
+    }
+    int self_i = std::clamp(3 + true_du, 0, 6);
+    row[self_i] = std::max(0.35, 1.0 - sum_off);
+    double tot = 0.0;
+    for (double v : row) tot += v;
+    for (double& v : row) v /= std::max(1e-12, tot);
+    return row;
+}
+
 inline HpDmResult score_hp_dm_diploid(
     const std::array<int, 7>& c0, const std::array<int, 7>& c1,
     const ChannelModel& cm, int hp_len_ref, int hp_base,
@@ -984,7 +1106,8 @@ inline HpDmResult score_hp_dm_diploid(
     const std::array<double, 7>& ph_het_delta,
     double log_prior_ref_over_bio, int ploidy,
     const std::vector<HpReadObs>* hp_obs = nullptr,
-    const std::vector<float>* read_p_h0 = nullptr
+    const std::vector<float>* read_p_h0 = nullptr,
+    int str_unit = 1
 ) {
     HpDmResult res;
     int n0 = 0, n1 = 0;
@@ -999,10 +1122,17 @@ inline HpDmResult score_hp_dm_diploid(
     std::vector<int> alt_ds;
     for (int oi = 0; oi < 7; ++oi) {
         int d = oi - 3;
-        if (hp_len_ref + d < 0) continue;
-        valid[oi] = true;
-        t0[oi] = hp_transition_row(cm, 0, hp_len_ref, d, hp_base, e_mq_floor);
-        t1[oi] = hp_transition_row(cm, 1, hp_len_ref, d, hp_base, e_mq_floor);
+        if (str_unit >= 2) {
+            if (hp_len_ref + d < 1) continue;
+            valid[oi] = true;
+            t0[oi] = str_transition_row(cm, 0, hp_len_ref, d, str_unit, e_mq_floor);
+            t1[oi] = str_transition_row(cm, 1, hp_len_ref, d, str_unit, e_mq_floor);
+        } else {
+            if (hp_len_ref + d < 0) continue;
+            valid[oi] = true;
+            t0[oi] = hp_transition_row(cm, 0, hp_len_ref, d, hp_base, e_mq_floor);
+            t1[oi] = hp_transition_row(cm, 1, hp_len_ref, d, hp_base, e_mq_floor);
+        }
         if (d != 0) alt_ds.push_back(oi);
     }
     // Non-slippage chimeric/mapping ref-bleed on alt rows (cm.eps_chim; 0 change to null row t[3]):
@@ -1142,7 +1272,7 @@ inline HpDmResult score_hp_dm_diploid(
     for (int i : alt_ds) w_d[i] /= std::max(1e-12, w_sum);
 
     bool has_clean_unph_ma = false;
-    if (ploidy == 2 && !use_soft_ph && alt_ds.size() >= 2) {
+    if (ploidy == 2 && alt_ds.size() >= 2) {
         int c_ref_tot = c0[3] + c1[3];
         int top1 = 0, top2 = 0;
         for (int i : alt_ds) {

@@ -300,12 +300,14 @@ inline CavityResult run_cavity_bp(
             if (conf >= 0.64) {
                 if (p_h0 >= 0.5) {
                     lc.t0++; if (o.is_alt) lc.a0++;
-                    if (o.strand == 0) { lc.t0_s0++; if (o.is_alt) lc.a0_s0++; }
-                    else               { lc.t0_s1++; if (o.is_alt) lc.a0_s1++; }
+                    if (o.strand == 0)      { lc.t0_s0++; if (o.is_alt) lc.a0_s0++; }
+                    else if (o.strand == 1) { lc.t0_s1++; if (o.is_alt) lc.a0_s1++; }
+                    else { lc.t0_s0++; lc.t0_s1++; if (o.is_alt) { lc.a0_s0++; lc.a0_s1++; } }
                 } else {
                     lc.t1++; if (o.is_alt) lc.a1++;
-                    if (o.strand == 0) { lc.t1_s0++; if (o.is_alt) lc.a1_s0++; }
-                    else               { lc.t1_s1++; if (o.is_alt) lc.a1_s1++; }
+                    if (o.strand == 0)      { lc.t1_s0++; if (o.is_alt) lc.a1_s0++; }
+                    else if (o.strand == 1) { lc.t1_s1++; if (o.is_alt) lc.a1_s1++; }
+                    else { lc.t1_s0++; lc.t1_s1++; if (o.is_alt) { lc.a1_s0++; lc.a1_s1++; } }
                 }
             }
         }

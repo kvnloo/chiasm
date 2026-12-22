@@ -28,8 +28,6 @@ PYBIND11_MODULE(_core, m) {
         .def_readonly("frac_spliced_reads", &chiasm::ChannelModel::frac_spliced_reads)
         .def("ploidy_for", &chiasm::ChannelModel::ploidy_for)
                 .def_readonly("phi_depth", &chiasm::ChannelModel::phi_depth)
-        .def_readonly("k_het_emp", &chiasm::ChannelModel::k_het_emp)
-        .def_readonly("k_hom_emp", &chiasm::ChannelModel::k_hom_emp)
         .def_readonly("total_err_rate", &chiasm::ChannelModel::total_err_rate)
         .def_readonly("eps_chim", &chiasm::ChannelModel::eps_chim)
         .def_readonly("sigma_pos", &chiasm::ChannelModel::sigma_pos)

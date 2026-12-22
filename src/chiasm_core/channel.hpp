@@ -1083,7 +1083,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
     }
 
     int64_t n_reads = 0, n_paired = 0, n_chim = 0;
-    std::vector<int> rlens, ins_sizes, depths_all, bin_starts;
+    std::vector<int> rlens, ins_sizes, depths_all;
     std::vector<double> nm_rates;
 
     std::array<std::array<double, ChannelModel::MAX_BQ>, 2> bq_mm{}, bq_tot{};
@@ -1110,7 +1110,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
         bool valid = false;
         int64_t n_reads = 0, n_paired = 0, n_chim = 0, n_spliced = 0;
         int64_t n_highdp_bio = 0, n_str_bio = 0, n_highdp_str_art = 0, n_highdp_end_art = 0;
-        std::vector<int> rlens, ins_sizes, depths_all, bin_starts;
+        std::vector<int> rlens, ins_sizes, depths_all;
         std::vector<double> nm_rates, hom_bleeds, hom_ind_bleeds, ins_sizes_wide;
         std::vector<std::pair<int, int>> het_kn, hom_kn;
         std::array<std::array<double, ChannelModel::MAX_BQ>, 2> bq_mm{}, bq_tot{};
@@ -1143,7 +1143,6 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
         std::vector<uint16_t> rdel_s0(W, 0), rdel_s1(W, 0), rins_s0(W, 0), rins_s1(W, 0);
         std::vector<uint16_t> rdel_r0(W, 0), rdel_r1(W, 0), rins_r0(W, 0), rins_r1(W, 0);
         std::vector<uint16_t> nhp_del_s0(W, 0), nhp_del_s1(W, 0), nhp_ins_s0(W, 0), nhp_ins_s1(W, 0);
-        std::vector<int> starts_500((W + 499) / 500, 0);
         // Per-anchor run-length shift counts on identical anchor set (consistent numerator & denominator!)
         std::vector<std::array<uint16_t, 7>> anchor_rl_s0(W), anchor_rl_s1(W);
 
@@ -1178,10 +1177,6 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             if (read_has_splice) ++wa.n_spliced;
             if (max_clip >= 20 || bam_aux_get(w_b, "SA") != nullptr) ++wa.n_chim;
             {
-                int64_t s2 = w_b->core.pos + static_cast<int64_t>(bam_endpos(w_b)) - 1;
-                int64_t m1 = s2 / 2, m2 = (s2 + 1) / 2;
-                if (m1 >= w.beg && m1 < w_end_eff) starts_500[(m1 - w.beg) / 500]++;
-                if (m2 >= w.beg && m2 < w_end_eff) starts_500[(m2 - w.beg) / 500]++;
             }
             if (w_b->core.qual < 20) continue;
 
@@ -1465,7 +1460,6 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                 }
             }
         }
-        for (int c : starts_500) wa.bin_starts.push_back(c);
 
         HtsItrPtr it2(sam_itr_queryi(w_idx, w.tid, w.beg, w_end_eff));
         int ret2 = 0;
@@ -1586,7 +1580,6 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             for (auto v : wa.hom_kn) { if (hom_kn.size() < 2000) hom_kn.push_back(v); else break; }
             for (auto v : wa.het_kn) { if (het_kn.size() < 2000) het_kn.push_back(v); else break; }
             depths_all.insert(depths_all.end(), wa.depths_all.begin(), wa.depths_all.end());
-            bin_starts.insert(bin_starts.end(), wa.bin_starts.begin(), wa.bin_starts.end());
             hom_ind_bleeds.insert(hom_ind_bleeds.end(), wa.hom_ind_bleeds.begin(), wa.hom_ind_bleeds.end());
             for (int s = 0; s < 2; ++s) {
                 tot_bases[s] += wa.tot_bases[s]; tot_sub_mm[s] += wa.tot_sub_mm[s];
@@ -1806,8 +1799,10 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             } else {
                 cm.e_del_str[s][sb] = std::clamp(std::max(pd, cm.e_del_hp[s][hp_bucket(sb == 0 ? 5 : (sb == 1 ? 8 : 10))]), 1e-4, 0.35);
                 cm.e_ins_str[s][sb] = std::clamp(std::max(pi_s, cm.e_ins_hp[s][hp_bucket(sb == 0 ? 5 : (sb == 1 ? 8 : 10))]), 1e-4, 0.35);
-                cm.kappa_del_str[s][sb] = pkd;
-                cm.kappa_ins_str[s][sb] = pki;
+                // Smooth shrinkage toward conservative kappa=25 when STR bucket is sparse (< 6 Pass-0 sites, matching PR #7 HP rule!)
+                double w_sp = static_cast<double>(str_del_kn[s][sb].size()) / 6.0;
+                cm.kappa_del_str[s][sb] = (str_del_kn[s][sb].size() < 6) ? (w_sp * pkd + (1.0 - w_sp) * 25.0) : pkd;
+                cm.kappa_ins_str[s][sb] = (str_ins_kn[s][sb].size() < 6) ? (w_sp * pki + (1.0 - w_sp) * 25.0) : pki;
             }
             pd = cm.e_del_str[s][sb]; pi_s = cm.e_ins_str[s][sb];
             pkd = cm.kappa_del_str[s][sb]; pki = cm.kappa_ins_str[s][sb];
