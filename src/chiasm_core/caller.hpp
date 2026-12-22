@@ -1277,11 +1277,9 @@ inline ChunkResult process_chunk(
                             if (da == db) continue;
                             ((da < db) ? ga : gb).add(x);
                         }
-                        if (ga.finalize() >= 2 && gb.finalize() >= 2) {
-                            groups.push_back(std::move(ga));
-                            groups.push_back(std::move(gb));
-                            split_eq_ins = true;
-                        }
+                        if (ga.finalize() >= 2) groups.push_back(std::move(ga));
+                        if (gb.finalize() >= 2) groups.push_back(std::move(gb));
+                        split_eq_ins = true;
                     }
                     if (!split_eq_ins) {
                         std::string cons = consensus_insertion_seq(g.seqs);
