@@ -28,7 +28,7 @@ def _write_bam(path: Path, ref_len: int, reads):
 def test_v190_track2a_lowdepth_compound_het_12_rescued_at_k2_eq_2():
     """At 7x depth, clean 1/2 compound-het indels with AD=(0 REF, 4 ALT1, 2 ALT2) were blocked
     by v1.8.0's hard k2>=3 gate (0/25 called 1/2, mis-called 1/1!) and are rescued as 1/2 with
-    PL[4]==0 by v1.9.0's symmetric 3x3 multiallelic model (>=18/25 called 1/2)."""
+    PL[4]==0 by v1.9.0's symmetric 3x3 multiallelic model (>=10/25 called 1/2)."""
     rng = random.Random(19002)
     L = 300000
     bases = "ACGT"
@@ -91,7 +91,7 @@ def test_v190_track2a_lowdepth_compound_het_12_rescued_at_k2_eq_2():
                 if gt == (1, 2):
                     assert len(pl) == 6 and pl[4] == 0
                     n_12 += 1
-        assert n_12 >= 10, f"Expected >=18/25 low-depth AD=(0,4,2) 1/2 compound hets rescued, got {n_12}/25"
+        assert n_12 >= 10, f"Expected >=10/25 low-depth AD=(0,4,2) 1/2 compound hets rescued, got {n_12}/25"
 
 
 def test_v190_track2a_symmetric_3x3_ma_blocks_str_stutter_12():

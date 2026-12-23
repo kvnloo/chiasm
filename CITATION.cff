@@ -6,7 +6,7 @@ authors:
   - family-names: "Tarashansky"
     given-names: "Alexander"
     affiliation: "OpenEvidence"
-version: "1.9.0"
+version: "1.10.0"
 date-released: "2026-12-22"
 license: MIT
 repository-code: "https://github.com/openevidence/chiasm"

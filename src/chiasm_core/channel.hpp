@@ -126,7 +126,7 @@ inline int str_repeat_copies(const std::string& ref, size_t anchor_idx, int* out
     char c1 = std::toupper(static_cast<unsigned char>(ref[p]));
     if (base2idx(c1) < 0) return 0;
     int best_cp = 0, best_u = 0;
-    for (size_t u = 2; u <= 4 && p + 3 * u <= n; ++u) {
+    for (size_t u = 2; u <= 6 && p + 3 * u <= n; ++u) {
         if (std::toupper(static_cast<unsigned char>(ref[p + u])) != c1) continue;
         if (std::toupper(static_cast<unsigned char>(ref[p + u - 1])) == c0) continue;
         bool all_same = true;
@@ -304,6 +304,33 @@ struct ChannelModel {
     std::array<std::array<std::array<uint8_t, 64>, N_CTX_HPB>, 2> has_hp_ctx{};
     std::array<std::array<std::array<double, 7>, N_HPB>, 2> p_rl{};
     std::array<std::array<std::array<std::array<double, 7>, 4>, N_HPB>, 2> p_rl_base{};
+    std::array<std::array<std::array<std::array<double, 7>, 5>, N_HPB>, 2> log_prl_lut{};
+    std::array<std::array<std::array<std::array<double, 7>, 5>, N_HPB>, 2> log_prl_ge_lut{};
+    std::array<double, 2> lp_mm_lut{}, lp_mi_lut{}, lp_md_lut{}, lp_match_lut{}, lp_mism_lut{};
+    void build_rle_log_tables() {
+        for (int s = 0; s < 2; ++s) {
+            double e_sub = std::clamp(e_sub_mean[s], 1e-4, 0.25);
+            double e_ins = std::clamp(e_ins_mean[s], 1e-4, 0.20);
+            double e_del = std::clamp(e_del_mean[s], 1e-4, 0.20);
+            double p_stay = std::max(0.5, 1.0 - e_ins - e_del);
+            lp_mm_lut[s]    = std::log(p_stay);
+            lp_mi_lut[s]    = std::log(e_ins);
+            lp_md_lut[s]    = std::log(e_del);
+            lp_match_lut[s] = std::log(1.0 - e_sub);
+            lp_mism_lut[s]  = std::log(e_sub / 3.0);
+            for (int hb = 0; hb < N_HPB; ++hb) {
+                for (int b5 = 0; b5 < 5; ++b5) {
+                    int b4 = (b5 < 4) ? b5 : -1;
+                    for (int di = 0; di < 7; ++di) {
+                        log_prl_lut[s][hb][b5][di] = std::log(std::max(1e-6, prl_at(s, hb, b4, di)));
+                        double acc = 0.0;
+                        for (int k = di; k <= 6; ++k) acc += std::max(1e-6, prl_at(s, hb, b4, k));
+                        log_prl_ge_lut[s][hb][b5][di] = std::log(std::clamp(acc, 1e-6, 1.0));
+                    }
+                }
+            }
+        }
+    }
     std::array<std::array<double, N_HPB>, 2> kappa_rl_hp{};
     std::array<std::array<std::array<double, 4>, N_HPB>, 2> kappa_rl_hp_base{};
     std::array<double, 7> w_shift_hp = {0.035, 0.115, 0.350, 0.0, 0.350, 0.115, 0.035};
@@ -361,6 +388,7 @@ struct ChannelModel {
                 kappa_del_str[s][sb] = 200.0; kappa_ins_str[s][sb] = 200.0;
             }
         }
+        build_rle_log_tables();
     }
 
     // Continuous decay factor derived smoothly from empirical indel error rate (no binary platform switch)
@@ -517,6 +545,7 @@ inline ChannelModel mirror_channel(const ChannelModel& cm) {
             }
         }
     }
+    m.build_rle_log_tables();
     return m;
 }
 
@@ -1100,9 +1129,9 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
     std::array<double, 16> end_mm_bin{}, end_tot_bin{};
     double prev_conv_sub = -1.0, prev_conv_ins = -1.0, prev_conv_del = -1.0, prev_conv_dp = -1.0;
     size_t wins_scanned = 0;
-    std::vector<double> hom_bleeds;
+    std::vector<std::pair<double, int>> hom_bleeds;
     std::vector<std::pair<int, int>> het_kn, hom_kn;
-    std::vector<double> hom_ind_bleeds;
+    std::vector<std::pair<double, int>> hom_ind_bleeds;
     std::vector<double> ins_sizes_wide;
     int64_t n_spliced = 0;
 
@@ -1111,7 +1140,8 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
         int64_t n_reads = 0, n_paired = 0, n_chim = 0, n_spliced = 0;
         int64_t n_highdp_bio = 0, n_str_bio = 0, n_highdp_str_art = 0, n_highdp_end_art = 0;
         std::vector<int> rlens, ins_sizes, depths_all;
-        std::vector<double> nm_rates, hom_bleeds, hom_ind_bleeds, ins_sizes_wide;
+        std::vector<double> nm_rates, ins_sizes_wide;
+        std::vector<std::pair<double, int>> hom_bleeds, hom_ind_bleeds;
         std::vector<std::pair<int, int>> het_kn, hom_kn;
         std::array<std::array<double, ChannelModel::MAX_BQ>, 2> bq_mm{}, bq_tot{};
         std::array<std::vector<std::pair<int,int>>, 2> sub_kn;
@@ -1176,8 +1206,6 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             }
             if (read_has_splice) ++wa.n_spliced;
             if (max_clip >= 20 || bam_aux_get(w_b, "SA") != nullptr) ++wa.n_chim;
-            {
-            }
             if (w_b->core.qual < 20) continue;
 
             int strand = (flg & BAM_FREVERSE) ? 1 : 0;
@@ -1421,8 +1449,8 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                         }
                     }
                     double ind_frac = static_cast<double>(dl0 + dl1 + in0 + in1) / std::max(1, dp_r);
-                    if (is_run_start && run_l <= 3 && dp_r >= 12 && ind_frac >= 0.75) {
-                        wa.hom_ind_bleeds.push_back(std::max(0.0, 1.0 - ind_frac));
+                    if (is_run_start && run_l <= 3 && dp_r >= 4 && ind_frac >= 0.75) {
+                        wa.hom_ind_bleeds.push_back({std::max(0.0, 1.0 - ind_frac), dp_r});
                     }
                     if (is_run_start && (d0_r >= 4 || d1_r >= 4)) {
                         std::array<int, 7> c0{}, c1{};
@@ -1437,9 +1465,12 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                     }
                 }
             }
-            if (d0 >= 4 && d1 >= 4) {
+            if (d0 >= 2 && d1 >= 2) {
                 double f0_l = static_cast<double>(m0) / d0, f1_l = static_cast<double>(m1) / d1;
-                if (f0_l >= 0.30 && f1_l >= 0.30) ++wa.n_str_bio;
+                if (d0 >= 4 && d1 >= 4 && f0_l >= 0.30 && f1_l >= 0.30) ++wa.n_str_bio;
+                if (f0_l >= 0.72 && f1_l >= 0.72) {
+                    wa.hom_bleeds.push_back({1.0 - static_cast<double>(m0 + m1) / dp, dp});
+                }
             }
             if (d0 >= 12 && d1 >= 12) {
                 double f0 = static_cast<double>(m0) / d0;
@@ -1453,7 +1484,6 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                     if (mr_rf > 1000.0 && mr_mm < 0.25 * mr_rf) ++wa.n_highdp_end_art;
                 }
                 if (f0 >= 0.72 && f1 >= 0.72) {
-                    wa.hom_bleeds.push_back(1.0 - static_cast<double>(m0 + m1) / dp);
                     wa.hom_kn.push_back({m0 + m1, dp});
                 } else if (f0 >= 0.25 && f0 <= 0.75 && f1 >= 0.25 && f1 <= 0.75) {
                     wa.het_kn.push_back({m0 + m1, dp});
@@ -1576,7 +1606,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             for (int v : wa.ins_sizes) { if (ins_sizes.size() < 100000) ins_sizes.push_back(v); else break; }
             for (double v : wa.ins_sizes_wide) { if (ins_sizes_wide.size() < 100000) ins_sizes_wide.push_back(v); else break; }
             for (double v : wa.nm_rates) { if (nm_rates.size() < 100000) nm_rates.push_back(v); else break; }
-            for (double v : wa.hom_bleeds) { if (hom_bleeds.size() < 5000) hom_bleeds.push_back(v); else break; }
+            for (auto v : wa.hom_bleeds) { if (hom_bleeds.size() < 20000) hom_bleeds.push_back(v); else break; }
             for (auto v : wa.hom_kn) { if (hom_kn.size() < 2000) hom_kn.push_back(v); else break; }
             for (auto v : wa.het_kn) { if (het_kn.size() < 2000) het_kn.push_back(v); else break; }
             depths_all.insert(depths_all.end(), wa.depths_all.begin(), wa.depths_all.end());
@@ -1784,30 +1814,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
         }
     }
 
-    for (int s = 0; s < 2; ++s) {
-        double pd = cm.e_del_hp[s][hp_bucket(4)], pi_s = cm.e_ins_hp[s][hp_bucket(4)];
-        double pkd = 80.0, pki = 80.0;
-        for (int sb = 0; sb < ChannelModel::N_STRB; ++sb) {
-            if (str_del_kn[s][sb].size() >= 15) {
-                double md = pd, mi = pi_s;
-                double kd = estimate_bb_kappa(str_del_kn[s][sb], md, pd);
-                double ki = estimate_bb_kappa(str_ins_kn[s][sb], mi, pi_s);
-                cm.e_del_str[s][sb] = std::clamp(std::max(pd * 0.85, md), 1e-4, 0.35);
-                cm.e_ins_str[s][sb] = std::clamp(std::max(pi_s * 0.85, mi), 1e-4, 0.35);
-                cm.kappa_del_str[s][sb] = std::clamp(kd, 8.0, 5000.0);
-                cm.kappa_ins_str[s][sb] = std::clamp(ki, 8.0, 5000.0);
-            } else {
-                cm.e_del_str[s][sb] = std::clamp(std::max(pd, cm.e_del_hp[s][hp_bucket(sb == 0 ? 5 : (sb == 1 ? 8 : 10))]), 1e-4, 0.35);
-                cm.e_ins_str[s][sb] = std::clamp(std::max(pi_s, cm.e_ins_hp[s][hp_bucket(sb == 0 ? 5 : (sb == 1 ? 8 : 10))]), 1e-4, 0.35);
-                // Smooth shrinkage toward conservative kappa=25 when STR bucket is sparse (< 6 Pass-0 sites, matching PR #7 HP rule!)
-                double w_sp = static_cast<double>(str_del_kn[s][sb].size()) / 6.0;
-                cm.kappa_del_str[s][sb] = (str_del_kn[s][sb].size() < 6) ? (w_sp * pkd + (1.0 - w_sp) * 25.0) : pkd;
-                cm.kappa_ins_str[s][sb] = (str_ins_kn[s][sb].size() < 6) ? (w_sp * pki + (1.0 - w_sp) * 25.0) : pki;
-            }
-            pd = cm.e_del_str[s][sb]; pi_s = cm.e_ins_str[s][sb];
-            pkd = cm.kappa_del_str[s][sb]; pki = cm.kappa_ins_str[s][sb];
-        }
-    }
+
 
     // Paired-strand Dirichlet-Multinomial shifted-genotype EM for p_rl, p_rl_base, kappa_rl_hp, kappa_rl_hp_base.
     // Jointly separates genuine 0/1 and 1/1 polymorphic homopolymers from hom-ref sites across all length buckets
@@ -2111,6 +2118,51 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
         for (int o = 0; o < 7; ++o) cm.w_shift_hp[o] /= std::max(1e-12, tot_m);
     }
 
+    // Calibrate per-strand STR error & dispersion after p_rl EM:
+    // sparse STR buckets (< 6 Pass-0 sites) shrink smoothly toward Pass-0's own pooled STR dispersion
+    // (or Pass-0's bulk short-HP dispersion when total STR sites < 6, zero hardcoded kappa=25/80 target!).
+    for (int s = 0; s < 2; ++s) {
+        std::vector<std::pair<int, int>> long_str_d, long_str_i;
+        for (int sb = 1; sb < ChannelModel::N_STRB; ++sb) {
+            long_str_d.insert(long_str_d.end(), str_del_kn[s][sb].begin(), str_del_kn[s][sb].end());
+            long_str_i.insert(long_str_i.end(), str_ins_kn[s][sb].begin(), str_ins_kn[s][sb].end());
+        }
+        double pd = cm.e_del_hp[s][hp_bucket(4)], pi_s = cm.e_ins_hp[s][hp_bucket(4)];
+        const double k_hp6 = std::clamp(cm.kappa_rl_hp[s][hp_bucket(6)], 8.0, 5000.0);
+        double k_long_d = k_hp6, k_long_i = k_hp6;
+        if (long_str_d.size() >= 6) {
+            double md_p = pd;
+            k_long_d = std::clamp(estimate_bb_kappa(long_str_d, md_p, pd), 8.0, 5000.0);
+        }
+        if (long_str_i.size() >= 6) {
+            double mi_p = pi_s;
+            k_long_i = std::clamp(estimate_bb_kappa(long_str_i, mi_p, pi_s), 8.0, 5000.0);
+        }
+        double pkd = k_long_d, pki = k_long_i;
+        for (int sb = 0; sb < ChannelModel::N_STRB; ++sb) {
+            const int hb_eq = hp_bucket(sb == 0 ? 5 : (sb == 1 ? 8 : 10));
+            const size_t nd_b = str_del_kn[s][sb].size(), ni_b = str_ins_kn[s][sb].size();
+            if (nd_b >= 15) {
+                double md = pd, mi = pi_s;
+                double kd = estimate_bb_kappa(str_del_kn[s][sb], md, pd);
+                double ki = estimate_bb_kappa(str_ins_kn[s][sb], mi, pi_s);
+                cm.e_del_str[s][sb] = std::clamp(std::max(pd * 0.85, md), 1e-4, 0.35);
+                cm.e_ins_str[s][sb] = std::clamp(std::max(pi_s * 0.85, mi), 1e-4, 0.35);
+                cm.kappa_del_str[s][sb] = std::clamp(kd, 8.0, 5000.0);
+                cm.kappa_ins_str[s][sb] = std::clamp(ki, 8.0, 5000.0);
+            } else {
+                cm.e_del_str[s][sb] = std::clamp(std::max(pd, cm.e_del_hp[s][hb_eq]), 1e-4, 0.35);
+                cm.e_ins_str[s][sb] = std::clamp(std::max(pi_s, cm.e_ins_hp[s][hb_eq]), 1e-4, 0.35);
+                double w_sp_d = static_cast<double>(nd_b) / 6.0;
+                double w_sp_i = static_cast<double>(ni_b) / 6.0;
+                cm.kappa_del_str[s][sb] = (nd_b < 6) ? (w_sp_d * pkd + (1.0 - w_sp_d) * k_long_d) : pkd;
+                cm.kappa_ins_str[s][sb] = (ni_b < 6) ? (w_sp_i * pki + (1.0 - w_sp_i) * k_long_i) : pki;
+            }
+            pd = cm.e_del_str[s][sb]; pi_s = cm.e_ins_str[s][sb];
+            pkd = cm.kappa_del_str[s][sb]; pki = cm.kappa_ins_str[s][sb];
+        }
+    }
+
     // Both-strand symmetric empirical positional jitter
     double e_ind_both = 0.5 * (cm.e_ins_mean[0] + cm.e_ins_mean[1] + cm.e_del_mean[0] + cm.e_del_mean[1]);
     cm.sigma_pos = std::clamp(5.0 + 300.0 * e_ind_both, 5.0, 60.0);
@@ -2156,26 +2208,57 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
         cm.kappa_pe_tail = std::clamp(35.0 * (0.015 / cm.eps_pe_tail), 15.0, 80.0);
     }
 
+    // het_kn, hom_kn, hom_bleeds, hom_ind_bleeds record both-strand total depth (d0 + d1), whose 1x mean is cm.median_depth!
+    const double lam_tot = std::max(1.0, cm.median_depth);
+    auto single_copy_w = [&](int dp_obs) -> double {
+        const double r_nb = 1.0 / std::clamp(cm.phi_depth, 0.01, 2.0);
+        const double mu1 = lam_tot, mu2 = 2.0 * lam_tot;
+        const double d = static_cast<double>(std::max(1, dp_obs));
+        const double ll1 = r_nb * std::log(r_nb / (r_nb + mu1)) + d * std::log(mu1 / (r_nb + mu1));
+        const double ll2 = r_nb * std::log(r_nb / (r_nb + mu2)) + d * std::log(mu2 / (r_nb + mu2));
+        double dl = ll2 - ll1;
+        return (dl > 35.0) ? 0.0 : ((dl < -35.0) ? 1.0 : (1.0 / (1.0 + std::exp(dl))));
+    };
+    auto weighted_median_bleed = [&](const std::vector<std::pair<double, int>>& xs, double& out_wsum) -> double {
+        std::vector<std::pair<double, double>> bw;
+        bw.reserve(xs.size());
+        double wsum = 0.0;
+        for (const auto& pr : xs) {
+            double w = single_copy_w(pr.second);
+            if (w > 1e-6) { bw.push_back({pr.first, w}); wsum += w; }
+        }
+        out_wsum = wsum;
+        if (bw.empty() || wsum <= 0.0) return 0.0;
+        std::sort(bw.begin(), bw.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        double acc = 0.0, half = 0.5 * wsum;
+        for (const auto& pr : bw) {
+            acc += pr.second;
+            if (acc >= half) return pr.first;
+        }
+        return bw.back().first;
+    };
+
     if (!hom_ind_bleeds.empty()) {
-        std::sort(hom_ind_bleeds.begin(), hom_ind_bleeds.end());
-        double med_ib = hom_ind_bleeds[hom_ind_bleeds.size() / 2];
-        // Pure empirical-Bayes shrinkage toward 0.03 baseline (no additive offset; approaches med_ib as n -> inf!)
-        double n_b = static_cast<double>(hom_ind_bleeds.size());
-        double shrunk_ib = (n_b * med_ib + 5.0 * 0.03) / (n_b + 5.0);
-        cm.e_hom_ind_emp = std::clamp(shrunk_ib, 0.015, 0.15);
+        double w_ib = 0.0;
+        double med_ib = weighted_median_bleed(hom_ind_bleeds, w_ib);
+        if (w_ib >= 1.0) {
+            double shrunk_ib = (w_ib * med_ib + 5.0 * 0.03) / (w_ib + 5.0);
+            cm.e_hom_ind_emp = std::clamp(shrunk_ib, 0.015, 0.15);
+        }
     }
 
-    if (hom_bleeds.size() >= 10) {
-        std::sort(hom_bleeds.begin(), hom_bleeds.end());
-        double med_b = hom_bleeds[hom_bleeds.size() / 2];
-        cm.e_hom_sub_emp = std::clamp(med_b + 0.015, 0.015, 0.20);
-    } else {
-        cm.e_hom_sub_emp = std::clamp(0.5 * (cm.e_sub_mean[0] + cm.e_sub_mean[1]) + 0.015, 0.015, 0.20);
+    {
+        double w_hb = 0.0;
+        double med_b = weighted_median_bleed(hom_bleeds, w_hb);
+        if (w_hb >= 5.0) {
+            cm.e_hom_sub_emp = std::clamp(med_b + 0.015, 0.015, 0.20);
+        } else {
+            cm.e_hom_sub_emp = std::clamp(0.5 * (cm.e_sub_mean[0] + cm.e_sub_mean[1]) + 0.015, 0.015, 0.20);
+        }
     }
-    // het_kn and hom_kn record both-strand total depth (d0 + d1), whose 1x single-copy mean is cm.median_depth!
-    const double lam_tot = std::max(1.0, cm.median_depth);
     cm.k_het_emp = estimate_bb_dispersion_at_mu(het_kn, 0.5, 45.0, 18.0, 250.0, lam_tot, cm.phi_depth);
     cm.k_hom_emp = estimate_bb_dispersion_at_mu(hom_kn, 1.0 - cm.e_hom_sub_emp, 35.0, 12.0, 150.0, lam_tot, cm.phi_depth);
+    cm.build_rle_log_tables();
     return cm;
 }
 

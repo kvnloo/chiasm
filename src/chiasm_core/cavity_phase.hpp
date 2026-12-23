@@ -203,7 +203,7 @@ inline CavityResult run_cavity_bp(
         std::vector<double> tJ(c_edges.size());
         for (size_t i = 0; i < c_edges.size(); ++i) tJ[i] = std::tanh(edge_J[i]);
 
-        for (int sweep = 0; sweep < 15; ++sweep) {
+        for (int sweep = 0; sweep < 300; ++sweep) {
             for (uint32_t r : touched_reads) read_sum[r] = 0.0;
             for (uint32_t e : c_edges) read_sum[obs[e].read_idx] += v_b2r[e];
 
@@ -230,7 +230,7 @@ inline CavityResult run_cavity_bp(
                     v_b2r[e] = new_v;
                 }
             }
-            if (sweep >= 1 && max_delta < 1e-3) break;
+            if (sweep >= 1 && max_delta < 1e-10) break;
         }
 
         for (uint32_t r : touched_reads) read_sum[r] = 0.0;

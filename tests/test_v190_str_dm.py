@@ -210,3 +210,97 @@ def test_v190_str_dm_sparse_pass0_str_null_zero_fps():
         chiasm.call_variants(str(bam), str(fa), str(vcf), threads=4, verbose=False)
         fps = [r.pos for r in pysam.VariantFile(str(vcf)) if r.filter.keys() in (["PASS"], []) and r.alts and (len(r.ref) != 1 or any(len(a) != 1 for a in r.alts))]
         assert len(fps) == 0, f"Sparse Pass-0 STR null leaked {len(fps)}/4 FPs: {fps}"
+
+
+def test_v1100_str_period5_and_period6_stutter_null_and_12_recall():
+    """Period-5 (ATGCA)x6 and period-6 (ATGCAT)x6 STRs with 15% balanced unidirectional stutter:
+    must emit 0/10 period-5 FPs, 0/10 period-6 FPs, and recall >= 7/10 period-6 1/2 compound hets
+    (genuinely bites v1.9.0 where str_repeat_copies stopped at u <= 4 and leaked 8/10 period-5 FPs!)."""
+    rng = random.Random(11005)
+    L = 380000
+    seq = [rng.choice("ACGT") for _ in range(L)]
+    p5_bg = [3000 + i * 2400 for i in range(40)]
+    p5_null = [100000 + i * 2400 for i in range(10)]
+    p6_bg = [130000 + i * 2400 for i in range(40)]
+    p6_null = [230000 + i * 2400 for i in range(10)]
+    p6_12 = [260000 + i * 2400 for i in range(10)]
+    open_dels = [300000 + i * 2400 for i in range(25)]
+
+    for p in p5_bg + p5_null:
+        seq[p] = "C"; seq[p + 1 : p + 31] = list("ATGCA" * 6); seq[p + 31] = "G"
+    for p in p6_bg + p6_null + p6_12:
+        seq[p] = "G"; seq[p + 1 : p + 37] = list("ATGCAT" * 6); seq[p + 37] = "C"
+    for p in open_dels:
+        seq[p : p + 8] = list("CGATCAGT")
+    ref_str = "".join(seq)
+
+    p5_all = set(p5_bg + p5_null)
+    p6_all = set(p6_bg + p6_null + p6_12)
+    p6_12_set = set(p6_12)
+    all_str = sorted(p5_all | p6_all)
+
+    reads = []
+    for ri in range(L * 40 // 600):
+        st = rng.randint(0, L - 620)
+        en = st + 600
+        hap = ri & 1
+        rev = ((ri >> 1) & 1) == 1
+        if any((st < p + 42 and en > p) and not (st + 25 <= p and p + 42 <= en - 25) for p in all_str):
+            continue
+        events = []
+        for p in open_dels:
+            if hap == 1 and st + 25 <= p and p + 15 <= en - 25:
+                events.append((p, -3, ""))
+        for p in all_str:
+            if st + 25 <= p and p + 42 <= en - 25:
+                u = 5 if p in p5_all else 6
+                mot = "ATGCA" if u == 5 else "ATGCAT"
+                true_u = (-1 if hap == 0 else 1) if p in p6_12_set else 0
+                u_obs = true_u
+                rv = rng.random()
+                if rv < 0.15:
+                    u_obs -= 1
+                elif rv < 0.20:
+                    u_obs += 1
+                if u_obs < 0:
+                    events.append((p, u_obs * u, ""))
+                elif u_obs > 0:
+                    events.append((p, u_obs * u, mot * u_obs))
+        events.sort()
+        rseq, cig, cur = [], [], st
+        def add_m(s0, s1):
+            if s1 <= s0:
+                return
+            rseq.append(ref_str[s0:s1])
+            if cig and cig[-1][0] == 0:
+                cig[-1] = (0, cig[-1][1] + (s1 - s0))
+            else:
+                cig.append((0, s1 - s0))
+        for p, dl, ins_s in events:
+            add_m(cur, p + 1)
+            if dl > 0:
+                rseq.append(ins_s); cig.append((1, dl)); cur = p + 1
+            else:
+                cig.append((2, -dl)); cur = p + 1 - dl
+        add_m(cur, en)
+        reads.append((f"r{ri}", st, "".join(rseq), cig, rev))
+
+    with tempfile.TemporaryDirectory() as td:
+        fa = Path(td) / "ref.fa"
+        fa.write_text(f">c1\n{ref_str}\n")
+        pysam.faidx(str(fa))
+        bam = Path(td) / "p56.bam"
+        _write_bam(bam, L, reads)
+        vcf = Path(td) / "out.vcf"
+        chiasm.call_variants(str(bam), str(fa), str(vcf), threads=4, verbose=False)
+        calls = {}
+        for r in pysam.VariantFile(str(vcf)):
+            if r.filter.keys() in (["PASS"], []):
+                calls[r.pos - 1] = tuple(sorted(r.samples[0]["GT"]))
+
+    p5_fps = [p for p in p5_null if any(abs(q - p) <= 2 for q in calls)]
+    p6_fps = [p for p in p6_null if any(abs(q - p) <= 2 for q in calls)]
+    p6_12_ok = [p for p in p6_12 if any(abs(q - p) <= 2 and calls[q] == (1, 2) for q in calls)]
+    assert len(p5_fps) == 0, f"Period-5 stutter null leaked {len(p5_fps)}/10 FPs: {p5_fps}"
+    assert len(p6_fps) == 0, f"Period-6 stutter null leaked {len(p6_fps)}/10 FPs: {p6_fps}"
+    assert len(p6_12_ok) >= 7, f"Period-6 1/2 recall too low: {len(p6_12_ok)}/10"

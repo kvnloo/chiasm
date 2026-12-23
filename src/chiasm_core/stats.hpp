@@ -426,6 +426,7 @@ inline MultiallelicPL compute_multiallelic_pl_mat(
     }
     res.pl[best_i] = 0;
     res.gq = std::clamp(static_cast<int>(std::llround(10.0 * (best_ll - second_ll) / std::log(10.0))), 0, 99);
+    res.best_gt = best_i;
     return res;
 }
 
