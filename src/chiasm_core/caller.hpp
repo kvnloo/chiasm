@@ -198,7 +198,7 @@ inline uint8_t classify_indel_stratum(const std::string& ref, const std::vector<
     }
     if (wi + 6 < W && base2idx(c1) >= 0) {
         size_t p = wi + 1;
-        for (size_t u = 2; u <= 4 && p + 3 * u <= W; ++u) {
+        for (size_t u = 2; u <= 6 && p + 3 * u <= W; ++u) {
             if (std::toupper(static_cast<unsigned char>(ref[p + u])) != c1) continue;
             if (std::toupper(static_cast<unsigned char>(ref[p + u - 1])) == c0) continue;
             bool all_same = true;
