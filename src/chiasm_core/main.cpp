@@ -3,13 +3,20 @@
 #include "caller.hpp"
 
 void print_usage() {
-    std::cerr << "Usage: chiasm_cli -b <in.bam> -f <ref.fa> -o <out.vcf> "
+    std::cerr << "Usage: chiasm_cli [call|sv|small] -b <in.bam> -f <ref.fa> -o <out.vcf> "
               << "[-r chrom:beg-end] [-t threads] [-s sample] [--paradigm unified|mdl|flow|cavity] [-q]\n";
 }
 
 int main(int argc, char** argv) {
     chiasm::CallConfig cfg;
-    for (int i = 1; i < argc; ++i) {
+    int arg_start = 1;
+    if (argc > 1) {
+        std::string cmd = argv[1];
+        if (cmd == "call") { arg_start = 2; }
+        else if (cmd == "sv") { cfg.sv_only = true; arg_start = 2; }
+        else if (cmd == "small") { cfg.small_only = true; arg_start = 2; }
+    }
+    for (int i = arg_start; i < argc; ++i) {
         std::string a = argv[i];
         if ((a == "-b" || a == "--bam") && i + 1 < argc) cfg.bam_path = argv[++i];
         else if ((a == "-f" || a == "--ref") && i + 1 < argc) cfg.ref_path = argv[++i];

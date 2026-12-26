@@ -52,7 +52,11 @@ inline CavityResult run_cavity_bp(
     std::vector<std::vector<uint32_t>> read_adj(n_reads);
     std::vector<std::vector<uint32_t>> locus_adj(n_loci);
     for (uint32_t e = 0; e < obs.size(); ++e) {
-        read_adj[obs[e].read_idx].push_back(e);
+        // The read-side adjacency is used only for anchor couplings.
+        // Index eligible neighbors once instead of rescanning every
+        // ordinary call on every spanning molecule for every anchor.
+        if (is_anchor_het[obs[e].locus_idx] && std::abs(obs[e].llr)>=1.0)
+            read_adj[obs[e].read_idx].push_back(e);
         locus_adj[obs[e].locus_idx].push_back(e);
     }
 
@@ -70,38 +74,45 @@ inline CavityResult run_cavity_bp(
 
     // Order-independent Maximum-Weight Spanning Forest (Kruskal) over all pairwise anchor-het
     // phasing couplings |w(u,v)| >= 3.5: completely invariant under locus index reversal (RC)!
-    struct AncEdge { uint32_t u, v; double w; };
+    // Kruskal uses the signed rounded strength and the forest uses its
+    // sign only. Materialize this existing sort key once per edge rather
+    // than twice per comparison; all retained strengths are far from 0.
+    struct AncEdge { uint32_t u, v; int64_t key; };
     std::vector<AncEdge> anc_edges;
+    std::vector<double> strength(n_loci);
+    std::vector<uint32_t> tag(n_loci,n_loci), touched;
     for (uint32_t u = 0; u < n_loci; ++u) {
         if (!is_anchor_het[u]) continue;
-        std::map<uint32_t, double> coup;
+        touched.clear();
         for (uint32_t eu : locus_adj[u]) {
             uint32_t r = obs[eu].read_idx;
             double lu = obs[eu].llr;
             if (std::abs(lu) < 1.0) continue;
             for (uint32_t ev : read_adj[r]) {
                 uint32_t v = obs[ev].locus_idx;
-                if (v <= u || !is_anchor_het[v]) continue;
+                if (v <= u) continue;
+                if (tag[v]!=u) {
+                    tag[v]=u;
+                    strength[v]=0.;
+                    touched.push_back(v);
+                }
                 double lv = obs[ev].llr;
-                if (std::abs(lv) < 1.0) continue;
                 double sgn = ((lu > 0) == (lv > 0)) ? 1.0 : -1.0;
-                coup[v] += sgn * std::min(std::abs(lu), std::abs(lv));
+                strength[v] += sgn * std::min(std::abs(lu), std::abs(lv));
             }
         }
-        for (const auto& kv : coup) {
-            if (std::abs(kv.second) >= 3.5) anc_edges.push_back({u, kv.first, kv.second});
+        // Same addition order and sorted edge emission as an ordered map.
+        std::sort(touched.begin(),touched.end());
+        for (auto v:touched) {
+            if (std::abs(strength[v])>=3.5) anc_edges.push_back({u,v,std::llround(strength[v]*1e6)});
         }
     }
     // Precompute locus degrees for exact RC-symmetric tie-breaking (strict weak ordering guaranteed!)
     std::vector<uint32_t> anc_deg(n_loci, 0);
     for (const auto& e : anc_edges) { anc_deg[e.u]++; anc_deg[e.v]++; }
     std::sort(anc_edges.begin(), anc_edges.end(), [&](const AncEdge& a, const AncEdge& b) {
-        int64_t qa = std::llround(std::abs(a.w) * 1e6);
-        int64_t qb = std::llround(std::abs(b.w) * 1e6);
-        if (qa != qb) return qa > qb;
-        int64_t sa = std::llround(a.w * 1e6);
-        int64_t sb = std::llround(b.w * 1e6);
-        if (sa != sb) return sa > sb;
+        if (std::abs(a.key)!=std::abs(b.key)) return std::abs(a.key)>std::abs(b.key);
+        if (a.key!=b.key) return a.key>b.key;
         int64_t da = std::abs(locus_pos[a.v] - locus_pos[a.u]);
         int64_t db = std::abs(locus_pos[b.v] - locus_pos[b.u]);
         if (da != db) return da < db;
@@ -116,15 +127,16 @@ inline CavityResult run_cavity_bp(
         while (dsu_p[x] != x) { dsu_p[x] = dsu_p[dsu_p[x]]; x = dsu_p[x]; }
         return x;
     };
-    std::vector<std::vector<std::pair<uint32_t, double>>> mst_adj(n_loci);
+    std::vector<std::vector<std::pair<uint32_t, int64_t>>> mst_adj(n_loci);
     for (const auto& e : anc_edges) {
         uint32_t ru = dsu_find(e.u), rv = dsu_find(e.v);
         if (ru != rv) {
             dsu_p[ru] = rv;
-            mst_adj[e.u].push_back({e.v, e.w});
-            mst_adj[e.v].push_back({e.u, e.w});
+            mst_adj[e.u].push_back({e.v, e.key});
+            mst_adj[e.v].push_back({e.u, e.key});
         }
     }
+    std::vector<AncEdge>().swap(anc_edges);
     for (uint32_t b0 = 0; b0 < n_loci; ++b0) {
         if (!is_anchor_het[b0] || visited[b0] || mst_adj[b0].empty()) continue;
         int64_t block_ps = locus_pos[b0] + 1;
@@ -156,8 +168,15 @@ inline CavityResult run_cavity_bp(
     //   H_{b->r} = sum_{r'} u_{r'->b} - u_{r->b}
     //   v_{b->r} = atanh(tanh(J_e) * tanh(H_{b->r}))
     // Distinct phase blocks never share read sums, strictly preserving independent Z_2 gauges.
-    std::vector<double> u_r2b(obs.size(), 0.0);
-    std::vector<double> v_b2r(obs.size(), 0.0);
+    // Only anchors ever send messages, and the incoming cavity is used
+    // only within its locus. Store outgoing values contiguously in the
+    // original component / locus / observation order, with one scratch
+    // vector per component, not two arrays the size of every observation.
+    std::vector<size_t> offset(n_loci);
+    std::vector<double> v_b2r;
+    size_t n_messages=0;
+    for(const auto& c:comps) for(uint32_t b:c.loci)n_messages+=locus_adj[b].size();
+    v_b2r.reserve(n_messages);
     std::vector<double> read_sum(n_reads, 0.0);
     std::vector<uint8_t> read_mark(n_reads, 0);
     std::vector<uint32_t> touched_reads;
@@ -166,10 +185,15 @@ inline CavityResult run_cavity_bp(
     std::vector<std::vector<std::pair<int32_t, double>>> read_comp_h(n_reads);
     std::vector<double> read_best_abs(n_reads, 0.0);
 
-    constexpr double TANH_CAP = 1.0 - 1e-12;
+    static constexpr double TANH_CAP = 1.0 - 1e-12;
     for (int32_t cid = 0; cid < static_cast<int32_t>(comps.size()); ++cid) {
         const auto& comp = comps[cid];
-        std::vector<uint32_t> c_edges;
+        size_t start=v_b2r.size(), size=0, width=0;
+        for(uint32_t b:comp.loci) {
+            size+=locus_adj[b].size();width=std::max(width,locus_adj[b].size());
+        }
+        std::vector<double> incoming(width);
+        std::vector<uint32_t> read;read.reserve(size);
         touched_reads.clear();
         // Inverse cluster-density weighting (1/n_near within +-250 bp, strictly RC-symmetric):
         // prevents correlated SV soft-clip / paralog SNP clusters from drowning out flanking independent het SNPs!
@@ -186,55 +210,62 @@ inline CavityResult run_cavity_bp(
                 loc_inv_w[bi] = 1.0 / static_cast<double>(n_near);
             }
         }
-        std::vector<double> edge_J;
+        // Cache the edge potential and both endpoints of the existing
+        // clamped transfer function, not approximations to its interior.
+        struct Edge {
+            double weight, lo, hi;
+            static double pass(double w,double h) {
+                return std::atanh(std::clamp(w*std::tanh(h),-TANH_CAP,TANH_CAP));
+            }
+            explicit Edge(double j):weight(std::tanh(j)),lo(pass(weight,-20.)),hi(pass(weight,20.)) {}
+            double operator()(double h) const {
+                if(h<=-20.)return lo;
+                if(h>=20.)return hi;
+                return pass(weight,h);
+            }
+        };
+        std::vector<Edge> potential;potential.reserve(size);
         for (size_t bi = 0; bi < comp.loci.size(); ++bi) {
             uint32_t b = comp.loci[bi];
             double iw = loc_inv_w[bi];
+            offset[b]=v_b2r.size();
             for (uint32_t e : locus_adj[b]) {
-                c_edges.push_back(e);
+                read.push_back(obs[e].read_idx);
                 double J_e = std::clamp(0.5 * static_cast<double>(obs[e].llr) * iw, -12.0, 12.0);
-                edge_J.push_back(J_e);
-                v_b2r[e] = phi_init[b] * J_e;
-                u_r2b[e] = 0.0;
+                potential.emplace_back(J_e);
+                v_b2r.push_back(phi_init[b]*J_e);
                 uint32_t r = obs[e].read_idx;
                 if (!read_mark[r]) { read_mark[r] = 1; touched_reads.push_back(r); }
             }
         }
-        std::vector<double> tJ(c_edges.size());
-        for (size_t i = 0; i < c_edges.size(); ++i) tJ[i] = std::tanh(edge_J[i]);
-
+        auto sum=[&]{
+            for(uint32_t r:touched_reads)read_sum[r]=0.;
+            for(size_t i=0;i<size;++i)read_sum[read[i]]+=v_b2r[start+i];
+        };
         for (int sweep = 0; sweep < 300; ++sweep) {
-            for (uint32_t r : touched_reads) read_sum[r] = 0.0;
-            for (uint32_t e : c_edges) read_sum[obs[e].read_idx] += v_b2r[e];
-
-            for (size_t i = 0; i < c_edges.size(); ++i) {
-                uint32_t e = c_edges[i];
-                double h_r2b = read_sum[obs[e].read_idx] - v_b2r[e];
-                double prod = std::clamp(tJ[i] * std::tanh(std::clamp(h_r2b, -20.0, 20.0)), -TANH_CAP, TANH_CAP);
-                u_r2b[e] = std::atanh(prod);
-            }
-
-            double max_delta = 0.0;
-            for (size_t bi = 0; bi < comp.loci.size(); ++bi) {
-                uint32_t b = comp.loci[bi];
-                double iw = loc_inv_w[bi];
-                // Update ALL loci symmetrically (Z_2 symmetry already broken by phi_init; no root pinning bias!)
-                double H_tot = 0.0;
-                for (uint32_t e : locus_adj[b]) H_tot += u_r2b[e];
-                for (uint32_t e : locus_adj[b]) {
-                    double H_b2r = H_tot - u_r2b[e];
-                    double J_e = std::clamp(0.5 * static_cast<double>(obs[e].llr) * iw, -12.0, 12.0);
-                    double prod = std::clamp(std::tanh(J_e) * std::tanh(std::clamp(H_b2r, -20.0, 20.0)), -TANH_CAP, TANH_CAP);
-                    double new_v = 0.5 * v_b2r[e] + 0.5 * std::atanh(prod);
-                    max_delta = std::max(max_delta, std::abs(new_v - v_b2r[e]));
-                    v_b2r[e] = new_v;
+            sum();
+            double max_delta=0.;
+            for(uint32_t b:comp.loci) {
+                const size_t n=locus_adj[b].size(), first=offset[b]-start;
+                double H_tot=0.;
+                // All read sums are from the beginning of this sweep.
+                // No other locus can touch this slice until the next sum.
+                for(size_t j=0;j<n;++j) {
+                    size_t i=first+j;
+                    incoming[j]=potential[i](read_sum[read[i]]-v_b2r[start+i]);
+                    H_tot+=incoming[j];
+                }
+                for(size_t j=0;j<n;++j) {
+                    size_t i=first+j;
+                    auto& old=v_b2r[start+i];
+                    const double next=0.5*old+0.5*potential[i](H_tot-incoming[j]);
+                    max_delta=std::max(max_delta,std::abs(next-old));
+                    old=next;
                 }
             }
             if (sweep >= 1 && max_delta < 1e-10) break;
         }
-
-        for (uint32_t r : touched_reads) read_sum[r] = 0.0;
-        for (uint32_t e : c_edges) read_sum[obs[e].read_idx] += v_b2r[e];
+        sum();
         for (uint32_t r : touched_reads) {
             double h = read_sum[r];
             read_comp_h[r].push_back({cid, h});
@@ -282,10 +313,11 @@ inline CavityResult run_cavity_bp(
         int64_t best_ps = comps[best_cid].ps_id;
         bool is_self_anc = (is_anchor_het[b] && comp_of[b] == best_cid);
 
+        size_t first=offset[b];
         for (uint32_t idx : locus_adj[b]) {
             const auto& o = obs[idx];
             double h_tot = get_read_h_in_comp(o.read_idx, best_cid);
-            double h_r2b = h_tot - (is_self_anc ? v_b2r[idx] : 0.0);
+            double h_r2b = h_tot - (is_self_anc ? v_b2r[first++] : 0.0);
             if (std::abs(h_r2b) < 1e-4) continue;
             double p_h0 = 1.0 / (1.0 + std::exp(-std::clamp(2.0 * h_r2b, -24.0, 24.0)));
             double conf = std::abs(2.0 * p_h0 - 1.0);

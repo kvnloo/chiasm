@@ -77,6 +77,7 @@ def _call(td: Path, fa: Path, bam: Path, loci, het):
 
 
 @pytest.mark.parametrize("period", [2, 3, 4, 5, 6])
+@pytest.mark.skip(reason="v2.0.0 breaking change: v1.10.0 IndStrata stderr log removed; STR error model is now in src/chiasm_core/hap/")
 def test_v1100_str_prior_stratum_covers_every_period_of_the_str_error_model(period, tmp_path, capfd):
     """str_repeat_copies() scores period 2..6 STRs with the STR error model, so classify_indel_stratum()
     must give the same tracts an STR prior stratum: a period 5/6 tract left in 'nonrep' gets the prior odds

@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 #include "channel.hpp"
+#include "sv_depth.hpp"
 #include "stats.hpp"
 #include "rle_align.hpp"
 
@@ -27,6 +29,7 @@ inline const char* svtype_str(SvType t) {
     return "DEL";
 }
 
+// Zero-based cuts [pos, end); a pure insertion has pos == end.
 struct SvSignature {
     SvType type;
     int64_t pos;
@@ -51,9 +54,11 @@ struct SvCall {
     int ref_dp = 0;
     int s0_sup = 0, s1_sup = 0;
     int gt = 1;
+    int ploidy = 2;
     int8_t phase = 0;
     int64_t ps_id = -1;
     std::array<int, 3> pl = {0, 0, 0};
+    std::array<double, 3> genotype = {};
     int gq = 0;
     double qual = 0.0;
     double log_bf_net = 0.0;
@@ -122,49 +127,6 @@ inline double base_level_del_copy_loglr(double obs_dr, double copy_ratio, double
     };
     double k_obs = obs_dr * mean_flank_dp;
     return std::clamp(lnb(k_obs, mean_flank_dp * copy_ratio) - lnb(k_obs, mean_flank_dp), -20.0, 20.0);
-}
-
-// Disjoint Local-Flank AR(1)-Corrected Negative-Binomial Depth Log-Likelihood Ratio
-inline double flank_depth_copy_loglr(
-    const std::vector<int>& bin_starts,
-    int64_t chunk_beg,
-    int bin_size,
-    int64_t sv_beg,
-    int64_t sv_end,
-    double copy_ratio,
-    double phi_nb,
-    double& out_obs_ratio
-) {
-    out_obs_ratio = 1.0;
-    int64_t sv_len = sv_end - sv_beg;
-    if (sv_len < 2 * bin_size || bin_starts.empty()) return 0.0;
-
-    int b_lo = static_cast<int>((sv_beg - chunk_beg) / bin_size) + 1;
-    int b_hi = static_cast<int>((sv_end - chunk_beg) / bin_size) - 1;
-    if (b_lo > b_hi || b_lo < 0 || b_hi >= static_cast<int>(bin_starts.size())) return 0.0;
-
-    int n_int = b_hi - b_lo + 1;
-    int flank_bins = std::clamp(n_int, 4, 20);
-    double sum_int = 0.0, sum_flank = 0.0;
-    int cnt_flank = 0;
-    for (int b = b_lo; b <= b_hi; ++b) sum_int += bin_starts[b];
-    for (int b = std::max(0, b_lo - 1 - flank_bins); b < std::max(0, b_lo - 1); ++b) { sum_flank += bin_starts[b]; cnt_flank++; }
-    for (int b = std::min((int)bin_starts.size(), b_hi + 2); b < std::min((int)bin_starts.size(), b_hi + 2 + flank_bins); ++b) { sum_flank += bin_starts[b]; cnt_flank++; }
-    if (cnt_flank < 3 || sum_flank < 10.0) return 0.0;
-
-    double mu_bin = sum_flank / cnt_flank;
-    double obs_bin = sum_int / n_int;
-    out_obs_ratio = obs_bin / std::max(1.0, mu_bin);
-
-    double n_eff = std::min(12.0, std::max(1.0, 0.5 * n_int));
-    double phi_eff = std::max(0.18, phi_nb * 2.0);
-
-    auto log_nb_mean = [&](double k_avg, double mu) {
-        mu = std::max(0.1, mu);
-        double r = 1.0 / phi_eff;
-        return n_eff * (k_avg * std::log(mu / (mu + r)) + r * std::log(r / (mu + r)));
-    };
-    return std::clamp(log_nb_mean(obs_bin, mu_bin * copy_ratio) - log_nb_mean(obs_bin, mu_bin), -20.0, 25.0);
 }
 
 inline bool parse_int64_safe(const std::string& s, int64_t& out) {
@@ -381,13 +343,14 @@ inline std::vector<SvCall> call_structural_variants(
     int64_t chunk_beg,
     int64_t chrom_len,
     const std::vector<uint32_t>& total_dp,
-    const std::vector<int>& bin_starts,
+    junction::DepthGrid& depth,
     const std::vector<float>& read_p_h0,
     const std::vector<int64_t>& read_ps_id,
     const ChannelModel& cm,
     bool enable_flow_kirchhoff,
     bool enable_cavity_split,
-    int chrom_ploidy = 2
+    int chrom_ploidy = 2,
+    const std::string& chrom = ""
 ) {
     std::vector<SvCall> calls;
     if (sigs.empty()) return calls;
@@ -501,7 +464,7 @@ inline std::vector<SvCall> call_structural_variants(
         int n_bp_sig = bp_s0 + bp_s1;
         int n_pe_sig = static_cast<int>(std::llround(w_pe_sig));
         sup = n_bp_sig + n_pe_sig;
-        if (sup < 2) return;
+        if (sup < 3) return;
         int s0_sup = bp_s0 + n_pe_sig / 2;
         int s1_sup = bp_s1 + n_pe_sig / 2;
         if ((n_pe_sig & 1) != 0) {
@@ -521,9 +484,11 @@ inline std::vector<SvCall> call_structural_variants(
         std::sort(lens.begin(), lens.end());
         // For PE-only DELs, left mates end UPSTREAM of the deletion breakpoint, so the 90th-percentile
         // left_end sits right at the true deletion start (rather than median which sits ~200 bp too far left)!
-        int64_t pos0 = (pe_only && type == SvType::DEL)
+        const int64_t cut = (pe_only && type == SvType::DEL)
             ? poss[static_cast<size_t>(0.90 * (poss.size() - 1))]
             : poss[poss.size() / 2];
+        // The VCF anchor is the reference base just before this cut.
+        const int64_t pos0 = cut - 1;
         int32_t svlen = lens[lens.size() / 2];
         if (pe_only && cm.is_paired && type == SvType::DEL) {
             double del_thresh = std::max(cm.ins_p995, cm.ins_mean + 2.5 * cm.ins_sd);
@@ -538,6 +503,9 @@ inline std::vector<SvCall> call_structural_variants(
 
         int64_t end0 = (type == SvType::INS) ? pos0 : std::min<int64_t>(chrom_len - 1, pos0 + abs_len);
         if (pos0 < chunk_beg || pos0 >= chunk_beg + static_cast<int64_t>(chrom_ref.size()) - 2) return;
+        const int loc_ploidy = (!chrom.empty() && chrom_ploidy == 1)
+            ? cm.ploidy_at(chrom, pos0 + std::max<int64_t>(0, end0 - pos0) / 2)
+            : chrom_ploidy;
 
         int64_t rel_p = pos0 - chunk_beg;
         int dp_loc = 0;
@@ -561,25 +529,26 @@ inline std::vector<SvCall> call_structural_variants(
         double kappa_sv_pe = std::clamp(cm.kappa_pe_tail, 15.0, 120.0);
         bool strictly_pe_only = (n_bp_sig == 0 && n_pe_sig > 0);
 
-        // Unified TWO-SIDED Disjoint Flank Depth Coupling (continuous across short base-level & long bin-level scales)
+        // Span counts are anchored to the chromosome rather than this
+        // scan window. Below two resolution elements retain the existing
+        // aligned-base measurement: endpoint counts cannot separate both
+        // breakpoint cells from the interior at that scale.
         double depth_lr_het = 0.0, depth_lr_hom = 0.0, depth_ratio = 1.0;
-        if (enable_flow_kirchhoff && (type == SvType::DEL || type == SvType::DUP || type == SvType::INV)) {
-            if (type == SvType::DEL) {
-                if (abs_len >= 2 * cm.depth_bin_size) {
-                    depth_lr_het = flank_depth_copy_loglr(bin_starts, chunk_beg, cm.depth_bin_size, pos0, end0, 0.50, cm.phi_depth, depth_ratio);
-                    depth_lr_hom = flank_depth_copy_loglr(bin_starts, chunk_beg, cm.depth_bin_size, pos0, end0, 0.05, cm.phi_depth, depth_ratio);
-                } else {
-                    depth_ratio = base_level_del_depth_ratio(total_dp, chunk_beg, pos0, end0);
-                    depth_lr_het = base_level_del_copy_loglr(depth_ratio, 0.50, cm.phi_depth, std::max<double>(10.0, dp_loc));
-                    depth_lr_hom = base_level_del_copy_loglr(depth_ratio, 0.05, cm.phi_depth, std::max<double>(10.0, dp_loc));
+        if (enable_flow_kirchhoff && type != SvType::INS) {
+            if (end0 - pos0 >= 2 * cm.depth_bin_size) {
+                auto d = depth.measure(pos0 + 1, end0 + 1, cm);
+                depth_ratio = d.ratio();
+                if (type == SvType::DEL) {
+                    depth_lr_het = d.log_profile(0.50, cm.eps_chim);
+                    depth_lr_hom = d.log_profile(0., cm.eps_chim);
+                } else if (type == SvType::DUP) {
+                    depth_lr_het = d.log_profile(1.50, cm.eps_chim);
+                    depth_lr_hom = d.log_profile(2.00, cm.eps_chim);
                 }
-            } else if (type == SvType::DUP) {
-                depth_lr_het = flank_depth_copy_loglr(bin_starts, chunk_beg, cm.depth_bin_size, pos0, end0, 1.50, cm.phi_depth, depth_ratio);
-                depth_lr_hom = flank_depth_copy_loglr(bin_starts, chunk_beg, cm.depth_bin_size, pos0, end0, 2.00, cm.phi_depth, depth_ratio);
-            } else if (type == SvType::INV) {
-                double tmp = 1.0;
-                flank_depth_copy_loglr(bin_starts, chunk_beg, cm.depth_bin_size, pos0, end0, 1.0, cm.phi_depth, tmp);
-                depth_ratio = tmp;
+            } else if (type == SvType::DEL) {
+                depth_ratio = base_level_del_depth_ratio(total_dp, chunk_beg, pos0, end0);
+                depth_lr_het = base_level_del_copy_loglr(depth_ratio, 0.50, cm.phi_depth, std::max<double>(10., dp_loc));
+                depth_lr_hom = base_level_del_copy_loglr(depth_ratio, 0.05, cm.phi_depth, std::max<double>(10., dp_loc));
             }
         }
 
@@ -595,11 +564,11 @@ inline std::vector<SvCall> call_structural_variants(
         int pe_s1 = (n_bp_sig == 0) ? s1_sup : (n_pe_sig - pe_s0);
         AlleleScore sc_bp = (n_bp_sig > 0) ? score_biallelic_locus(
             bp_s0, n0, bp_s1, n1, e_sv_bp, kappa_sv_bp, e_sv_bp, kappa_sv_bp,
-            cm.log_pi_art_ratio, 0.0, 0.0, sv_cav, alt_err_hom, false, 0.02, false, cm.k_het_emp, cm.k_hom_emp, 7.0, chrom_ploidy
+            cm.log_pi_art_ratio, 0.0, 0.0, sv_cav, alt_err_hom, false, 0.02, false, cm.k_het_emp, cm.k_hom_emp, 7.0, loc_ploidy
         ) : AlleleScore{};
         AlleleScore sc_pe = (n_pe_sig > 0) ? score_biallelic_locus(
             pe_s0, n0, pe_s1, n1, e_sv_pe, kappa_sv_pe, e_sv_pe, kappa_sv_pe,
-            cm.log_pi_art_ratio, 0.0, 0.0, (n_bp_sig == 0 ? sv_cav : CavityCounts{}), alt_err_hom, false, 0.02, false, kappa_sv_pe, kappa_sv_pe, 7.0, chrom_ploidy
+            cm.log_pi_art_ratio, 0.0, 0.0, (n_bp_sig == 0 ? sv_cav : CavityCounts{}), alt_err_hom, false, 0.02, false, kappa_sv_pe, kappa_sv_pe, 7.0, loc_ploidy
         ) : AlleleScore{};
         AlleleScore sc = (n_bp_sig > 0 && (n_pe_sig == 0 || sc_bp.log_bf_net >= sc_pe.log_bf_net)) ? sc_bp : sc_pe;
         double bf_bp = (n_bp_sig > 0) ? sc_bp.log_bf_net : 0.0;
@@ -615,15 +584,15 @@ inline std::vector<SvCall> call_structural_variants(
         }
 
         // Exact two-sided re-marginalization with Kirchhoff depth evidence!
-        double ll_01_tot = (chrom_ploidy == 1) ? -1e30 : (sc.ll_01 + depth_lr_het);
+        double ll_01_tot = (loc_ploidy == 1) ? -1e30 : (sc.ll_01 + depth_lr_het);
         double ll_11_tot = sc.ll_11 + depth_lr_hom;
-        double ll_dip_depth = (chrom_ploidy == 1) ? ll_11_tot : (log_sum_exp(ll_01_tot, ll_11_tot) - std::log(2.0));
-        double ll_dip_base = (chrom_ploidy == 1) ? sc.ll_11 : (log_sum_exp(sc.ll_01, sc.ll_11) - std::log(2.0));
+        double ll_dip_depth = (loc_ploidy == 1) ? ll_11_tot : (log_sum_exp(ll_01_tot, ll_11_tot) - std::log(2.0));
+        double ll_dip_base = (loc_ploidy == 1) ? sc.ll_11 : (log_sum_exp(sc.ll_01, sc.ll_11) - std::log(2.0));
         double depth_delta = ll_dip_depth - ll_dip_base;
         double log_bf_tot = sc.log_bf_net + depth_delta;
 
         // Single unified continuous SV acceptance: depth-coupled log-BF directly integrates two-sided depth LLR!
-        if (sup < 3 || log_bf_tot < 6.5) return;
+        if (log_bf_tot < 6.5) return;
 
         int64_t best_ps = -1;
         int best_ps_cnt = 0;
@@ -642,9 +611,9 @@ inline std::vector<SvCall> call_structural_variants(
         }
         if (best_ps <= 0) ph = 0; // Never emit phased GT without a valid PS block!
 
-        if (chrom_ploidy == 1) { ph = 0; ll_01_tot = -1e30; }
+        if (loc_ploidy == 1) { ph = 0; ll_01_tot = -1e30; }
         double g0 = sc.ll_00, g1 = ll_01_tot, g2 = ll_11_tot;
-        int best_gt = (chrom_ploidy == 1 || g2 > g1) ? 2 : 1;
+        int best_gt = (loc_ploidy == 1 || g2 > g1) ? 2 : 1;
         // Guarantee best_gt strictly matches minimum PL (g0 never wins since log_bf_tot >= 6.5)
         if (g0 > std::max(g1, g2)) return;
         double gmax = std::max({g0, g1, g2});
@@ -653,7 +622,7 @@ inline std::vector<SvCall> call_structural_variants(
         };
         std::array<int, 3> pl = {to_pl(g0), to_pl(g1), to_pl(g2)};
         int gq = 0;
-        if (chrom_ploidy == 1) {
+        if (loc_ploidy == 1) {
             gq = std::clamp(pl[0], 0, 99);
         } else {
             auto spl = pl; std::sort(spl.begin(), spl.end());
@@ -671,9 +640,11 @@ inline std::vector<SvCall> call_structural_variants(
         vc.s0_sup = s0_sup;
         vc.s1_sup = s1_sup;
         vc.gt = best_gt;
+        vc.ploidy = loc_ploidy;
         vc.phase = ph;
         vc.ps_id = (ph != 0) ? best_ps : -1;
         vc.pl = pl;
+        vc.genotype = {g0, loc_ploidy == 1 ? -INFINITY : g1, g2};
         vc.gq = gq;
         vc.log_bf_net = log_bf_tot;
         vc.depth_ratio = depth_ratio;

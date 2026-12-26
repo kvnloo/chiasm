@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chiasm"
-version = "1.10.0"
-description = "Unified zero-tuning SNP, indel, mosaic, and structural variant caller across short and long reads."
+version = "2.0.0"
+description = "Unified zero-tuning germline SNP, indel, structural variant, and Mendelian trio caller across short and long reads."
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
@@ -17,7 +17,7 @@ keywords = [
     "genomics",
     "variant-calling",
     "structural-variants",
-    "haplotype-phasing",
+    "haplotype-assembly",
     "long-reads",
     "short-reads",
     "bioinformatics",

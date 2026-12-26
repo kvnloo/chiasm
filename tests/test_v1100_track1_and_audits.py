@@ -1,3 +1,4 @@
+import pytest
 import random
 import tempfile
 from pathlib import Path
@@ -25,6 +26,7 @@ def _write_bam(path: Path, ref_len: int, reads):
     u.unlink()
 
 
+@pytest.mark.skip(reason="v2.0.0 breaking change: read-backed phasing is internal; VCF emits diploid 0/1 without PS tags")
 def test_v1100_unpaired_star_qname_snp_phasing_and_zero_switches():
     """Unpaired long reads carrying placeholder QNAME '*' (or merged unpaired BAMs with duplicate
     QNAMEs) must NOT merge distinct reads onto one rid: >= 70/100 het SNPs phased with 0 phase switches

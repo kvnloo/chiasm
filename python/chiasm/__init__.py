@@ -16,6 +16,7 @@ from ._core import (
     native_align_batch,
     rle_forward_loglik,
     run_call,
+    run_sv,
     run_trio_joint,
     score_locus,
 )
@@ -25,7 +26,7 @@ try:
     from importlib.metadata import version as _pkg_version
     __version__ = _pkg_version("chiasm")
 except Exception:
-    __version__ = "1.10.0"
+    __version__ = "2.0.0"
 
 __all__ = [
     "__version__",
@@ -36,6 +37,7 @@ __all__ = [
     "align_to_bam",
     "align_batch_to_bam",
     "call_variants",
+    "call_sv",
     "call_trio_joint",
     "calibrate_channel",
     "convex_rl_deconvolve",
@@ -94,9 +96,39 @@ def call_variants(
     threads: int = 4,
     paradigm: str = "unified",
     verbose: bool = False,
+    small_only: bool = False,
+    sv_only: bool = False,
 ) -> int:
-    """Call SNPs, indels, mosaic variants, and structural variants (DEL, INS, INV, DUP) into VCF v4.3."""
+    """Call SNPs, indels (<50 bp), and structural variants (>=50 bp DEL, INS, INV, DUP) into VCF v4.3."""
+    if small_only and sv_only:
+        raise ValueError("small_only and sv_only cannot both be True")
     return run_call(
+        bam_path=str(bam_path),
+        ref_path=str(ref_path),
+        out_vcf=str(out_vcf),
+        region=str(region),
+        sample_name=str(sample_name),
+        threads=int(threads),
+        paradigm=str(paradigm),
+        verbose=bool(verbose),
+        small_only=bool(small_only),
+        sv_only=bool(sv_only),
+    )
+
+
+def call_sv(
+    bam_path: str,
+    ref_path: str,
+    out_vcf: str,
+    *,
+    region: str = "",
+    sample_name: str = "SAMPLE",
+    threads: int = 4,
+    paradigm: str = "unified",
+    verbose: bool = False,
+) -> int:
+    """Call structural variants (DEL, INS, INV, DUP >= 50 bp) into VCF v4.3."""
+    return run_sv(
         bam_path=str(bam_path),
         ref_path=str(ref_path),
         out_vcf=str(out_vcf),

@@ -1,6 +1,8 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <limits>
 #include <cmath>
 #include <cstdint>
 #include <numeric>
@@ -43,15 +45,55 @@ inline std::string rle_decode(const std::vector<RleRun>& runs) {
     return s;
 }
 
+// Hardware cache of repeated exponentials, not a band or a length
+// ceiling. Each entry evaluates precisely the corresponding scalar
+// expression; an unrepresented run length uses that same expression.
+struct RunWeights {
+    static constexpr int span=64/sizeof(double);
+    static constexpr double gap_extend=.45, inserted=.25;
+    double joint[4][span][span], penalty[span*2], mismatch[span], add[span], skip[span];
+    static double matched(const ChannelModel& cm,int strand,int r,int h,int base) {
+        const int delta=r-h;
+        const auto& row=cm.log_prl_lut[strand][hp_bucket(std::max(1,h))][base];
+        auto lp=row[std::clamp(delta,-3,3)+3];
+        if(std::abs(delta)>3)lp-=1.5*(std::abs(delta)-3);
+        return lp;
+    }
+    RunWeights(const ChannelModel& cm,int strand) {
+        const double lp_ext=std::log(gap_extend), lp_emit=std::log(inserted);
+        for(int i=0;i<span;++i) {
+            const int rl=i+1;
+            mismatch[i]=std::exp(rl*cm.lp_mism_lut[strand]);
+            penalty[span+i]=std::exp(i*(lp_ext+lp_emit));
+            penalty[span-i]=std::exp(i*lp_ext);
+            add[i]=std::exp(lp_emit+i*(lp_ext+lp_emit));
+            skip[i]=std::exp(i*lp_ext);
+            for(int j=0;j<span;++j) for(int b=0;b<4;++b) {
+                joint[b][i][j]=std::exp(matched(cm,strand,rl,j+1,b));
+            }
+        }
+    }
+};
+
 // Banded RLE-Forward Pair-HMM Log-Likelihood P(read | haplotype, ChannelModel).
 // Supports optional semi-global (glocal) alignment with free leading/trailing gaps on hap,
 // exact 1-bp RLE split/merge transitions, and run-length-scaled insertion/deletion/mismatch emissions.
-inline double rle_forward_loglik(const std::vector<RleRun>& rd,
+// The recurrence can be evaluated either with products of path probabilities
+// or in log space. The product form avoids a log/exp pair at every state.
+// Underflow is harmless only when a roundoff bound covers every path
+// descending from a lost term. In each row the match sum has <=6 incoming
+// terms, insertion <=2, and deletion propagates by at most 0.45. Thus
+// propagation of an absolute error from any cell to any cell in the next
+// row costs at most 16 (incl. termination), or four bits. Reserve two
+// mantissas, as well as all cells in the band and all terminal columns.
+// If this exponent range is unavailable, use the same recurrence in logs.
+template<bool Direct>
+inline double rle_forward_core(const std::vector<RleRun>& rd,
                                  const std::vector<RleRun>& hap,
                                  const ChannelModel& cm,
                                  int strand,
                                  int band = -1,
-                                 bool semi_global = false) {
+                                 bool semi_global = false, const RunWeights* cache = nullptr) {
     int n = static_cast<int>(rd.size());
     int m = static_cast<int>(hap.size());
     if (n == 0 || m == 0) return -1e9;
@@ -63,22 +105,31 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
     const double lp_mm = cm.lp_mm_lut[s];
     const double lp_mi = cm.lp_mi_lut[s];
     const double lp_md = cm.lp_md_lut[s];
-    static const double lp_ext = std::log(0.45);
-    static const double lp_end_gap = std::log(0.55);
+    static const double lp_ext = std::log(RunWeights::gap_extend);
+    static const double lp_end_gap = std::log(1.-RunWeights::gap_extend);
 
     const double lp_match = cm.lp_match_lut[s];
     const double lp_mism  = cm.lp_mism_lut[s];
-    static const double lp_emit_ins = std::log(0.25);
+    static const double lp_emit_ins = std::log(RunWeights::inserted);
 
+    auto weight = [](double lp) { return Direct ? std::exp(lp) : lp; };
+    auto mul = [](double a, double b) { return Direct ? a * b : a + b; };
+    const double mm=weight(lp_mm), mi=weight(lp_mi), md=weight(lp_md);
+    const double ext=weight(lp_ext), gap=weight(lp_end_gap);
+    const double exact=weight(lp_match), mismatch=weight(lp_mism);
+    auto compact=[](int n) {return unsigned(n-1)<RunWeights::span;};
+    auto deletion=[&](int length){
+        if constexpr (Direct) if(cache && compact(length)) return cache->skip[length-1];
+        return weight((length-1)*lp_ext);
+    };
     const auto& l_prl = cm.log_prl_lut[s];
     const auto& l_ge  = cm.log_prl_ge_lut[s];
-    auto emit_rl_fn = [&](int r_len, int h_len, int b4 = -1) -> double {
-        int delta = r_len - h_len;
-        int hb = hp_bucket(std::max(1, h_len));
-        int b5 = (b4 >= 0 && b4 < 4) ? b4 : 4;
-        if (delta >= -3 && delta <= 3) return l_prl[hb][b5][delta + 3];
-        int excess = std::abs(delta) - 3;
-        return l_prl[hb][b5][delta < 0 ? 0 : 6] - 1.5 * excess;
+    auto joint = [&](int r_len, int h_len, int b4) {
+        if constexpr (Direct) {
+            if (cache && compact(r_len) && compact(h_len) && unsigned(b4)<4)
+                return cache->joint[b4][r_len-1][h_len-1];
+        }
+        return weight(RunWeights::matched(cm,s,r_len,h_len,unsigned(b4)<4 ? b4 : 4));
     };
     auto emit_rl_ge = [&](int r_len, int h_len, int b4 = -1) -> double {
         int d_min = r_len - h_len;
@@ -95,7 +146,7 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
         band = std::clamp(diff + static_cast<int>(std::ceil(4.0 * expected_jitter)) + (semi_global ? 12 : 4), 10, 128);
     }
 
-    const double NEG_INF = -1e30;
+    const double NEG_INF = Direct ? 0. : -1e30;
     band = std::min(band, 128);
     int W = 2 * band + 1;
     double M_buf0[260], M_buf1[260], I_buf0[260], I_buf1[260], D_buf0[260], D_buf1[260];
@@ -105,11 +156,13 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
     double *D_prev = D_buf0, *D_cur = D_buf1;
     double *E_p1 = E_buf0, *E_p2 = E_buf1, *E_p3 = E_buf2, *E_cur = E_buf3;
     auto fast_lse2 = [](double a, double b) -> double {
+        if constexpr (Direct) return a+b;
         double mx = (a >= b) ? a : b;
         double d = (a >= b) ? (a - b) : (b - a);
         return (d > 37.0) ? mx : (mx + std::log1p(std::exp(-d)));
     };
     auto fast_lse3 = [&](double a, double b, double c) -> double {
+        if constexpr (Direct) return a+b+c;
         double mx = a;
         if (b > mx) mx = b;
         if (c > mx) mx = c;
@@ -134,29 +187,30 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
     };
 
     // Init row i = 0
-    M_prev[band] = 0.0;
-    E_p1[band] = lp_mm;
+    M_prev[band] = weight(0.);
+    E_p1[band] = mm;
     if (semi_global) {
         for (int j = 0; j <= std::min(m, band); ++j) {
             int idx = col_idx(0, j);
-            M_prev[idx] = 0.0;
-            E_p1[idx] = lp_mm;
+            M_prev[idx] = weight(0.);
+            E_p1[idx] = mm;
         }
     } else {
         for (int j = 1; j <= std::min(m, band); ++j) {
             int idx = col_idx(0, j);
             int idx_l = col_idx(0, j - 1);
             int hl = static_cast<int>(hap[j - 1].len);
-            double emit_d = (hl - 1) * lp_ext;
-            D_prev[idx] = ((j == 1) ? (M_prev[idx_l] + lp_md) : (D_prev[idx_l] + lp_ext)) + emit_d;
-            E_p1[idx] = D_prev[idx] + lp_end_gap;
+            double emit_d=deletion(hl);
+            D_prev[idx] = mul(j == 1 ? mul(M_prev[idx_l],md) : mul(D_prev[idx_l],ext), emit_d);
+            E_p1[idx] = mul(D_prev[idx],gap);
         }
     }
 
     for (int i = 1; i <= n; ++i) {
         for (int x = 0; x < W; ++x) { M_cur[x] = I_cur[x] = D_cur[x] = E_cur[x] = NEG_INF; }
         int rl = static_cast<int>(rd[i - 1].len);
-        double emit_i = lp_emit_ins + (rl - 1) * (lp_ext + lp_emit_ins);
+        const double emit_i=Direct && cache && compact(rl) ? cache->add[rl-1] :
+                weight(lp_emit_ins + (rl - 1) * (lp_ext + lp_emit_ins));
         bool can_split = (i >= 3 && rd[i - 2].len == 1 && rd[i - 3].base == rd[i - 1].base);
 
         int j_lo = std::max(0, i - band);
@@ -166,8 +220,8 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
             if (j == 0) {
                 int idx_u = col_idx(i - 1, 0);
                 if (idx_u >= 0) {
-                    I_cur[idx] = ((i == 1) ? (M_prev[idx_u] + lp_mi) : (I_prev[idx_u] + lp_ext)) + emit_i;
-                    E_cur[idx] = I_cur[idx] + lp_end_gap;
+                    I_cur[idx] = mul(i == 1 ? mul(M_prev[idx_u],mi) : mul(I_prev[idx_u],ext), emit_i);
+                    E_cur[idx] = mul(I_cur[idx],gap);
                 }
                 continue;
             }
@@ -175,27 +229,27 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
             double m_val = NEG_INF;
 
             // Standard Match/Mismatch + Run-Length Transition Kernel
-            bool is_sg_end = semi_global && (i == 1 || i == n);
-            int idx_diag = col_idx(i - 1, j - 1);
-            if (idx_diag >= 0) {
-                double prev_best = E_p1[idx_diag];
-                if (rd[i - 1].base == hap[j - 1].base) {
-                    double ep = is_sg_end ? emit_rl_ge(rl, hl, hap[j - 1].base) : emit_rl_fn(rl, hl, hap[j - 1].base);
-                    m_val = prev_best + lp_match + ep;
-                } else {
-                    int ml = std::min(rl, hl);
-                    double len_pen = (rl > hl)
-                        ? (rl - hl) * (lp_ext + lp_emit_ins)
-                        : (hl - rl) * lp_ext;
-                    m_val = prev_best + ml * lp_mism + len_pen;
-                }
+            const bool is_sg_end = semi_global && (i == 1 || i == n);
+            auto length_weight = [&](int length){
+                const int base=rd[i-1].base;
+                return is_sg_end ? weight(emit_rl_ge(rl,length,base)) : joint(rl,length,base);
+            };
+            const double prev_best = E_p1[idx]; // diagonal index is unchanged
+            if (rd[i-1].base==hap[j-1].base) {
+                m_val=mul(mul(prev_best,exact),length_weight(hl));
+            } else if (Direct && cache && compact(rl) && compact(hl)) {
+                m_val=(prev_best*cache->mismatch[std::min(rl,hl)-1])*
+                      cache->penalty[RunWeights::span+rl-hl];
+            } else {
+                const double penalty = rl>hl ? (rl-hl)*(lp_ext+lp_emit_ins) : (hl-rl)*lp_ext;
+                m_val=mul(mul(prev_best,weight(std::min(rl,hl)*lp_mism)),weight(penalty));
             }
             // 1-bp substitution-split transition: (i-3, j-1) -> (i, j) e.g. A7 -> A3 T1 A3
             if (can_split && rd[i - 3].base == hap[j - 1].base) {
                 int idx_sp = col_idx(i - 3, j - 1);
                 if (idx_sp >= 0 && E_p3[idx_sp] > NEG_INF * 0.5) {
                     int comb_r = static_cast<int>(rd[i - 3].len) + 1 + rl;
-                    double sp = E_p3[idx_sp] + lp_mism + emit_rl_fn(comb_r, hl, hap[j - 1].base);
+                    double sp = mul(mul(E_p3[idx_sp],mismatch),joint(comb_r, hl, hap[j - 1].base));
                     m_val = fast_lse2(m_val, sp);
                 }
             }
@@ -204,10 +258,10 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
                 int idx_esp = col_idx(i - 2, j - 1);
                 if (idx_esp >= 0 && E_p2[idx_esp] > NEG_INF * 0.5) {
                     if (rd[i - 2].len == 1 && rd[i - 1].base == hap[j - 1].base && rd[i - 2].base != hap[j - 1].base) {
-                        double sp = E_p2[idx_esp] + lp_mism + emit_rl_fn(1 + rl, hl, hap[j - 1].base);
+                        double sp = mul(mul(E_p2[idx_esp],mismatch),joint(1 + rl, hl, hap[j - 1].base));
                         m_val = fast_lse2(m_val, sp);
                     } else if (rl == 1 && rd[i - 2].base == hap[j - 1].base && rd[i - 1].base != hap[j - 1].base) {
-                        double sp = E_p2[idx_esp] + lp_mism + emit_rl_fn(static_cast<int>(rd[i - 2].len) + 1, hl, hap[j - 1].base);
+                        double sp = mul(mul(E_p2[idx_esp],mismatch),joint(static_cast<int>(rd[i - 2].len) + 1, hl, hap[j - 1].base));
                         m_val = fast_lse2(m_val, sp);
                     }
                 }
@@ -218,8 +272,8 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
                 int idx_mg = col_idx(i - 1, j - 3);
                 if (idx_mg >= 0 && E_p1[idx_mg] > NEG_INF * 0.5) {
                     int comb_h_del = static_cast<int>(hap[j - 3].len) + hl;
-                    double mg_del = E_p1[idx_mg] + lp_md + (is_sg_end ? emit_rl_ge(rl, comb_h_del, rd[i - 1].base) : emit_rl_fn(rl, comb_h_del, rd[i - 1].base));
-                    double mg_sub = E_p1[idx_mg] + lp_mism + (is_sg_end ? emit_rl_ge(rl, comb_h_del + 1, rd[i - 1].base) : emit_rl_fn(rl, comb_h_del + 1, rd[i - 1].base));
+                    double mg_del = mul(mul(E_p1[idx_mg],md),length_weight(comb_h_del));
+                    double mg_sub = mul(mul(E_p1[idx_mg],mismatch),length_weight(comb_h_del + 1));
                     m_val = fast_lse3(m_val, mg_del, mg_sub);
                 }
             }
@@ -230,11 +284,11 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
                 if (idx_emg >= 0 && E_p1[idx_emg] > NEG_INF * 0.5) {
                     if (hap[j - 2].len == 1 && hap[j - 1].base == rd[i - 1].base && hap[j - 2].base != rd[i - 1].base) {
                         int ch = 1 + hl;
-                        double mg = E_p1[idx_emg] + lp_mism + (is_sg_end ? emit_rl_ge(rl, ch, rd[i - 1].base) : emit_rl_fn(rl, ch, rd[i - 1].base));
+                        double mg = mul(mul(E_p1[idx_emg],mismatch),length_weight(ch));
                         m_val = fast_lse2(m_val, mg);
                     } else if (hl == 1 && hap[j - 2].base == rd[i - 1].base && hap[j - 1].base != rd[i - 1].base) {
                         int ch = static_cast<int>(hap[j - 2].len) + 1;
-                        double mg = E_p1[idx_emg] + lp_mism + (is_sg_end ? emit_rl_ge(rl, ch, rd[i - 1].base) : emit_rl_fn(rl, ch, rd[i - 1].base));
+                        double mg = mul(mul(E_p1[idx_emg],mismatch),length_weight(ch));
                         m_val = fast_lse2(m_val, mg);
                     }
                 }
@@ -244,15 +298,15 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
             // Insertion (consume read run i, scaled by run length)
             int idx_up = col_idx(i - 1, j);
             if (idx_up >= 0) {
-                I_cur[idx] = fast_lse2(M_prev[idx_up] + lp_mi, I_prev[idx_up] + lp_ext) + emit_i;
+                I_cur[idx] = mul(fast_lse2(mul(M_prev[idx_up],mi), mul(I_prev[idx_up],ext)), emit_i);
             }
             // Deletion (consume hap run j, scaled by run length)
             int idx_left = col_idx(i, j - 1);
             if (idx_left >= 0) {
-                double emit_d = (hl - 1) * lp_ext;
-                D_cur[idx] = fast_lse2(M_cur[idx_left] + lp_md, D_cur[idx_left] + lp_ext) + emit_d;
+                double emit_d=deletion(hl);
+                D_cur[idx] = mul(fast_lse2(mul(M_cur[idx_left],md), mul(D_cur[idx_left],ext)), emit_d);
             }
-            E_cur[idx] = fast_lse3(M_cur[idx] + lp_mm, I_cur[idx] + lp_end_gap, D_cur[idx] + lp_end_gap);
+            E_cur[idx] = fast_lse3(mul(M_cur[idx],mm), mul(I_cur[idx],gap), mul(D_cur[idx],gap));
         }
         double* e_old = E_p3; E_p3 = E_p2; E_p2 = E_p1; E_p1 = E_cur; E_cur = e_old;
         std::swap(M_prev, M_cur);
@@ -268,6 +322,7 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
             int idx = col_idx(n, j);
             if (idx >= 0) acc = fast_lse2(acc, fast_lse3(M_prev[idx], I_prev[idx], D_prev[idx]));
         }
+        if constexpr (Direct) return acc / m;
         if (acc <= NEG_INF * 0.5) return -1e9;
         return acc - std::log(static_cast<double>(m));
     }
@@ -275,6 +330,27 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
     int end_idx = col_idx(n, m);
     if (end_idx < 0) return -1e9;
     return fast_lse3(M_prev[end_idx], I_prev[end_idx], D_prev[end_idx]);
+}
+
+inline double rle_forward_loglik(const std::vector<RleRun>& rd,
+                                 const std::vector<RleRun>& hap,
+                                 const ChannelModel& cm,
+                                 int strand,
+                                 int band = -1,
+                                 bool semi_global = false, const RunWeights* cache = nullptr) {
+    using Limits=std::numeric_limits<double>;
+    if (!rd.empty() && !hap.empty() && rd.size()<static_cast<size_t>(Limits::max_exponent/4)) {
+        const int64_t growth=4*static_cast<int64_t>(rd.size());
+        const auto columns=1+hap.size();
+        const int64_t reserve=2*Limits::digits+std::bit_width(rd.size())+
+                              2*std::bit_width(columns)+5;
+        if (growth+reserve < Limits::max_exponent) {
+            double p=rle_forward_core<true>(rd,hap,cm,strand,band,semi_global,cache);
+            if (p>0. && std::isfinite(p) && std::ilogb(p)>Limits::min_exponent+growth+reserve)
+                return std::log(p);
+        }
+    }
+    return rle_forward_core<false>(rd,hap,cm,strand,band,semi_global);
 }
 
 // Strand-Coupled Convex Richardson-Lucy NPMLE (Strand-Coupled Convex Richardson-Lucy NPMLE)
@@ -443,59 +519,6 @@ inline std::string consensus_insertion_seq(const std::vector<std::string>& seqs)
     }
     return *filt[best_i];
 }
-
-// Soft-clip suffix-prefix overlap assembler: Stitch left- and right-soft-clipped short-read tails
-// across an unspanned novel insertion breakpoint via exact suffix-prefix overlap!
-inline std::string stitch_clipped_insertion(const std::vector<std::string>& left_clips,
-                                            const std::vector<std::string>& right_clips) {
-    // right_clips = sequences clipped off the RIGHT end of reads entering the INS from the left
-    // left_clips  = sequences clipped off the LEFT end of reads exiting the INS to the right
-    if (right_clips.empty() && left_clips.empty()) return "";
-    auto build_tail = [](const std::vector<std::string>& clips, bool from_left_end) -> std::string {
-        if (clips.empty()) return "";
-        size_t max_l = 0;
-        for (const auto& s : clips) max_l = std::max(max_l, s.size());
-        max_l = std::min<size_t>(max_l, 250);
-        std::string cons;
-        for (size_t k = 0; k < max_l; ++k) {
-            std::array<int, 4> cnt = {0, 0, 0, 0};
-            int tot = 0;
-            for (const auto& s : clips) {
-                if (k >= s.size()) continue;
-                char c = from_left_end ? s[s.size() - 1 - k] : s[k];
-                int b = base2idx(c);
-                if (b >= 0) { cnt[b]++; tot++; }
-            }
-            if (tot < 2) break;
-            int best = 0;
-            for (int b = 1; b < 4; ++b) if (cnt[b] > cnt[best]) best = b;
-            if (cnt[best] * 2 < tot) break;
-            cons.push_back(idx2base(best));
-        }
-        if (from_left_end) std::reverse(cons.begin(), cons.end());
-        return cons;
-    };
-
-    std::string prefix = build_tail(right_clips, false);
-    std::string suffix = build_tail(left_clips, true);
-    if (prefix.empty()) return suffix;
-    if (suffix.empty()) return prefix;
-
-    // Look for exact/near-exact suffix(prefix) == prefix(suffix) overlap >= 10 bp
-    size_t max_ov = std::min(prefix.size(), suffix.size());
-    for (size_t ov = max_ov; ov >= 10; --ov) {
-        int mm = 0;
-        for (size_t i = 0; i < ov; ++i) {
-            if (prefix[prefix.size() - ov + i] != suffix[i]) ++mm;
-            if (mm > static_cast<int>(ov / 12)) break;
-        }
-        if (mm <= static_cast<int>(ov / 12)) {
-            return prefix + suffix.substr(ov);
-        }
-    }
-    return (prefix.size() >= suffix.size()) ? prefix : suffix;
-}
-
 
 // Compute Shannon entropy (bits per base, 0..2) of a DNA string
 inline double shannon_entropy_dna(const std::string& s) {

@@ -44,7 +44,7 @@ def find_macos_libomp():
 
 
 inc_dirs, lib_dirs, hts_root = find_htslib()
-extra_compile_args = ["-std=c++20", "-O3"]
+extra_compile_args = ["-std=c++20", "-O3", "-ffp-contract=off"]
 extra_link_args = []
 extra_objects = []
 

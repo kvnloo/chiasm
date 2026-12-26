@@ -871,7 +871,7 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
                     het_bias_use = cm.indel_het_bias(signed_len);
                 }
 
-                int s_ploidy = cm.ploidy_for(rv.chrom);
+                int s_ploidy = cm.ploidy_at(rv.chrom, rv.pos0);
                 AlleleScore sc = score_biallelic_locus(
                     k0, n0, k1, n1, e0, kap0, e1, kap1,
                     cm.log_pi_art_ratio, 0.0, 0.0, CavityCounts{},
@@ -1359,9 +1359,9 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
         double post_c_01 = -1e30, post_c_10 = -1e30;
         int map_p = 0, map_m = 0;
 
-        int pl_c = prob_col.cm.ploidy_for(rv.chrom);
-        int pl_m = has_mat ? mat_col.cm.ploidy_for(rv.chrom) : 2;
-        int pl_p = has_pat ? pat_col.cm.ploidy_for(rv.chrom) : 2;
+        int pl_c = prob_col.cm.ploidy_at(rv.chrom, rv.pos0);
+        int pl_m = has_mat ? mat_col.cm.ploidy_at(rv.chrom, rv.pos0) : 2;
+        int pl_p = has_pat ? pat_col.cm.ploidy_at(rv.chrom, rv.pos0) : 2;
         bool male_chrY = (pl_c == 1 && has_pat && pl_p == 1 && (!has_mat || pl_m == 0 || gl_mat[i].dp == 0));
         bool male_chrX = (!male_chrY && pl_c == 1 && has_mat && pl_m == 2 && gl_mat[i].dp > 0 && (!has_pat || pl_p <= 1));
 

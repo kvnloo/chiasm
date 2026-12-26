@@ -18,6 +18,8 @@
 #include <vector>
 #include <htslib/sam.h>
 #include <htslib/faidx.h>
+#include "sv_exposure.hpp"
+#include "sv_equivalent.hpp"
 
 namespace chiasm {
 
@@ -243,6 +245,7 @@ inline int hp_ctx_id(int lb, int b, int rb) {
 }
 
 struct ChannelModel {
+    double junction_log_odds = std::numeric_limits<double>::infinity();
     static constexpr int MAX_BQ = 61;
     static constexpr int N_HPB = 14;
 
@@ -265,10 +268,39 @@ struct ChannelModel {
     double kappa_pe_tail = 35.0;
     double frac_spliced_reads = 0.0;
     std::unordered_map<std::string, int> contig_ploidy;
+    std::unordered_map<std::string, std::vector<std::pair<int64_t, int64_t>>> diploid_stretches;
+    std::unordered_map<std::string, uint64_t> depth_probe_bases;
+    int median_depth_ploidy = 2;
+
+    inline void update_median_depth_ploidy() {
+        uint64_t hap_b = 0, dip_b = 0;
+        for (const auto& [c, n] : depth_probe_bases) {
+            const int pl = ploidy_for(c);
+            if (pl == 1) hap_b += n;
+            else if (pl >= 2) dip_b += n;
+        }
+        const uint64_t tot = hap_b + dip_b;
+        if (tot > 0) median_depth_ploidy = (hap_b > tot / 2) ? 1 : 2;
+    }
 
     inline int ploidy_for(const std::string& chrom) const {
         auto it = contig_ploidy.find(chrom);
         return (it != contig_ploidy.end()) ? it->second : 2;
+    }
+
+    inline int ploidy_at(const std::string& chrom, int64_t pos0) const {
+        const int base = ploidy_for(chrom);
+        if (base != 1) return base;
+        auto it = diploid_stretches.find(chrom);
+        if (it == diploid_stretches.end()) return base;
+        const auto& ivs = it->second;
+        auto ub = std::upper_bound(ivs.begin(), ivs.end(), pos0,
+            [](int64_t p, const std::pair<int64_t, int64_t>& iv) { return p < iv.first; });
+        if (ub != ivs.begin()) {
+            --ub;
+            if (pos0 >= ub->first && pos0 < ub->second) return 2;
+        }
+        return 1;
     }
 
     // Unified indel hom-alt error & read-truncation het-bias helpers (shared by single-sample caller & trio!)
@@ -823,6 +855,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                     HtsItrPtr it(sam_itr_queryi(idx.get(), ci.tid, s, s + fl));
                     while (it && sam_itr_next(fp.get(), it.get(), pb.get()) >= 0) {
                         if ((pb->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) || pb->core.qual < 20) continue;
+                        junction::equivalent::reduce(pb.get(),rbuf,s);
                         uint32_t* cg = bam_get_cigar(pb.get());
                         uint8_t* sq = bam_get_seq(pb.get());
                         int64_t rp = pb->core.pos; int qp = 0;
@@ -1135,7 +1168,9 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
     std::vector<double> ins_sizes_wide;
     int64_t n_spliced = 0;
 
+    junction::Exposure jumps;
     struct Pass0WinAcc {
+        junction::Exposure jumps;
         bool valid = false;
         int64_t n_reads = 0, n_paired = 0, n_chim = 0, n_spliced = 0;
         int64_t n_highdp_bio = 0, n_str_bio = 0, n_highdp_str_art = 0, n_highdp_end_art = 0;
@@ -1166,6 +1201,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
         // Strictly clamp effective window end to fetched FASTA length (prevents OOB on truncated FASTA!)
         int64_t w_end_eff = w.beg + static_cast<int64_t>(W);
         auto hp = compute_hp_lengths(ref);
+        junction::Apertures apertures(w.beg, static_cast<int>(W));
 
         std::vector<uint16_t> dp_s0(W, 0), dp_s1(W, 0), mm_s0(W, 0), mm_s1(W, 0);
         std::vector<double> sum_reld_ref_w(W, 0.0), sum_reld_mm_w(W, 0.0);
@@ -1194,6 +1230,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                 w_b->core.isize > 0 && w_b->core.isize < 50000) {
                 wa.ins_sizes_wide.push_back(w_b->core.isize);
             }
+            junction::equivalent::reduce(w_b,ref,w.beg);
             uint32_t* cigar = bam_get_cigar(w_b);
             int n_cig = w_b->core.n_cigar;
             int max_clip = 0;
@@ -1212,11 +1249,21 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             uint8_t* seq = bam_get_seq(w_b);
             int64_t rpos = w_b->core.pos;
             int qpos = 0;
+            auto& fragment = apertures.fragment(bam_get_qname(w_b));
             int read_edits = 0, read_aligned = 0;
 
             for (int k = 0; k < n_cig; ++k) {
                 int op = bam_cigar_op(cigar[k]);
                 int ol = bam_cigar_oplen(cigar[k]);
+                if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
+                    apertures.add(fragment, 0, rpos, rpos + ol);
+                } else if (op == BAM_CSOFT_CLIP && ol >= junction::min_clip) {
+                    if (qpos == 0) apertures.arm(fragment, 0, rpos);
+                    if (qpos + ol == qlen) apertures.arm(fragment, 1, rpos - 1);
+                } else if ((op == BAM_CINS || op == BAM_CDEL) && ol >= junction::min_size) {
+                    apertures.arm(fragment, 1, rpos - 1);
+                    apertures.arm(fragment, 0, rpos + (op == BAM_CDEL ? ol : 0));
+                }
                 if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
                     int64_t sbeg = std::max(rpos, w.beg);
                     int64_t send = std::min(rpos + ol, w_end_eff);
@@ -1499,6 +1546,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             int qlen = w_b->core.l_qseq;
             if (qlen <= 0 || w_b->core.pos < 0 || w_b->core.qual < 20) continue;
             int strand = (flg & BAM_FREVERSE) ? 1 : 0;
+            junction::equivalent::reduce(w_b,ref,w.beg);
             uint32_t* cigar = bam_get_cigar(w_b);
             uint8_t* seq = bam_get_seq(w_b);
             uint8_t* qual = bam_get_qual(w_b);
@@ -1547,6 +1595,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             }
         }
         if (ret2 < -1) throw std::runtime_error("Corrupt or truncated alignment stream during Pass-0 BQ calibration");
+        apertures.accumulate(wa.jumps);
         wa.valid = true;
     };
 
@@ -1600,6 +1649,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             const size_t wi_loop = b0 + j;
             auto& wa = b_acc[j];
             if (!wa.valid) continue;
+            jumps.add(wa.jumps);
             n_reads += wa.n_reads; n_paired += wa.n_paired; n_chim += wa.n_chim; n_spliced += wa.n_spliced;
             n_highdp_bio += wa.n_highdp_bio; n_str_bio += wa.n_str_bio; n_highdp_str_art += wa.n_highdp_str_art; n_highdp_end_art += wa.n_highdp_end_art;
             for (int v : wa.rlens) { if (rlens.size() < 200000) rlens.push_back(v); else break; }
@@ -1610,6 +1660,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             for (auto v : wa.hom_kn) { if (hom_kn.size() < 2000) hom_kn.push_back(v); else break; }
             for (auto v : wa.het_kn) { if (het_kn.size() < 2000) het_kn.push_back(v); else break; }
             depths_all.insert(depths_all.end(), wa.depths_all.begin(), wa.depths_all.end());
+            cm.depth_probe_bases[wins[wi_loop].chrom] += static_cast<uint64_t>(wa.depths_all.size());
             hom_ind_bleeds.insert(hom_ind_bleeds.end(), wa.hom_ind_bleeds.begin(), wa.hom_ind_bleeds.end());
             for (int s = 0; s < 2; ++s) {
                 tot_bases[s] += wa.tot_bases[s]; tot_sub_mm[s] += wa.tot_sub_mm[s];
@@ -1661,6 +1712,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
         if (converged) break;
     }
 
+    cm.junction_log_odds = jumps.log_odds();
     if (n_reads == 0) return cm; // Clean default channel on empty region/BAM
 
     cm.is_paired = (static_cast<double>(n_paired) / n_reads > 0.5);
@@ -1695,6 +1747,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                 : 0.01;
         }
     }
+    cm.update_median_depth_ploidy();
     cm.depth_bin_size = std::clamp(static_cast<int>(25.0 * cm.mean_rlen / std::max(1.0, cm.median_depth)), 250, 2500);
     cm.eps_chim = std::clamp(static_cast<double>(n_chim) / std::max<int64_t>(1, n_reads), 1e-4, 0.25);
 

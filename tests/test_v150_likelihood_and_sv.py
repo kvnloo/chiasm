@@ -85,7 +85,8 @@ def test_exact_conditional_haplotype_split_llr():
         prev = sc.log_bf_net
 
 
-def test_split_read_sv_above_300kb_and_revstrand_ins(tmp_path: Path):
+@pytest.mark.parametrize("copy_loss", [False, True])
+def test_split_read_sv_above_300kb_and_revstrand_ins(tmp_path: Path, copy_loss):
     rng = random.Random(42)
     ref_len = 500_000
     bases = "ACGT"
@@ -99,8 +100,12 @@ def test_split_read_sv_above_300kb_and_revstrand_ins(tmp_path: Path):
     ins_pos = 20_000
 
     recs = []
-    # Background uniform 20x coverage (4 kb reads)
+    # Two 4 kb reads per 200 bp provide 40x coverage. For a heterozygous
+    # deletion keep both orientations at half the density inside the span.
+    # The paired control retains every alignment at normal interior depth.
     for pos in range(0, ref_len - 4000, 200):
+        if copy_loss and del_beg <= pos + 2000 < del_end and (pos // 200) % 2:
+            continue
         for rev in (False, True):
             a = pysam.AlignedSegment()
             a.query_name = f"bg_{pos}_{int(rev)}"
@@ -113,7 +118,10 @@ def test_split_read_sv_above_300kb_and_revstrand_ins(tmp_path: Path):
             a.query_qualities = pysam.qualitystring_to_array("I" * 4000)
             recs.append(a)
 
-    # 10 split reads supporting 400 kb DEL
+    middle = (del_beg + del_end) // 2
+    assert sum(r.reference_start <= middle < r.reference_end for r in recs) == (20 if copy_loss else 40)
+
+    # Identical 400 kb split registrations in both libraries.
     for i in range(10):
         rev = (i % 2 == 1)
         left_s = seq[del_beg - 1500 : del_beg]
@@ -177,10 +185,11 @@ def test_split_read_sv_above_300kb_and_revstrand_ins(tmp_path: Path):
             info = c[7]
             if "SVTYPE=DEL" in info and abs(pos - del_beg) < 500 and "SVLEN=-400" in info:
                 found_400k = True
+                assert sorted(c[9].split(":")[0].replace("|", "/").split("/")) == ["0", "1"]
             if "SVTYPE=INS" in info and abs(pos - ins_pos) < 500 and c[4] != "<INS>":
                 if len(c[4]) >= 170 and ins_payload[10:-10] in c[4]:
                     found_ins_seq = True
-    assert found_400k, "400 kb split-read DEL was dropped (300 kb cap regression)"
+    assert found_400k == copy_loss, "400 kb split-read DEL must track interior copy number"
     assert found_ins_seq, "Reverse-strand split-read INS sequence was not recovered"
 
 

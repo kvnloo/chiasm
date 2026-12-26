@@ -139,7 +139,9 @@ PYBIND11_MODULE(_core, m) {
                          const std::string& sample_name,
                          int threads,
                          const std::string& paradigm,
-                         bool verbose) {
+                         bool verbose,
+                         bool small_only,
+                         bool sv_only) {
         chiasm::CallConfig cfg;
         cfg.bam_path = bam_path;
         cfg.ref_path = ref_path;
@@ -148,6 +150,37 @@ PYBIND11_MODULE(_core, m) {
         cfg.sample_name = sample_name;
         cfg.threads = threads;
         cfg.verbose = verbose;
+        cfg.small_only = small_only;
+        cfg.sv_only = sv_only;
+        if (paradigm == "unified") cfg.paradigm = chiasm::Paradigm::UNIFIED;
+        else if (paradigm == "mdl") cfg.paradigm = chiasm::Paradigm::MDL;
+        else if (paradigm == "flow") cfg.paradigm = chiasm::Paradigm::FLOW;
+        else if (paradigm == "cavity") cfg.paradigm = chiasm::Paradigm::CAVITY;
+        else throw std::invalid_argument("Unknown paradigm: " + paradigm);
+        py::gil_scoped_release release;
+        return chiasm::run_chiasm_call(cfg);
+    }, py::arg("bam_path"), py::arg("ref_path"), py::arg("out_vcf"),
+       py::arg("region") = "", py::arg("sample_name") = "SAMPLE",
+       py::arg("threads") = 4, py::arg("paradigm") = "unified", py::arg("verbose") = false,
+       py::arg("small_only") = false, py::arg("sv_only") = false);
+
+    m.def("run_sv", [](const std::string& bam_path,
+                       const std::string& ref_path,
+                       const std::string& out_vcf,
+                       const std::string& region,
+                       const std::string& sample_name,
+                       int threads,
+                       const std::string& paradigm,
+                       bool verbose) {
+        chiasm::CallConfig cfg;
+        cfg.bam_path = bam_path;
+        cfg.ref_path = ref_path;
+        cfg.out_vcf = out_vcf;
+        cfg.region = region;
+        cfg.sample_name = sample_name;
+        cfg.threads = threads;
+        cfg.verbose = verbose;
+        cfg.sv_only = true;
         if (paradigm == "unified") cfg.paradigm = chiasm::Paradigm::UNIFIED;
         else if (paradigm == "mdl") cfg.paradigm = chiasm::Paradigm::MDL;
         else if (paradigm == "flow") cfg.paradigm = chiasm::Paradigm::FLOW;

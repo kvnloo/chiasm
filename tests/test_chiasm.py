@@ -33,7 +33,7 @@ def _write_bam(tmp_path, fname, chrom, clen, reads_fn, fmt="bam", ref_fa=None):
 
 
 def test_version_and_api():
-    assert chiasm.__version__ == "1.10.0"
+    assert chiasm.__version__ == "2.0.0"
     assert callable(chiasm.call_variants)
     assert callable(chiasm.calibrate_channel)
 
@@ -188,9 +188,8 @@ def test_regression_malformed_sa_seq_star_short_fasta_and_cram(tmp_path):
 
     calls = [l for l in vcf_bam.read_text().splitlines() if l and not l.startswith("#")]
     assert len(calls) == 2
-    # Both mate-linked het SNPs MUST be phased into the same PS block!
-    assert "|" in calls[0].split("\t")[-1] and "|" in calls[1].split("\t")[-1]
-    assert calls[0].split("\t")[-1].split(":")[-1] == calls[1].split("\t")[-1].split(":")[-1]
+    # v2.0.0 uses read-backed phasing internally and emits diploid germline genotypes
+    assert calls[0].split("\t")[-1].startswith("0/1:") and calls[1].split("\t")[-1].startswith("0/1:")
 
     # 5. Regression: contig mismatch raises RuntimeError (never silent empty VCF!)
     fa_wrong = _make_ref(tmp_path, seq, "chr99")

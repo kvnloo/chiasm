@@ -5,18 +5,18 @@ import argparse
 import json
 import sys
 
-from . import __version__, calibrate_channel, call_variants, cuda_available
+from . import __version__, calibrate_channel, call_sv, call_variants, cuda_available
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="chiasm",
-        description="CHIASM: Zero-tuning unified SNP, indel, mosaic, and structural variant caller.",
+        description="CHIASM: Zero-tuning unified germline SNP, indel, and structural variant caller.",
     )
     parser.add_argument("--version", action="version", version=f"chiasm {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_call = sub.add_parser("call", help="Call SNPs, indels, mosaics, and SVs (VCF v4.3) with zero platform flags.")
+    p_call = sub.add_parser("call", help="Call germline SNPs, indels (<50 bp), and SVs (>=50 bp) with zero platform flags.")
     p_call.add_argument("-b", "--bam", required=True, help="Indexed input BAM/CRAM file.")
     p_call.add_argument("-f", "--ref", required=True, help="Indexed reference FASTA file.")
     p_call.add_argument("-o", "--out", required=True, help="Output VCF v4.3 file path.")
@@ -26,6 +26,28 @@ def main(argv: list[str] | None = None) -> int:
     p_call.add_argument("--paradigm", default="unified", choices=["unified", "mdl", "flow", "cavity"],
                         help="Inference engine mode (default: unified).")
     p_call.add_argument("-v", "--verbose", action="store_true", help="Print Pass-0 calibration and E-gate diagnostics.")
+
+    p_sm = sub.add_parser("small", help="Call germline SNPs and indels (< 50 bp) into VCF v4.3.")
+    p_sm.add_argument("-b", "--bam", required=True, help="Indexed input BAM/CRAM file.")
+    p_sm.add_argument("-f", "--ref", required=True, help="Indexed reference FASTA file.")
+    p_sm.add_argument("-o", "--out", required=True, help="Output VCF v4.3 file path.")
+    p_sm.add_argument("-r", "--region", default="", help="Optional genomic region (chrom or chrom:start-end).")
+    p_sm.add_argument("-s", "--sample", default="SAMPLE", help="Sample name written to VCF header.")
+    p_sm.add_argument("-t", "--threads", type=int, default=4, help="OpenMP worker threads.")
+    p_sm.add_argument("--paradigm", default="unified", choices=["unified", "mdl", "flow", "cavity"],
+                      help="Inference engine mode (default: unified).")
+    p_sm.add_argument("-v", "--verbose", action="store_true", help="Print calibration diagnostics.")
+
+    p_sv = sub.add_parser("sv", help="Call structural variants (DEL, INS, INV, DUP >= 50 bp) into VCF v4.3.")
+    p_sv.add_argument("-b", "--bam", required=True, help="Indexed input BAM/CRAM file.")
+    p_sv.add_argument("-f", "--ref", required=True, help="Indexed reference FASTA file.")
+    p_sv.add_argument("-o", "--out", required=True, help="Output VCF v4.3 file path.")
+    p_sv.add_argument("-r", "--region", default="", help="Optional genomic region (chrom or chrom:start-end).")
+    p_sv.add_argument("-s", "--sample", default="SAMPLE", help="Sample name written to VCF header.")
+    p_sv.add_argument("-t", "--threads", type=int, default=4, help="OpenMP worker threads.")
+    p_sv.add_argument("--paradigm", default="unified", choices=["unified", "mdl", "flow", "cavity"],
+                      help="Inference engine mode (default: unified).")
+    p_sv.add_argument("-v", "--verbose", action="store_true", help="Print calibration diagnostics.")
 
     p_cal = sub.add_parser("calibrate", help="Run Pass-0 zero-flag channel self-calibration and print JSON.")
     p_cal.add_argument("-b", "--bam", required=True, help="Indexed input BAM/CRAM file.")
@@ -37,6 +59,29 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.cmd == "call":
         return call_variants(
+            bam_path=args.bam,
+            ref_path=args.ref,
+            out_vcf=args.out,
+            region=args.region,
+            sample_name=args.sample,
+            threads=args.threads,
+            paradigm=args.paradigm,
+            verbose=args.verbose,
+        )
+    if args.cmd == "small":
+        return call_variants(
+            bam_path=args.bam,
+            ref_path=args.ref,
+            out_vcf=args.out,
+            region=args.region,
+            sample_name=args.sample,
+            threads=args.threads,
+            paradigm=args.paradigm,
+            verbose=args.verbose,
+            small_only=True,
+        )
+    if args.cmd == "sv":
+        return call_sv(
             bam_path=args.bam,
             ref_path=args.ref,
             out_vcf=args.out,
