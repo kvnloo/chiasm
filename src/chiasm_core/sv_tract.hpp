@@ -20,7 +20,7 @@ struct Step {
 // another sequencing read. Use one published coordinate convention for all
 // technologies: minimap2 asm5 substitution and two-piece affine gap scores
 // (-A1 -B19 -O39,81 -E3,1). These scores decide *representation*, not
-// support. No seeding, pruning, band limit or score cutoff is used here.
+// support. Skip only paths proven unable to tie the best score.
 struct Convention {
     static constexpr int hit=1, miss=-19;
     static constexpr int a=39, b=81, u=3, v=1;
@@ -91,7 +91,7 @@ class Alignment : private Convention {
             if constexpr(Trace) {
                 const Byte vert=1+(f==del), horiz=3+(h==ins);
                 const Byte state=diag==best?0:(swap?del>ins:del>=ins)?vert:horiz;
-                trace[j]=state | ((ce>=-a)<<3) | ((cf>=-b)<<4) | ((cg>=-a)<<5) | ((ch>=-b)<<6);
+                trace[j-lo]=state | ((ce>=-a)<<3) | ((cf>=-b)<<4) | ((cg>=-a)<<5) | ((ch>=-b)<<6);
             }
         }
     }
@@ -113,7 +113,7 @@ public:
             transposed(ref.size()<copy.size()), reversed(transposed?copy:ref), other(transposed?ref:copy) {
         std::reverse(reversed.begin(),reversed.end());
     }
-    std::vector<Step> trace(int offset) const {
+    std::vector<Step> scan(int offset,int margin) const {
         std::vector<Step> out;
         if(!m){ if(n)out.push_back({offset,offset,transposed?n:-n});return out; }
         const auto pass=kernel<false>(), capture=kernel<true>();
@@ -124,21 +124,47 @@ public:
         // handled directly. Large square problems use O(n sqrt(n)) bytes.
         const int stride=std::min(end-1,std::max(64,int(std::ceil(std::sqrt(6.*end)))));
         const size_t columns=m+1;
-        std::vector<Row> checkpoints;
+        auto left=[&](int d){return std::max({1,d-n,(d-(n-m)-margin+1)/2});};
+        auto right=[&](int d){return std::min({m,d-1,int((std::int64_t(d)+margin)/2)});};
         Row cur=frontier(columns), next=frontier(columns);
         boundary(cur,1);
         auto fill=[&](int d, Kernel step, Byte* tr) {
-            const int lo=std::max(1,d-n), hi=std::min(m,d-1);
+            // Difference i-j is fixed by the sum d and column j. At
+            // the diagonal edges an excluded predecessor would first
+            // open a gap from the diagonal and then a second one back.
+            // This is strictly worse than even the lowest substitution;
+            // its continuing gap is also dominated by reopening here.
+            const int lo=left(d),hi=right(d);
+            if(d-2*lo==n-m+margin) {
+                cur[0][lo-1]=-first;cur[4][lo-1]=-first;cur[5][lo-1]=-second;
+            }
+            if(d-2*hi==-margin) {
+                cur[1][hi]=-first;cur[2][hi]=-first;cur[3][hi]=-second;
+            }
             boundary(next,d);
             step(cur,next,reversed.data()+(n-d+lo),other.data(),lo,hi,transposed,tr);
             cur.swap(next);
         };
         const int last=(end-2)/stride;
+        // A difference frontier needs its predecessor column too. Save
+        // only those columns which a later fill can actually read.
+        const size_t pitch=std::min<size_t>(columns,2+(n-m)/2+margin);
+        const size_t plane=pitch*cur.size();
+        std::vector<I> checkpoints(last*plane);
+        auto checkpoint=[&](int d,bool save) {
+            const int start=left(d)-1,len=right(d)-start+1;
+            auto* p=checkpoints.data()+size_t((d-2)/stride)*plane;
+            for(auto& row:cur) {
+                auto* q=row.data()+start;
+                if(save)std::copy_n(q,len,p);else std::copy_n(p,len,q);
+                p+=pitch;
+            }
+        };
         for(int d=2;d<2+last*stride;++d) {
-            if((d-2)%stride==0) checkpoints.push_back(cur);
+            if((d-2)%stride==0) checkpoint(d,true);
             fill(d,pass,nullptr);
         }
-        std::vector<Byte> records(columns*stride);
+        std::vector<Byte> records(pitch*stride);
         int i=n,j=m,state=0;
         auto gap_step=[&](bool vertical) {
             if(vertical)--i;else --j;
@@ -156,10 +182,10 @@ public:
         };
         for(int chunk=last;chunk>=0 && i && j;--chunk){
             const int first=2+chunk*stride;
-            if(chunk!=last) cur=std::move(checkpoints[chunk]);
-            for(int d=first; d<=i+j;++d)fill(d,capture,records.data()+(d-first)*columns);
+            if(chunk!=last) checkpoint(first,false);
+            for(int d=first; d<=i+j;++d)fill(d,capture,records.data()+(d-first)*pitch);
             while(i&&j&&i+j>=first) {
-                const Byte choice=records[(i+j-first)*columns+j];
+                const Byte choice=records[(i+j-first)*pitch+(j-left(i+j))];
                 if(!state || !(choice & (1<<(state+2)))) state=choice&7;
                 if(!state){--i;--j;}else gap_step(state<=2);
             }
@@ -168,6 +194,68 @@ public:
         while(j)gap_step(false);
         std::reverse(out.begin(),out.end());
         return out;
+    }
+    // The net length imbalance is delta. A path with horizontal length
+    // x has vertical length delta+x, at most m-x matches, and cannot
+    // pay less than one gap opening in each direction. Its offset never
+    // leaves [-x,delta+x]. Never exclude an offset that can even tie.
+    std::vector<Step> trace(int offset) const {
+        if(!m)return scan(offset,0);
+        const int delta=n-m;
+        auto bound=[&](int x){return std::int64_t(m-x)*hit+gap(delta+x)+gap(x);};
+        auto paired=[&](int i,int j) {
+            const auto a=reversed[n-1-i],b=other[j];
+            return a=='N'||b=='N'?0:a==b?hit:miss;
+        };
+        // Score every placement of a single gap with a sliding sum.
+        // If all multi-gap paths are worse, tracing pairs first from
+        // the right picks the earliest maximizing cut on a tie.
+        std::int64_t tail=gap(delta);
+        for(int j=0;j<m;++j) tail+=paired(j+delta,j);
+        auto best=tail;
+        int cut=0;
+        if(delta)for(int j=0;j<m;++j) {
+            tail+=paired(j,j)-paired(j+delta,j);
+            if(tail>best) {best=tail;cut=j+1;}
+        }
+        if(best>bound(1)) {
+            if(!delta)return {};
+            // Gap cost is concave: splitting off one letter is the
+            // cheapest possible way to use two or more gaps of one sign.
+            if(delta==1 || best>std::int64_t(m)*hit+gap(1)+gap(delta-1))
+                return {{offset+cut,offset+cut,transposed?delta:-delta}};
+            return scan(offset,0);
+        }
+        auto width=[&](std::int64_t score) {
+            int lo=0,hi=m;
+            while(lo<hi) {
+                const int mid=lo+(hi-lo+1)/2;
+                if(bound(mid)>=score)lo=mid;else hi=mid-1;
+            }
+            return lo;
+        };
+        // The first strip is one checkpoint wide. Its actual path
+        // bounds the width of a second solve when a second is needed.
+        const auto margin=width(best);
+        const int strip=int(std::ceil(std::sqrt(6.*(n+m))));
+        if(strip>=margin)return scan(offset,margin);
+        auto path=scan(offset,strip);
+        std::int64_t score=0;
+        int ai=0,aj=0;
+        auto match=[&](int stop) {
+            while(ai<stop) {score+=paired(ai,aj);++ai;++aj;}
+        };
+        for(auto [a,b,d]:path) {
+            if(transposed){std::swap(a,b);d=-d;}
+            match(a-offset);
+            if(aj!=b-offset)throw std::logic_error("Invalid assembly alignment");
+            score+=gap(std::abs(d));
+            ai+=std::max(-d,0);aj+=std::max(d,0);
+        }
+        match(n);
+        if(aj!=m)throw std::logic_error("Incomplete assembly alignment");
+        if(bound(strip+1)<score)return path;
+        return scan(offset,width(score));
     }
 };
 

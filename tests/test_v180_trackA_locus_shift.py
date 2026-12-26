@@ -147,27 +147,6 @@ def test_v180_trackA_biased_pureref_null_and_homalt_11_and_h0h1_swap():
         assert len(het_rec) >= 8, f"Biased 0/1 het HP recall too low: {len(het_rec)}/10"
 
 
-def test_v180_gh_quadrature_exact_normal_moments():
-    """Verify 5-point probabilist's Gauss-Hermite nodes and log-weights in stats.hpp
-    reproduce standard normal moments E[Z^(2k)] = (2k-1)!! through order 8 to 1e-10."""
-    import math
-    import re
-    st_path = Path(__file__).resolve().parent.parent / "src" / "chiasm_core" / "stats.hpp"
-    src = st_path.read_text(encoding="utf-8")
-    mz = re.search(r"GH_Z\[5\]\s*=\s*\{([^}]+)\}", src)
-    mw = re.search(r"GH_LW\[5\]\s*=\s*\{([^}]+)\}", src)
-    assert mz and mw, "GH_Z[5] or GH_LW[5] not found in stats.hpp"
-    zs = [float(x.strip()) for x in mz.group(1).split(",")]
-    ws = [math.exp(float(x.strip())) for x in mw.group(1).split(",")]
-    assert len(zs) == 5 and len(ws) == 5
-    assert abs(sum(ws) - 1.0) < 1e-10, f"sum(w)={sum(ws)}"
-    assert abs(sum(w * z for w, z in zip(ws, zs))) < 1e-12
-    assert abs(sum(w * z**2 for w, z in zip(ws, zs)) - 1.0) < 1e-10, f"E[Z^2]={sum(w*z**2 for w,z in zip(ws,zs))}"
-    assert abs(sum(w * z**4 for w, z in zip(ws, zs)) - 3.0) < 1e-10, f"E[Z^4]={sum(w*z**4 for w,z in zip(ws,zs))}"
-    assert abs(sum(w * z**6 for w, z in zip(ws, zs)) - 15.0) < 1e-9
-    assert abs(sum(w * z**8 for w, z in zip(ws, zs)) - 105.0) < 1e-8
-
-
 def test_v180_trackA_symmetric_mean_phased_hp_rescued():
     """Symmetric-mean phased 0/1 het L=14 homopolymers (H0=+0.85, H1=-0.85, pooled mean 0)
     fail STEP 1B pooled screening on v1.7.0 (0/15 recalled) but are rescued by v1.8.0

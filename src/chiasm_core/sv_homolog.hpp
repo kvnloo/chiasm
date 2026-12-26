@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <functional>
 #include <utility>
 #include <vector>
@@ -66,53 +67,81 @@ public:
             while(last<n) minus.emplace_back(last++,mid);
             overlap(plus); overlap(minus);
         };
-        // Store occurrences in one array indexed by hash bucket. A bucket
-        // containing multiple words is sorted by the literal word and row,
-        // so even an adversarial collision cannot add an intersection.
-        // Reverse insertion preserves row order in every unmixed bucket.
-        auto post=[&]<class Offset>() {
-            struct Token { Offset row, pos, next; };
+        // Each coordinate is one literal word. A chart with at most
+        // 21 letters from the seven-symbol padded alphabet fits in one
+        // 64-bit key. For a wider chart or other alphabet use literal
+        // views. In either case collisions only affect lookup time.
+        static constexpr auto codes=[] {
+            std::array<std::uint8_t,256> a{};
+            std::uint8_t i=0;
+            for(unsigned char b:std::string_view("ACGTN^$")) a[b]=++i;
+            return a;
+        }();
+        bool compact=k<=std::numeric_limits<Index>::digits/3;
+        if(compact) for(const auto& t:s) for(unsigned char b:t) compact&=bool(codes[b]);
+        auto build=[&]<class Offset,class Key>() {
             constexpr Offset nil=std::numeric_limits<Offset>::max();
-            const size_t size=std::max<size_t>(1,std::bit_floor(positions));
-            std::vector<Offset> head(size,nil);
-            std::vector<Token> words;
-            words.reserve(positions);
+            struct Column {Key key; Offset next,last;};
+            struct Value {Offset row,next,count;};
+            // One value per non-zero coordinate per row, not one entry
+            // per base. Reverse insertion puts each list in row order.
+            const auto bits=std::bit_width(positions|size_t(1))-1;
+            std::vector<Offset> head(size_t(1)<<bits,nil);
+            std::vector<Value> data;data.reserve(positions);
+            std::vector<Column> columns;columns.reserve(positions);
+            auto push=[&](size_t i,Key key,size_t h) {
+                auto* slot=&head[h];
+                for(;*slot!=nil;slot=&columns[*slot].next) if(columns[*slot].key==key)break;
+                if(*slot==nil){*slot=Offset(columns.size());columns.push_back({key,nil,nil});}
+                auto& last=columns[*slot].last;
+                if(last!=nil && data[last].row==i) {++data[last].count;return;}
+                data.push_back({Offset(i),last,1});last=Offset(data.size()-1);
+            };
             for(size_t i=n;i-->0;) {
-                std::string_view text=padded[i];
-                for(size_t p=0;p+k<=text.size();++p){
-                    auto& h=head[std::hash<std::string_view>{}(text.substr(p,k))&(size-1)];
-                    words.push_back({Offset(i),Offset(p),h});h=Offset(words.size()-1);
+                const std::string_view t=padded[i];
+                if constexpr(std::is_same_v<Key,Index>) {
+                    const Index mask=(Index(1)<<(3*k))-1;
+                    Index x=0;
+                    for(size_t j=0;j<t.size();++j) {
+                        x=((x<<3)|codes[static_cast<unsigned char>(t[j])])&mask;
+                        if(j+1>=k) {
+                            // Fibonacci hashing distributes consecutive labels
+                            // across buckets; the complete key is still checked.
+                            auto h=bits?(x*0x9e3779b97f4a7c15ULL)>>(64-bits):0;
+                            push(i,x,h);
+                        }
+                    }
+                } else for(size_t j=0;j+k<=t.size();++j) {
+                    auto key=t.substr(j,k);push(i,key,std::hash<Key>{}(key)&(head.size()-1));
                 }
             }
-            auto view=[&](Token t){return std::string_view(padded[t.row].data()+t.pos,k);};
-            std::vector<Token> bucket;
-            std::vector<Entry> entries;
-            for(Offset h:head) {
-                if(h==nil)continue;
-                if(words[h].next==nil){++norm[words[h].row];continue;}
-                bucket.clear();
-                bool collision=false;
-                auto first=view(words[h]);
-                for(auto x=h;x!=nil;x=words[x].next) {
-                    bucket.push_back(words[x]);
-                    collision|=view(words[x])!=first;
+            std::vector<Entry> entries;entries.reserve(n);
+            for(auto& c:columns) {
+                auto& a=data[c.last];
+                if(a.next==nil){norm[a.row]+=a.count;continue;}
+                entries.clear();size_t single=0;
+                for(Offset p=c.last;p!=nil;p=data[p].next) {
+                    const auto& v=data[p];
+                    entries.emplace_back(v.row,v.count);single+=v.count==1;
                 }
-                if(collision)std::sort(bucket.begin(),bucket.end(),[&](auto a,auto b){
-                    int d=view(a).compare(view(b));return d==0?a.row<b.row:d<0;
-                });
-                for(size_t i=0;i<bucket.size();) {
-                    auto key=view(bucket[i]);
-                    entries.clear();
-                    do {
-                        auto row=bucket[i].row;
-                        if(entries.empty()||entries.back().first!=row)entries.emplace_back(row,0);
-                        ++entries.back().second;++i;
-                    }while(i<bucket.size() && (!collision || key==view(bucket[i])));
-                    count(entries);
+                if(single<=n/2) {count(entries);continue;}
+                // A majority of ones certifies the median without selection.
+                if(single==n)continue;
+                plus.clear();minus.clear();size_t last=0;
+                for(auto [i,x]:entries) {
+                    while(last<i)minus.emplace_back(last++,1);
+                    last=i+1;
+                    if(x>1)plus.emplace_back(i,x-1);
                 }
+                while(last<n)minus.emplace_back(last++,1);
+                overlap(plus);overlap(minus);
             }
         };
-        if(positions<std::numeric_limits<std::uint32_t>::max()) post.template operator()<std::uint32_t>();
+        auto post=[&]<class Offset>() {
+            if(compact)build.template operator()<Offset,Index>();
+            else build.template operator()<Offset,std::string_view>();
+        };
+        if(std::max(positions,n)<std::numeric_limits<std::uint32_t>::max())post.template operator()<std::uint32_t>();
         else post.template operator()<size_t>();
 
         for(size_t i=0;i<n;++i) for(size_t j=0;j<i;++j)

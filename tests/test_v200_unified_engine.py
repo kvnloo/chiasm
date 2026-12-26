@@ -1994,3 +1994,404 @@ def test_v200_haploid_genome_and_chrx_majority_panel_sv_depth(tmp_path: pathlib.
     assert any(sorted(gt) == [0, 1] for gt in c1_svs), f"chrX-majority panel missed diploid het SV on chr1: {c1_svs}"
     assert len(cx_svs) >= 1, f"chrX-majority panel missed SV on chrX: {cx_svs}"
 
+
+
+def test_v210_shallow_40pct_par1_unbiased_cn_and_standalone_sv_parity(tmp_path: pathlib.Path):
+    """Unbiased covered-base weighting in CopyNumber::typical + single-CN standalone `chiasm sv`:
+    (1) On a shallow 10x male genome whose chrX is 40% diploid PAR1 (400 kb @ 10x) + 60% haploid
+        non-PAR (600 kb @ 5x), `CopyNumber::typical` must NOT be biased upward by `both(d)` to 10x:
+        non-PAR chrX must call haploid `1` (0 diploid `1/1`) while PAR1 calls diploid `0/1` & `1/1`.
+    (2) Standalone `chiasm sv` (sv_only=True) uses the exact same `hap::CopyNumber` estimator as
+        `chiasm call` and calls the PAR1 het 120-bp DEL diploid `0/1` and non-PAR 120-bp DEL haploid `1`."""
+    alt_m = {"A": "G", "C": "T", "G": "A", "T": "C"}
+    rng = random.Random(21040)
+    contigs = [("chr1", 600_000), ("chr2", 600_000), ("chr3", 600_000), ("chrX", 1_000_000)]
+    refs = {c: "".join(rng.choices("ACGT", k=ln)) for c, ln in contigs}
+    fa = tmp_path / "shallow_par1.fa"
+    with open(fa, "w") as fh:
+        for c, _ in contigs:
+            fh.write(f">{c}\n{refs[c]}\n")
+    pysam.faidx(str(fa))
+
+    raw = []
+    rlen = 8_000
+    def add_lr(tid: int, pos: int, seq: str, cigar, name: str, rev: bool):
+        a = pysam.AlignedSegment()
+        a.query_name = name
+        a.query_sequence = seq
+        a.flag = 16 if rev else 0
+        a.reference_id = tid
+        a.reference_start = pos
+        a.mapping_quality = 60
+        a.cigar = cigar
+        a.query_qualities = pysam.qualitystring_to_array("I" * len(seq))
+        raw.append(a)
+
+    # 3 diploid autosomes at 10x
+    for tid in range(3):
+        c, ln = contigs[tid]
+        r0 = refs[c]
+        h0, h1 = list(r0), list(r0)
+        for p in range(1200, ln - 1200, 1200):
+            if (p // 1200) % 3 == 0:
+                b = alt_m[r0[p]]; h0[p] = b; h1[p] = b
+            else:
+                h1[p] = alt_m[r0[p]]
+        h0s, h1s = "".join(h0), "".join(h1)
+        for i in range((10 * ln) // rlen):
+            st = rng.randint(0, ln - rlen - 1)
+            add_lr(tid, st, (h0s if (i & 1) == 0 else h1s)[st:st + rlen], [(0, rlen)], f"a{tid}_{i}", bool(i & 2))
+
+    # chrX: 400 kb PAR1 (10x diploid + het 120-bp DEL @ 150_000) + 600 kb non-PAR (5x haploid + 120-bp DEL @ 700_000)
+    rx = refs["chrX"]
+    l_par = 400_000
+    par_del, nonpar_del, dlen = 150_000, 700_000, 120
+    xh0, xh1 = list(rx), list(rx)
+    for p in range(1200, l_par - 1200, 1200):
+        if abs(p - par_del) <= 300: continue
+        if (p // 1200) % 3 == 0:
+            b = alt_m[rx[p]]; xh0[p] = b; xh1[p] = b
+        else:
+            xh1[p] = alt_m[rx[p]]
+    for p in range(l_par + 1200, 1_000_000 - 1200, 1200):
+        if abs(p - nonpar_del) <= 300: continue
+        xh0[p] = alt_m[rx[p]]
+    xh0s, xh1s = "".join(xh0), "".join(xh1)
+
+    for i in range((10 * l_par) // rlen):
+        st = rng.randint(0, l_par - rlen - 1)
+        if (i & 1) == 0:
+            add_lr(3, st, xh0s[st:st + rlen], [(0, rlen)], f"xp0_{i}", bool(i & 2))
+        else:
+            if st + 400 < par_del and par_del + dlen + 400 < st + rlen:
+                ln_l = par_del - st
+                ln_r = rlen - ln_l
+                seq = xh1s[st:par_del] + xh1s[par_del + dlen:par_del + dlen + ln_r]
+                add_lr(3, st, seq, [(0, ln_l), (2, dlen), (0, ln_r)], f"xp1_{i}", bool(i & 2))
+            else:
+                add_lr(3, st, xh1s[st:st + rlen], [(0, rlen)], f"xp1_{i}", bool(i & 2))
+    # Guarantee clean SV read coverage at both DEL breakpoints at ~10x/5x
+    for k in range(6):
+        st = par_del - 2000 + k * 250
+        ln_l = par_del - st; ln_r = rlen - ln_l
+        add_lr(3, st, xh1s[st:par_del] + xh1s[par_del + dlen:par_del + dlen + ln_r], [(0, ln_l), (2, dlen), (0, ln_r)], f"xpsv1_{k}", bool(k & 1))
+        add_lr(3, st, xh0s[st:st + rlen], [(0, rlen)], f"xpsv0_{k}", bool(k & 1))
+    for i in range((5 * 600_000) // rlen):
+        st = rng.randint(l_par, 1_000_000 - rlen - 1)
+        if st + 400 < nonpar_del and nonpar_del + dlen + 400 < st + rlen:
+            ln_l = nonpar_del - st; ln_r = rlen - ln_l
+            seq = xh0s[st:nonpar_del] + xh0s[nonpar_del + dlen:nonpar_del + dlen + ln_r]
+            add_lr(3, st, seq, [(0, ln_l), (2, dlen), (0, ln_r)], f"xn_{i}", bool(i & 2))
+        else:
+            add_lr(3, st, xh0s[st:st + rlen], [(0, rlen)], f"xn_{i}", bool(i & 2))
+    for k in range(6):
+        st = nonpar_del - 2000 + k * 250
+        ln_l = nonpar_del - st; ln_r = rlen - ln_l
+        add_lr(3, st, xh0s[st:nonpar_del] + xh0s[nonpar_del + dlen:nonpar_del + dlen + ln_r], [(0, ln_l), (2, dlen), (0, ln_r)], f"xnsv_{k}", bool(k & 1))
+
+    raw.sort(key=lambda a: (a.reference_id, a.reference_start))
+    bam = tmp_path / "shallow_par1.bam"
+    hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": c, "LN": ln} for c, ln in contigs]}
+    with pysam.AlignmentFile(str(bam), "wb", header=hdr) as bf:
+        for a in raw:
+            bf.write(a)
+    pysam.index(str(bam))
+
+    out_call = tmp_path / "call.vcf"
+    assert chiasm.call_variants(str(bam), str(fa), str(out_call), threads=4) == 0
+    par_sm_dip, nonpar_sm_hap, nonpar_sm_dip = 0, 0, 0
+    call_par_sv, call_nonpar_sv = [], []
+    with pysam.VariantFile(str(out_call)) as vf:
+        for rec in vf:
+            if rec.chrom != "chrX" or "PASS" not in rec.filter.keys():
+                continue
+            gt = rec.samples[0]["GT"]
+            is_sv = ("SVTYPE" in rec.info)
+            pos0 = rec.pos - 1
+            if pos0 < l_par:
+                if is_sv and abs(pos0 - (par_del - 1)) <= 20: call_par_sv.append(gt)
+                elif not is_sv and len(gt) == 2: par_sm_dip += 1
+            else:
+                if is_sv and abs(pos0 - (nonpar_del - 1)) <= 20: call_nonpar_sv.append(gt)
+                elif not is_sv:
+                    if len(gt) == 1: nonpar_sm_hap += 1
+                    else: nonpar_sm_dip += 1
+    assert par_sm_dip >= 150, f"Expected diploid PAR1 small calls, got {par_sm_dip}"
+    assert nonpar_sm_hap >= 250 and nonpar_sm_dip == 0, f"Shallow 40% PAR1 non-PAR chrX leaked diploid calls: hap={nonpar_sm_hap}, dip={nonpar_sm_dip}"
+    assert any(sorted(gt) == [0, 1] for gt in call_par_sv), f"Expected diploid het PAR1 SV in call, got {call_par_sv}"
+    assert (1,) in call_nonpar_sv, f"Expected haploid (1,) non-PAR SV in call, got {call_nonpar_sv}"
+
+    # Now verify standalone `chiasm sv` (sv_only=True) produces the exact same PAR1 diploid + non-PAR haploid SVs!
+    out_sv = tmp_path / "sv_only.vcf"
+    assert chiasm.call_variants(str(bam), str(fa), str(out_sv), threads=4, sv_only=True) == 0
+    sv_par, sv_nonpar = [], []
+    with pysam.VariantFile(str(out_sv)) as vf:
+        for rec in vf:
+            if rec.chrom != "chrX" or "PASS" not in rec.filter.keys() or "SVTYPE" not in rec.info:
+                continue
+            gt = rec.samples[0]["GT"]
+            pos0 = rec.pos - 1
+            if abs(pos0 - (par_del - 1)) <= 20: sv_par.append(gt)
+            elif abs(pos0 - (nonpar_del - 1)) <= 20: sv_nonpar.append(gt)
+    assert any(sorted(gt) == [0, 1] for gt in sv_par), f"Standalone chiasm sv failed PAR1 diploid SV: {sv_par}"
+    assert (1,) in sv_nonpar, f"Standalone chiasm sv failed non-PAR haploid SV: {sv_nonpar}"
+
+
+def test_v210_par_boundary_inside_200kb_chunk_data_driven(tmp_path: pathlib.Path):
+    """Data-driven copy-number boundary placement (not snapped to the 200-kb chunk grid):
+    Put the PAR1/non-PAR boundary at 300,000 — dead center inside chunk [200_000, 400_000).
+    Inside that SAME 200-kb chunk:
+      - [200_000, 300_000) carries diploid 24x coverage, het SNPs, and a het 120-bp DEL @ 250_000
+      - [300_000, 400_000) carries haploid 12x coverage, hemizygous SNPs, and a hemizygous 120-bp DEL @ 350_000
+    Both `chiasm call` and standalone `chiasm sv` must place the boundary near 300,000 (~1 kb),
+    calling [200k..295k) diploid (0/1 & 1/1) AND [305k..400k) haploid (1) for BOTH small variants and SVs."""
+    alt_m = {"A": "G", "C": "T", "G": "A", "T": "C"}
+    rng = random.Random(21300)
+    contigs = [("chr1", 400_000), ("chr2", 400_000), ("chr3", 400_000), ("chrX", 1_200_000)]
+    refs = {c: "".join(rng.choices("ACGT", k=ln)) for c, ln in contigs}
+    fa = tmp_path / "mid_par.fa"
+    with open(fa, "w") as fh:
+        for c, _ in contigs:
+            fh.write(f">{c}\n{refs[c]}\n")
+    pysam.faidx(str(fa))
+
+    raw = []
+    rlen = 4_000
+    def add_lr(tid: int, pos: int, seq: str, cigar, name: str, rev: bool):
+        a = pysam.AlignedSegment()
+        a.query_name = name; a.query_sequence = seq
+        a.flag = 16 if rev else 0; a.reference_id = tid; a.reference_start = pos
+        a.mapping_quality = 60; a.cigar = cigar
+        a.query_qualities = pysam.qualitystring_to_array("I" * len(seq))
+        raw.append(a)
+
+    # 3 diploid autosomes at 24x
+    for tid in range(3):
+        c, ln = contigs[tid]; r0 = refs[c]
+        h1 = list(r0)
+        for p in range(1500, ln - 1500, 2000): h1[p] = alt_m[r0[p]]
+        h1s = "".join(h1)
+        for p in range(0, ln - rlen, 333):
+            add_lr(tid, p, r0[p:p + rlen], [(0, rlen)], f"a{tid}0_{p}", bool(p & 1))
+            add_lr(tid, p, h1s[p:p + rlen], [(0, rlen)], f"a{tid}1_{p}", bool(p & 1))
+
+    # chrX: PAR1 = [0, 300_000) @ 24x diploid; non-PAR = [300_000, 1_200_000) @ 12x haploid
+    rx = refs["chrX"]; boundary = 300_000
+    par_del, nonpar_del, dlen = 250_000, 350_000, 120
+    xh0, xh1 = list(rx), list(rx)
+    for p in range(2000, boundary - 1500, 2000):
+        if abs(p - par_del) > 250: xh1[p] = alt_m[rx[p]]
+    for p in range(boundary + 1500, 1_200_000 - 2000, 2000):
+        if abs(p - nonpar_del) > 250: xh0[p] = alt_m[rx[p]]
+    xh0s, xh1s = "".join(xh0), "".join(xh1)
+
+    for p in range(0, boundary - rlen, 333):
+        add_lr(3, p, xh0s[p:p + rlen], [(0, rlen)], f"xp0_{p}", bool(p & 1))
+        if p + 400 < par_del and par_del + dlen + 400 < p + rlen:
+            ll = par_del - p; lr_ = rlen - ll
+            add_lr(3, p, xh1s[p:par_del] + xh1s[par_del + dlen:par_del + dlen + lr_], [(0, ll), (2, dlen), (0, lr_)], f"xp1_{p}", bool(p & 1))
+        elif p + rlen <= par_del or p >= par_del + dlen:
+            add_lr(3, p, xh1s[p:p + rlen], [(0, rlen)], f"xp1_{p}", bool(p & 1))
+    for p in range(boundary, 1_200_000 - rlen, 333):
+        if p + 400 < nonpar_del and nonpar_del + dlen + 400 < p + rlen:
+            ll = nonpar_del - p; lr_ = rlen - ll
+            add_lr(3, p, xh0s[p:nonpar_del] + xh0s[nonpar_del + dlen:nonpar_del + dlen + lr_], [(0, ll), (2, dlen), (0, lr_)], f"xn_{p}", bool(p & 1))
+        elif p + rlen <= nonpar_del or p >= nonpar_del + dlen:
+            add_lr(3, p, xh0s[p:p + rlen], [(0, rlen)], f"xn_{p}", bool(p & 1))
+
+    raw.sort(key=lambda a: (a.reference_id, a.reference_start))
+    bam = tmp_path / "mid_par.bam"
+    hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": c, "LN": ln} for c, ln in contigs]}
+    with pysam.AlignmentFile(str(bam), "wb", header=hdr) as bf:
+        for a in raw: bf.write(a)
+    pysam.index(str(bam))
+
+    out_call = tmp_path / "call.vcf"
+    assert chiasm.call_variants(str(bam), str(fa), str(out_call), threads=4) == 0
+    left_sm_dip, left_sm_hap, right_sm_dip, right_sm_hap = 0, 0, 0, 0
+    left_sv, right_sv = [], []
+    with pysam.VariantFile(str(out_call)) as vf:
+        for rec in vf:
+            if rec.chrom != "chrX" or "PASS" not in rec.filter.keys(): continue
+            gt = rec.samples[0]["GT"]; pos0 = rec.pos - 1; is_sv = ("SVTYPE" in rec.info)
+            if 200_000 <= pos0 < 295_000:
+                if is_sv and abs(pos0 - (par_del - 1)) <= 20: left_sv.append(gt)
+                elif not is_sv:
+                    if len(gt) == 2: left_sm_dip += 1
+                    else: left_sm_hap += 1
+            elif 305_000 <= pos0 < 400_000:
+                if is_sv and abs(pos0 - (nonpar_del - 1)) <= 20: right_sv.append(gt)
+                elif not is_sv:
+                    if len(gt) == 2: right_sm_dip += 1
+                    else: right_sm_hap += 1
+    assert left_sm_dip >= 40 and left_sm_hap == 0, f"Left half of boundary chunk [200k..295k) wrong: dip={left_sm_dip}, hap={left_sm_hap}"
+    assert right_sm_hap >= 40 and right_sm_dip == 0, f"Right half of boundary chunk [305k..400k) wrong: hap={right_sm_hap}, dip={right_sm_dip}"
+    assert any(sorted(gt) == [0, 1] for gt in left_sv), f"Expected diploid het SV @ 250k, got {left_sv}"
+    assert (1,) in right_sv, f"Expected haploid (1,) SV @ 350k, got {right_sv}"
+
+    out_sv = tmp_path / "sv_only.vcf"
+    assert chiasm.call_variants(str(bam), str(fa), str(out_sv), threads=4, sv_only=True) == 0
+    sv_l, sv_r = [], []
+    with pysam.VariantFile(str(out_sv)) as vf:
+        for rec in vf:
+            if rec.chrom != "chrX" or "PASS" not in rec.filter.keys() or "SVTYPE" not in rec.info: continue
+            gt = rec.samples[0]["GT"]; pos0 = rec.pos - 1
+            if abs(pos0 - (par_del - 1)) <= 20: sv_l.append(gt)
+            elif abs(pos0 - (nonpar_del - 1)) <= 20: sv_r.append(gt)
+    assert any(sorted(gt) == [0, 1] for gt in sv_l), f"Standalone sv failed diploid SV @ 250k: {sv_l}"
+    assert (1,) in sv_r, f"Standalone sv failed haploid SV @ 350k: {sv_r}"
+
+
+def test_v210_base_errors_no_four_thirds_inflation(tmp_path: pathlib.Path):
+    """Direct regression test for Engine::base_errors() (src/chiasm_core/hap/hapchunk.hpp):
+    with neutral 5-mer context multiplier md.cx5 == 1.0, interior aligned bases must receive
+    the exact same quantized error level as edge bases and err_level(md.eq[q]) — zero 4/3x
+    (33.35%) double-division inflation."""
+    import os
+    import shutil
+    import subprocess
+
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    inc_core = repo_root / "src" / "chiasm_core"
+    if not (inc_core / "hap" / "hapchunk.hpp").exists():
+        pytest.skip("source tree headers not present alongside installed wheel")
+    cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
+    if not cxx:
+        pytest.skip("no C++20 compiler available")
+
+    probe_cpp = tmp_path / "probe_base_errors.cpp"
+    probe_cpp.write_text(
+        '#include <cmath>\n'
+        '#include <cstdio>\n'
+        '#include <vector>\n'
+        '#include "hap/hapchunk.hpp"\n'
+        'int main() {\n'
+        '    hap::Model md;\n'
+        '    for (int q = 0; q < 94; ++q) md.eq[q] = 0.001;\n'
+        '    md.cx5.assign(1024 * 4, 1.0f);\n'
+        '    hap::GPrior gp;\n'
+        '    hap::Engine E(md, gp);\n'
+        '    hap::ChunkData C;\n'
+        '    C.wb = 0; C.we = 20;\n'
+        '    C.rb.assign(20, 0);\n'
+        '    for (int i = 0; i < 20; ++i) C.rb[i] = (uint8_t)(i % 4);\n'
+        '    std::vector<uint8_t> s_buf = C.rb, q_buf(20, 30), z_buf(20, 0);\n'
+        '    hap::Blk blk{0, 0, 20};\n'
+        '    hap::Rd r;\n'
+        '    r.pos = 0; r.end = 20; r.rev = false;\n'
+        '    r.s = {s_buf.data(), 20};\n'
+        '    r.q = {q_buf.data(), 20};\n'
+        '    r.z = {z_buf.data(), 20};\n'
+        '    r.m = {&blk, 1};\n'
+        '    C.rd.push_back(r);\n'
+        '    E.base_errors(C);\n'
+        '    const uint8_t exp_z = hap::err_level(0.001);\n'
+        '    const uint8_t edge_z = C.rd[0].z[0];\n'
+        '    const uint8_t mid_z = C.rd[0].z[10];\n'
+        '    const double ratio = hap::err_table()[mid_z] / hap::err_table()[edge_z];\n'
+        '    std::printf("exp=%u edge=%u mid=%u ratio=%.6f\\n", exp_z, edge_z, mid_z, ratio);\n'
+        '    return (edge_z == exp_z && mid_z == exp_z && std::abs(ratio - 1.0) < 1e-6) ? 0 : 1;\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    exe = tmp_path / "probe_base_errors"
+    cmd = [cxx, "-std=c++20", "-O2", f"-I{inc_core}"]
+    hts_inc = os.environ.get("CHIASM_HTSLIB_DIR")
+    if hts_inc:
+        cmd.append(f"-I{hts_inc}/include")
+    cmd += [str(probe_cpp), "-o", str(exe)]
+    r_c = subprocess.run(cmd, capture_output=True, text=True)
+    if r_c.returncode != 0 and "htslib" in r_c.stderr:
+        pytest.skip("htslib headers unavailable for direct header probe")
+    assert r_c.returncode == 0, f"probe compile failed:\n{r_c.stderr}"
+    r_run = subprocess.run([str(exe)], capture_output=True, text=True)
+    assert r_run.returncode == 0, f"Engine::base_errors() 4/3x inflation bug detected: {r_run.stdout} {r_run.stderr}"
+
+
+def test_v210_par1_boundary_region_slice_invariance(tmp_path: pathlib.Path):
+    """Whole-vs-region invariance across a mid-200kb-chunk PAR1 boundary:
+    calling a single boundary chunk (`-r chrX:200001-400000`, where true PAR1 ends at
+    300,000) must produce 0 genotype diffs on [200k, 400k) compared to calling the wide
+    region (`-r chrX:1-1200000`)."""
+    def _rand_seq(length: int, seed: int) -> str:
+        r0 = random.Random(seed)
+        return "".join(r0.choices("ACGT", k=length))
+
+    def _alt_base(b: str) -> str:
+        return {"A": "G", "C": "T", "G": "A", "T": "C"}[b]
+
+    L_auto = 400_000
+    L_x = 1_200_000
+    par_end = 300_000  # dead center inside [200k, 400k) chunk!
+    contigs = [("chr1", L_auto), ("chr2", L_auto), ("chr3", L_auto), ("chrX", L_x)]
+    refs = {c: _rand_seq(ln, 42200 + idx) for idx, (c, ln) in enumerate(contigs)}
+    fa = tmp_path / "par_slice.fa"
+    with open(fa, "w") as fh:
+        for c, _ in contigs:
+            fh.write(f">{c}\n{refs[c]}\n")
+    pysam.faidx(str(fa))
+
+    hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": c, "LN": ln} for c, ln in contigs]}
+    raw = []
+
+    def add_lr(tid: int, pos: int, seq: str, name: str):
+        a = pysam.AlignedSegment()
+        a.query_name = name
+        a.query_sequence = seq
+        a.flag = 0 if (hash(name) & 1) == 0 else 16
+        a.reference_id = tid
+        a.reference_start = pos
+        a.mapping_quality = 60
+        a.cigar = [(0, len(seq))]
+        a.query_qualities = pysam.qualitystring_to_array("I" * len(seq))
+        raw.append(a)
+
+    for tid in range(3):
+        ref = refs[contigs[tid][0]]
+        alt_seq = list(ref)
+        for p in range(1500, L_auto - 1500, 2500):
+            alt_seq[p] = _alt_base(ref[p])
+        alt_str = "".join(alt_seq)
+        for p in range(0, L_auto - 4000, 333):
+            for h_idx, src in enumerate((ref, alt_str)):
+                add_lr(tid, p, src[p:p + 4000], f"a{tid}_{p}_{h_idx}")
+
+    refx = refs["chrX"]
+    hap0 = list(refx)
+    hap1 = list(refx)
+    for p in range(2_000, par_end - 2_000, 2_000):
+        hap1[p] = _alt_base(refx[p])
+    for p in range(par_end + 2_000, L_x - 2_000, 2_500):
+        hap0[p] = _alt_base(refx[p])
+    h0s, h1s = "".join(hap0), "".join(hap1)
+    for p in range(0, par_end - 4000, 333):
+        add_lr(3, p, h0s[p:p + 4000], f"xp0_{p}")
+        add_lr(3, p, h1s[p:p + 4000], f"xp1_{p}")
+    for p in range(par_end, L_x - 4000, 333):
+        add_lr(3, p, h0s[p:p + 4000], f"xn0_{p}")
+
+    raw.sort(key=lambda a: (a.reference_id, a.reference_start))
+    bam = tmp_path / "par_slice.bam"
+    with pysam.AlignmentFile(str(bam), "wb", header=hdr) as out_f:
+        for a in raw:
+            out_f.write(a)
+    pysam.index(str(bam))
+
+    v_wide = tmp_path / "wide.vcf"
+    v_chunk = tmp_path / "chunk.vcf"
+    assert chiasm.call_variants(str(bam), str(fa), str(v_wide), region="chrX:1-1200000", threads=4) == 0
+    assert chiasm.call_variants(str(bam), str(fa), str(v_chunk), region="chrX:200001-400000", threads=4) == 0
+
+    def _load_slice(vp):
+        out = {}
+        with pysam.VariantFile(str(vp)) as vf:
+            for rec in vf:
+                if rec.chrom == "chrX" and "PASS" in rec.filter.keys() and 200_000 <= rec.pos - 1 < 400_000:
+                    out[(rec.pos, rec.ref, rec.alts)] = rec.samples[0]["GT"]
+        return out
+
+    mw = _load_slice(v_wide)
+    mc = _load_slice(v_chunk)
+    assert len(mw) >= 50, f"Too few calls in boundary chunk: {len(mw)}"
+    diffs = {k: (mw.get(k), mc.get(k)) for k in set(mw) | set(mc) if mw.get(k) != mc.get(k)}
+    assert not diffs, f"Single-chunk -r diverged from wide region across PAR1 boundary ({len(diffs)} diffs): {list(diffs.items())[:5]}"

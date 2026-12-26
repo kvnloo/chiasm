@@ -98,9 +98,15 @@ def test_male_chrX_auto_ploidy_and_mendelian_trio(tmp_path: Path) -> None:
         mat_x1[p] = mut(cx[p])
     child_x = "".join(mat_x1)
 
+    def _het_auto(seq: str) -> str:
+        arr = list(seq)
+        for p in range(2500, 27500, 2500):
+            arr[p] = mut(seq[p])
+        return "".join(arr)
+    c1_h, c2_h, c3_h = _het_auto(c1), _het_auto(c2), _het_auto(c3)
     p_fq, m_fq, f_fq = tmp_path / "p.fq.gz", tmp_path / "m.fq.gz", tmp_path / "f.fq.gz"
-    _sim_fq([(c1, c1, 40), (c2, c2, 40), (c3, c3, 40), (child_x, child_x, 20)], 11, p_fq)
-    _sim_fq([(c1, c1, 40), (c2, c2, 40), (c3, c3, 40), ("".join(mat_x1), "".join(mat_x2), 40)], 12, m_fq)
+    _sim_fq([(c1, c1_h, 40), (c2, c2_h, 40), (c3, c3_h, 40), (child_x, child_x, 20)], 11, p_fq)
+    _sim_fq([(c1, c1_h, 40), (c2, c2_h, 40), (c3, c3_h, 40), ("".join(mat_x1), "".join(mat_x2), 40)], 12, m_fq)
     _sim_fq([(c1, c1, 40), (c2, c2, 40), (c3, c3, 40), (cx, cx, 20)], 13, f_fq)
 
     jobs = [

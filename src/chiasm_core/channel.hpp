@@ -292,15 +292,20 @@ struct ChannelModel {
         const int base = ploidy_for(chrom);
         if (base != 1) return base;
         auto it = diploid_stretches.find(chrom);
-        if (it == diploid_stretches.end()) return base;
+        if (it == diploid_stretches.end() || it->second.empty()) return 1;
         const auto& ivs = it->second;
-        auto ub = std::upper_bound(ivs.begin(), ivs.end(), pos0,
+        auto ub = std::upper_bound(
+            ivs.begin(), ivs.end(), pos0,
             [](int64_t p, const std::pair<int64_t, int64_t>& iv) { return p < iv.first; });
         if (ub != ivs.begin()) {
-            --ub;
-            if (pos0 >= ub->first && pos0 < ub->second) return 2;
+            const auto& prev = *std::prev(ub);
+            if (pos0 >= prev.first && pos0 < prev.second) return 2;
         }
         return 1;
+    }
+
+    inline double expected_depth(int loc_ploidy) const {
+        return median_depth * (static_cast<double>(loc_ploidy) / std::max(1, median_depth_ploidy));
     }
 
     // Unified indel hom-alt error & read-truncation het-bias helpers (shared by single-sample caller & trio!)
@@ -377,13 +382,6 @@ struct ChannelModel {
         return p_rl[s][hb][d_idx];
     }
 
-    inline double kappa_rl_at(int strand, int hp_len, int b4 = -1) const {
-        int s = strand ? 1 : 0;
-        int hb = hp_bucket(std::max(1, hp_len));
-        if (b4 >= 0 && b4 < 4) return kappa_rl_hp_base[s][hb][b4];
-        return kappa_rl_hp[s][hb];
-    }
-
     double eps_chim = 0.002;
     double eps_mq_floor = 1e-4;
     double mu_nm_rate = 0.003;
@@ -437,23 +435,6 @@ struct ChannelModel {
         return std::clamp(e_sub_bq[s][q] / 3.0, 1e-5, 0.25);
     }
 
-    inline double indel_err_ctx(int strand, int hp_len, int indel_len, bool is_pure_hp, int hp_base, int ctx) const {
-        int s = strand ? 1 : 0;
-        int b = hp_bucket(hp_len);
-        if (is_pure_hp && b < N_CTX_HPB && ctx >= 0 && ctx < 64 && has_hp_ctx[s][b][ctx] && std::abs(indel_len) == 1) {
-            return (indel_len < 0) ? e_del_hp_ctx[s][b][ctx] : e_ins_hp_ctx[s][b][ctx];
-        }
-        return indel_err(strand, hp_len, indel_len, is_pure_hp, hp_base);
-    }
-    inline double indel_kappa_ctx(int strand, int hp_len, int indel_len, bool is_pure_hp, int hp_base, int ctx) const {
-        int s = strand ? 1 : 0;
-        int b = hp_bucket(hp_len);
-        if (is_pure_hp && b < N_CTX_HPB && ctx >= 0 && ctx < 64 && has_hp_ctx[s][b][ctx] && std::abs(indel_len) == 1) {
-            return (indel_len < 0) ? kappa_del_hp_ctx[s][b][ctx] : kappa_ins_hp_ctx[s][b][ctx];
-        }
-        return indel_kappa(strand, hp_len, indel_len, hp_base);
-    }
-
     inline double hp_slip_rate(int hp_len) const {
         int b = hp_bucket(hp_len);
         double p0 = 0.5 * (p_rl[0][b][3] + p_rl[1][b][3]);
@@ -479,22 +460,6 @@ struct ChannelModel {
         return std::clamp(base_e * std::pow(decay, std::min(8, abs_l - 1)), 1e-5, 0.30);
     }
 
-    inline double str_indel_err(int strand, int copies, int indel_len, int unit) const {
-        int s = strand ? 1 : 0;
-        int sb = str_bucket(copies);
-        double base_e = (indel_len < 0) ? e_del_str[s][sb] : e_ins_str[s][sb];
-        int step = std::max(1, (std::abs(indel_len) + std::max(1, unit) - 1) / std::max(1, unit));
-        double decay = indel_len_decay();
-        if (step <= 1) return std::clamp(base_e, 1e-5, 0.35);
-        return std::clamp(base_e * std::pow(decay, std::min(6, step - 1)), 1e-5, 0.25);
-    }
-
-    inline double str_indel_kappa(int strand, int copies, int indel_len) const {
-        int s = strand ? 1 : 0;
-        int sb = str_bucket(copies);
-        return (indel_len < 0) ? kappa_del_str[s][sb] : kappa_ins_str[s][sb];
-    }
-
     inline double indel_kappa(int strand, int hp_len, int indel_len, int hp_base = -1) const {
         int s = strand ? 1 : 0;
         int b = hp_bucket(hp_len);
@@ -502,12 +467,6 @@ struct ChannelModel {
             return (indel_len < 0) ? kappa_del_hp_base[s][b][hp_base] : kappa_ins_hp_base[s][b][hp_base];
         }
         return (indel_len < 0) ? kappa_del_hp[s][b] : kappa_ins_hp[s][b];
-    }
-
-    inline double mapq_err(int mapq) const {
-        if (mapq <= 0) return 0.5;
-        double p = std::pow(10.0, -0.1 * std::min(60, mapq));
-        return std::clamp(p, eps_mq_floor, 0.5);
     }
 
     void print_summary(std::ostream& os) const {
@@ -531,55 +490,6 @@ struct ChannelModel {
     }
 };
 
-
-// Exact Z_2 reverse-complement involution on ChannelModel (swaps strand 0 <-> 1, base b <-> 3-b,
-// and 3-base HP context (bp, bn, ba) <-> (3-ba, 3-bn, 3-bp)). Verified exact to 1e-17 on Pass-0!
-inline ChannelModel mirror_channel(const ChannelModel& cm) {
-    ChannelModel m = cm;
-    for (int s = 0; s < 2; ++s) {
-        int rs = 1 - s;
-        m.e_sub_mean[s] = cm.e_sub_mean[rs];
-        m.e_ins_mean[s] = cm.e_ins_mean[rs];
-        m.e_del_mean[s] = cm.e_del_mean[rs];
-        m.kappa_sub[s]  = cm.kappa_sub[rs];
-        m.e_sub_bq[s]   = cm.e_sub_bq[rs];
-        m.e_del_hp[s]   = cm.e_del_hp[rs];
-        m.e_ins_hp[s]   = cm.e_ins_hp[rs];
-        m.kappa_del_hp[s] = cm.kappa_del_hp[rs];
-        m.kappa_ins_hp[s] = cm.kappa_ins_hp[rs];
-        m.p_rl[s]         = cm.p_rl[rs];
-        m.kappa_rl_hp[s]  = cm.kappa_rl_hp[rs];
-        m.e_del_str[s]    = cm.e_del_str[rs];
-        m.e_ins_str[s]    = cm.e_ins_str[rs];
-        m.kappa_del_str[s] = cm.kappa_del_str[rs];
-        m.kappa_ins_str[s] = cm.kappa_ins_str[rs];
-        for (int hb = 0; hb < ChannelModel::N_HPB; ++hb) {
-            for (int b = 0; b < 4; ++b) {
-                m.e_del_hp_base[s][hb][b]     = cm.e_del_hp_base[rs][hb][3 - b];
-                m.e_ins_hp_base[s][hb][b]     = cm.e_ins_hp_base[rs][hb][3 - b];
-                m.kappa_del_hp_base[s][hb][b] = cm.kappa_del_hp_base[rs][hb][3 - b];
-                m.kappa_ins_hp_base[s][hb][b] = cm.kappa_ins_hp_base[rs][hb][3 - b];
-                m.kappa_rl_hp_base[s][hb][b]  = cm.kappa_rl_hp_base[rs][hb][3 - b];
-                m.p_rl_base[s][hb][b]         = cm.p_rl_base[rs][hb][3 - b];
-            }
-        }
-        for (int hb = 0; hb < ChannelModel::N_CTX_HPB; ++hb) {
-            for (int bp = 0; bp < 4; ++bp) for (int bn = 0; bn < 4; ++bn) for (int ba = 0; ba < 4; ++ba) {
-                int cf_i = hp_ctx_id(bp, bn, ba);
-                int cr_i = hp_ctx_id(3 - ba, 3 - bn, 3 - bp);
-                if (cf_i >= 0 && cr_i >= 0) {
-                    m.e_del_hp_ctx[s][hb][cf_i]     = cm.e_del_hp_ctx[rs][hb][cr_i];
-                    m.e_ins_hp_ctx[s][hb][cf_i]     = cm.e_ins_hp_ctx[rs][hb][cr_i];
-                    m.kappa_del_hp_ctx[s][hb][cf_i] = cm.kappa_del_hp_ctx[rs][hb][cr_i];
-                    m.kappa_ins_hp_ctx[s][hb][cf_i] = cm.kappa_ins_hp_ctx[rs][hb][cr_i];
-                    m.has_hp_ctx[s][hb][cf_i]       = cm.has_hp_ctx[rs][hb][cr_i];
-                }
-            }
-        }
-    }
-    m.build_rle_log_tables();
-    return m;
-}
 
 // Method-of-Moments Beta-Binomial concentration with exact unbiased finite-sample denominator
 inline double estimate_bb_kappa(const std::vector<std::pair<int, int>>& kn, double& out_mu, double default_mu = 0.002, double lam_1x = 0.0, double phi_dp = 0.05) {
@@ -778,241 +688,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             covered_ctgs.push_back({cname, t, clen, mapped, 0.0});
         }
 
-        // Auto-infer hemizygous contigs jointly from covered-base depth (8 probes) AND absence of diploid ~50% VAF hets
-        if (covered_ctgs.size() >= 3) {
-            auto probe_cov_depth = [&](int tid, int64_t clen) -> double {
-                std::vector<double> win_dps;
-                Bam1Ptr pb(bam_init1());
-                for (int pi = 0; pi < 8; ++pi) {
-                    double fr = 0.10 + 0.80 * (static_cast<double>(pi) / 7.0);
-                    int64_t wlen = std::min<int64_t>(4000, clen);
-                    int64_t s = std::clamp<int64_t>(static_cast<int64_t>(fr * clen) - wlen / 2, 0, std::max<int64_t>(0, clen - wlen));
-                    HtsItrPtr it(sam_itr_queryi(idx.get(), tid, s, s + wlen));
-                    int64_t aligned_bp = 0, min_p = s + wlen, max_p = s;
-                    int pr = 0, n_r = 0;
-                    while (it && (pr = sam_itr_next(fp.get(), it.get(), pb.get())) >= 0) {
-                        if ((pb->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) || pb->core.qual < 20) continue;
-                        int64_t rb = std::max(s, static_cast<int64_t>(pb->core.pos));
-                        int64_t re = std::min(s + wlen, static_cast<int64_t>(bam_endpos(pb.get())));
-                        if (re > rb) { aligned_bp += (re - rb); min_p = std::min(min_p, rb); max_p = std::max(max_p, re); ++n_r; }
-                    }
-                    if (n_r >= 4 && max_p > min_p) {
-                        win_dps.push_back(static_cast<double>(aligned_bp) / static_cast<double>(max_p - min_p));
-                    }
-                }
-                if (win_dps.empty()) {
-                    HtsItrPtr it0(sam_itr_queryi(idx.get(), tid, 0, clen));
-                    int64_t first_p = -1;
-                    while (it0 && sam_itr_next(fp.get(), it0.get(), pb.get()) >= 0) {
-                        if (!(pb->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) && pb->core.qual >= 20) {
-                            first_p = pb->core.pos; break;
-                        }
-                    }
-                    if (first_p >= 0) {
-                        int64_t wlen = std::min<int64_t>(4000, clen - first_p);
-                        HtsItrPtr it1(sam_itr_queryi(idx.get(), tid, first_p, first_p + wlen));
-                        int64_t aligned_bp = 0, min_p = first_p + wlen, max_p = first_p;
-                        int n_r = 0;
-                        while (it1 && sam_itr_next(fp.get(), it1.get(), pb.get()) >= 0) {
-                            if ((pb->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) || pb->core.qual < 20) continue;
-                            int64_t rb = std::max(first_p, static_cast<int64_t>(pb->core.pos));
-                            int64_t re = std::min(first_p + wlen, static_cast<int64_t>(bam_endpos(pb.get())));
-                            if (re > rb) { aligned_bp += (re - rb); min_p = std::min(min_p, rb); max_p = std::max(max_p, re); ++n_r; }
-                        }
-                        if (n_r >= 4 && max_p > min_p) win_dps.push_back(static_cast<double>(aligned_bp) / static_cast<double>(max_p - min_p));
-                    }
-                }
-                if (win_dps.empty()) return 0.0;
-                std::sort(win_dps.begin(), win_dps.end());
-                return win_dps[win_dps.size() / 2];
-            };
-
-            // Quick heterozygosity check on low-depth candidate contigs: a diploid contig with uneven depth
-            // still carries balanced ~50% VAF hets, whereas a true hemizygous contig (male chrX/chrY) does not.
-            auto has_diploid_het_signal = [&](const CtgInfo& ci) -> bool {
-                // Depth- and error-rate-invariant 4-base Beta-Binomial EM comparing haploid
-                // (Ref + Hom, jointly fitting pi_hom and untruncated e_tot) against nested diploid
-                // (Ref + Hom + Het(p=0.5)) using exact max-of-3 non-ref allele error distribution.
-                struct TriKey {
-                    uint16_t k_max, k_tot, n;
-                    bool operator<(const TriKey& o) const {
-                        if (n != o.n) return n < o.n;
-                        if (k_max != o.k_max) return k_max < o.k_max;
-                        return k_tot < o.k_tot;
-                    }
-                };
-                std::map<TriKey, int> hist;
-                int64_t n_scan = 0;
-                Bam1Ptr pb(bam_init1());
-                for (int pi = 0; pi < 4; ++pi) {
-                    int64_t wlen = std::min<int64_t>(8000, ci.clen);
-                    int64_t s = std::clamp<int64_t>(static_cast<int64_t>((0.15 + 0.22 * pi) * ci.clen), 0, std::max<int64_t>(0, ci.clen - wlen));
-                    int fl = 0;
-                    char* rs = faidx_fetch_seq(fai.get(), ci.name.c_str(), s, s + wlen - 1, &fl);
-                    if (!rs || fl < 100) { free(rs); continue; }
-                    std::string rbuf(rs, fl); free(rs);
-                    std::vector<std::array<uint16_t, 4>> bc(fl);
-                    HtsItrPtr it(sam_itr_queryi(idx.get(), ci.tid, s, s + fl));
-                    while (it && sam_itr_next(fp.get(), it.get(), pb.get()) >= 0) {
-                        if ((pb->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) || pb->core.qual < 20) continue;
-                        junction::equivalent::reduce(pb.get(),rbuf,s);
-                        uint32_t* cg = bam_get_cigar(pb.get());
-                        uint8_t* sq = bam_get_seq(pb.get());
-                        int64_t rp = pb->core.pos; int qp = 0;
-                        for (uint32_t k = 0; k < pb->core.n_cigar; ++k) {
-                            int op = bam_cigar_op(cg[k]), ol = bam_cigar_oplen(cg[k]);
-                            if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
-                                int64_t b0 = std::max(rp, s), e0 = std::min(rp + ol, s + fl);
-                                for (int64_t p = b0; p < e0; ++p) {
-                                    int qb = bam_base2idx(bam_seqi(sq, qp + (int)(p - rp)));
-                                    if (qb >= 0 && bc[(size_t)(p - s)][qb] < 60000) bc[(size_t)(p - s)][qb]++;
-                                }
-                                rp += ol; qp += ol;
-                            } else if (op == BAM_CINS || op == BAM_CSOFT_CLIP) qp += ol;
-                            else if (op == BAM_CDEL || op == BAM_CREF_SKIP) rp += ol;
-                        }
-                    }
-                    for (int i = 0; i < fl; ++i) {
-                        int rb = base2idx(rbuf[i]);
-                        if (rb < 0) continue;
-                        uint32_t n32 = bc[i][0] + bc[i][1] + bc[i][2] + bc[i][3];
-                        if (n32 < 4) continue;
-                        uint16_t n = static_cast<uint16_t>(std::min<uint32_t>(n32, 60000u));
-                        uint16_t km = 0, kt = 0;
-                        for (int b = 0; b < 4; ++b) {
-                            if (b == rb) continue;
-                            kt = static_cast<uint16_t>(std::min<uint32_t>(60000u, kt + bc[i][b]));
-                            if (bc[i][b] > km) km = bc[i][b];
-                        }
-                        hist[{km, kt, n}]++;
-                        ++n_scan;
-                    }
-                }
-                if (n_scan < 100 || hist.empty()) return false;
-
-                auto lse2 = [](double a, double b) -> double {
-                    return (a > b) ? (a + std::log1p(std::exp(b - a))) : (b + std::log1p(std::exp(a - b)));
-                };
-                auto lse3 = [&](double a, double b, double c) -> double { return lse2(lse2(a, b), c); };
-                auto log_bb = [](int k, int n, double a, double b) -> double {
-                    return std::lgamma(n + 1.0) - std::lgamma(k + 1.0) - std::lgamma(n - k + 1.0)
-                         + std::lgamma(k + a) + std::lgamma(n - k + b) - std::lgamma(n + a + b)
-                         - std::lgamma(a) - std::lgamma(b) + std::lgamma(a + b);
-                };
-                auto log_max3_bin = [](int k, int n, double p) -> double {
-                    if (k == 0) return n * std::log(std::max(1e-9, 1.0 - std::min(0.75, 3.0 * p)));
-                    double lp = std::log(p), l1p = std::log(1.0 - p);
-                    double lgn1 = std::lgamma(n + 1.0);
-                    if (k <= 30 && n <= 200) {
-                        double cdf_prev = 0.0;
-                        for (int j = 0; j < k; ++j) {
-                            cdf_prev += std::exp(lgn1 - std::lgamma(j + 1.0) - std::lgamma(n - j + 1.0) + j * lp + (n - j) * l1p);
-                        }
-                        double pmf_k = std::exp(lgn1 - std::lgamma(k + 1.0) - std::lgamma(n - k + 1.0) + k * lp + (n - k) * l1p);
-                        double cdf_k = std::min(1.0, cdf_prev + pmf_k);
-                        double p_max = pmf_k * (cdf_k * cdf_k + cdf_k * cdf_prev + cdf_prev * cdf_prev);
-                        if (p_max > 1e-300) return std::log(p_max);
-                    }
-                    return std::log(3.0) + lgn1 - std::lgamma(k + 1.0) - std::lgamma(n - k + 1.0) + k * lp + (n - k) * l1p;
-                };
-
-                std::vector<std::pair<TriKey, int>> items(hist.begin(), hist.end());
-                double tot_k = 0.0, tot_n = 0.0;
-                for (const auto& kv : items) {
-                    tot_k += static_cast<double>(kv.second) * kv.first.k_tot;
-                    tot_n += static_cast<double>(kv.second) * kv.first.n;
-                }
-                double e_tot = std::clamp((tot_k + 1.0) / (tot_n + 100.0), 1e-3, 0.25);
-                double pi_h = 1e-3;
-                for (int it_em = 0; it_em < 10; ++it_em) {
-                    double e_sub = std::clamp(e_tot / 3.0, 5e-4, 0.10);
-                    double p_hom = std::clamp(1.0 - e_tot, 0.65, 0.995);
-                    double ah = 40.0 * p_hom, bh = 40.0 * (1.0 - p_hom);
-                    double l0 = std::log(1.0 - pi_h), l1 = std::log(pi_h);
-                    double s1 = 0.0, rk = 0.0, rn = 0.0;
-                    for (const auto& kv : items) {
-                        double a = l0 + log_max3_bin(kv.first.k_max, kv.first.n, e_sub);
-                        double b = l1 + log_bb(kv.first.k_max, kv.first.n, ah, bh);
-                        double m = lse2(a, b);
-                        double r1 = std::exp(b - m), r0 = 1.0 - r1;
-                        double w = static_cast<double>(kv.second);
-                        s1 += w * r1;
-                        rk += w * r0 * kv.first.k_tot;
-                        rn += w * r0 * kv.first.n;
-                    }
-                    double next_pi = std::clamp(s1 / static_cast<double>(n_scan), 1e-6, 0.20);
-                    double next_e  = std::clamp((rk + 1.0) / (rn + 100.0), 1e-3, 0.25);
-                    bool conv = (it_em >= 2 && std::abs(next_pi - pi_h) < 1e-5 && std::abs(next_e - e_tot) < 1e-5);
-                    pi_h = next_pi; e_tot = next_e;
-                    if (conv) break;
-                }
-
-                double e_sub = std::clamp(e_tot / 3.0, 5e-4, 0.10);
-                double p_hom = std::clamp(1.0 - e_tot, 0.65, 0.995);
-                double ah = 40.0 * p_hom, bh = 40.0 * (1.0 - p_hom);
-                std::vector<double> ll_ref(items.size()), ll_hom(items.size()), ll_het(items.size());
-                for (size_t i = 0; i < items.size(); ++i) {
-                    int km = items[i].first.k_max, nn = items[i].first.n;
-                    ll_ref[i] = log_max3_bin(km, nn, e_sub);
-                    ll_hom[i] = log_bb(km, nn, ah, bh);
-                    ll_het[i] = log_bb(km, nn, 20.0, 20.0);
-                }
-
-                double pi_hom_d = pi_h, pi_het_d = 1e-3;
-                for (int it_em = 0; it_em < 15; ++it_em) {
-                    double l0 = std::log(std::max(1e-9, 1.0 - pi_hom_d - pi_het_d));
-                    double l1 = std::log(pi_hom_d), l2 = std::log(pi_het_d);
-                    double s1 = 0.0, s2 = 0.0;
-                    for (size_t i = 0; i < items.size(); ++i) {
-                        double a = l0 + ll_ref[i], b = l1 + ll_hom[i], c = l2 + ll_het[i];
-                        double m = lse3(a, b, c);
-                        double w = static_cast<double>(items[i].second);
-                        s1 += w * std::exp(b - m);
-                        s2 += w * std::exp(c - m);
-                    }
-                    double n1 = std::clamp(s1 / static_cast<double>(n_scan), 1e-6, 0.20);
-                    double n2 = std::clamp(s2 / static_cast<double>(n_scan), 1e-6, 0.20);
-                    bool conv = (it_em >= 2 && std::abs(n1 - pi_hom_d) < 1e-5 && std::abs(n2 - pi_het_d) < 1e-5);
-                    pi_hom_d = n1; pi_het_d = n2;
-                    if (conv) break;
-                }
-
-                constexpr double CONTIG_BAR = 6.907755; // ln(1000) contig-level Bayes factor
-                constexpr double SITE_CAP   = CONTIG_BAR / 2.5; // >= 3 independent het loci (immune to <= 2 paralogs)
-                double lh0 = std::log(1.0 - pi_h), lh1 = std::log(pi_h);
-                double ld0 = std::log(std::max(1e-9, 1.0 - pi_hom_d - pi_het_d));
-                double ld1 = std::log(pi_hom_d), ld2 = std::log(pi_het_d);
-                double llr = 0.0;
-                for (size_t i = 0; i < items.size(); ++i) {
-                    double mh = lse2(lh0 + ll_ref[i], lh1 + ll_hom[i]);
-                    double md = lse3(ld0 + ll_ref[i], ld1 + ll_hom[i], ld2 + ll_het[i]);
-                    llr += static_cast<double>(items[i].second) * std::min(SITE_CAP, md - mh);
-                }
-                return llr >= CONTIG_BAR;
-            };
-
-            std::vector<double> auto_dps;
-            for (auto& ci : covered_ctgs) {
-                ci.cov_dp = probe_cov_depth(ci.tid, ci.clen);
-                if (ci.cov_dp > 1.0 && ci.clen >= std::max<int64_t>(10000, max_ctg_len / 5)) {
-                    auto_dps.push_back(ci.cov_dp);
-                }
-            }
-            if (auto_dps.size() >= 3) {
-                std::sort(auto_dps.begin(), auto_dps.end());
-                double med_dp = auto_dps[auto_dps.size() / 2];
-                if (med_dp >= 4.0) {
-                    for (const auto& ci : covered_ctgs) {
-                        if (ci.cov_dp <= 0.0) cm.contig_ploidy[ci.name] = 0;
-                        else {
-                            double rel = ci.cov_dp / med_dp;
-                            bool cand_hap = (rel > 0.05 && rel < 0.72);
-                            cm.contig_ploidy[ci.name] = (cand_hap && !has_diploid_het_signal(ci)) ? 1 : 2;
-                        }
-                    }
-                }
-            }
-        }
+        // Contig and per-stretch copy number are inferred solely by hap::CopyNumber (applied in caller.hpp).
 
         // Canonical (length desc, name asc) order keeps Pass-0 header-order invariant while prioritizing primary chromosomes.
         std::sort(covered_ctgs.begin(), covered_ctgs.end(),
@@ -2003,6 +1679,22 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             std::vector<double> resp0(pairs.size(), 1.0);
             static constexpr int SH6[6] = {-3, -2, -1, 1, 2, 3};
             static constexpr std::array<double, 7> UNIF7 = {1.0/7, 1.0/7, 1.0/7, 1.0/7, 1.0/7, 1.0/7, 1.0/7};
+            // Two sites with identical seven-bin counts on each strand
+            // have identical shifted-genotype likelihoods, at every EM
+            // step. Evaluate each pair once per step, then consume the
+            // site posteriors in the original order (including duplicates).
+            std::vector<size_t> pattern;
+            size_t patterns=0;
+            {
+                using Bins=std::array<int,7>;
+                std::map<std::pair<Bins,Bins>,size_t> index;
+                pattern.reserve(pairs.size());
+                for(const auto& row:pairs)
+                    pattern.push_back(index.try_emplace(std::pair(row.c0,row.c1),index.size()).first->second);
+                patterns=index.size();
+            }
+            std::vector<double> posterior;
+            posterior.reserve(patterns);
             int n_it = (hb <= 1) ? 3 : 8;
             for (int it = 0; it < n_it; ++it) {
                 std::array<std::array<double, 7>, 6> h0{}, h1{}, m0{}, m1{};
@@ -2017,17 +1709,22 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                 double lwu = std::log(0.10 * pi_alt); // absorbs 1/2 multiallelics and |d|>=4 sites
                 std::array<double, 7> cnt0{}, cnt1{};
                 double rsum = 0.0;
+                posterior.clear();
                 for (size_t i = 0; i < pairs.size(); ++i) {
                     const auto& pr = pairs[i];
-                    double l0 = lw0 + dm_ll7(pr.c0, p0, ke0) + dm_ll7(pr.c1, p1, ke1);
-                    double la = lwu + dm_ll7(pr.c0, UNIF7, 3.5) + dm_ll7(pr.c1, UNIF7, 3.5);
-                    for (int m = 0; m < 6; ++m) {
-                        double lwm = std::log(0.45 * pi_alt * GPRI6[m]);
-                        la = lse2(la, lwm + dm_ll7(pr.c0, h0[m], ke0) + dm_ll7(pr.c1, h1[m], ke1));
-                        la = lse2(la, lwm + dm_ll7(pr.c0, m0[m], ke0) + dm_ll7(pr.c1, m1[m], ke1));
+                    if(pattern[i]==posterior.size()) {
+                        double l0 = lw0 + dm_ll7(pr.c0, p0, ke0) + dm_ll7(pr.c1, p1, ke1);
+                        double la = lwu + dm_ll7(pr.c0, UNIF7, 3.5) + dm_ll7(pr.c1, UNIF7, 3.5);
+                        for (int m = 0; m < 6; ++m) {
+                            double lwm = std::log(0.45 * pi_alt * GPRI6[m]);
+                            la = lse2(la, lwm + dm_ll7(pr.c0, h0[m], ke0) + dm_ll7(pr.c1, h1[m], ke1));
+                            la = lse2(la, lwm + dm_ll7(pr.c0, m0[m], ke0) + dm_ll7(pr.c1, m1[m], ke1));
+                        }
+                        double mx = std::max(l0, la);
+                        double r0 = std::exp(l0 - mx) / (std::exp(l0 - mx) + std::exp(la - mx));
+                        posterior.push_back(r0);
                     }
-                    double mx = std::max(l0, la);
-                    double r0 = std::exp(l0 - mx) / (std::exp(l0 - mx) + std::exp(la - mx));
+                    double r0=posterior[pattern[i]];
                     resp0[i] = r0;
                     rsum += r0;
                     for (int o = 0; o < 7; ++o) {
@@ -2069,21 +1766,29 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                     ke1 = est_k_em(1, p1, ke1);
                 }
                 if (it == n_it - 1 && hb >= 2 && hb <= 11) {
+                    // The unshifted row has just been updated. Do not
+                    // reuse the posterior from the previous distribution.
+                    std::vector<std::array<double,6>> shifts;
+                    shifts.reserve(patterns);
                     for (size_t i = 0; i < pairs.size(); ++i) {
                         const auto& pr = pairs[i];
-                        double l0 = lw0 + dm_ll7(pr.c0, p0, ke0) + dm_ll7(pr.c1, p1, ke1);
-                        double lu = lwu + dm_ll7(pr.c0, UNIF7, 3.5) + dm_ll7(pr.c1, UNIF7, 3.5);
-                        double ls_m[6];
-                        double ltot = lse2(l0, lu);
-                        for (int m = 0; m < 6; ++m) {
-                            double lwm = std::log(0.45 * pi_alt * GPRI6[m]);
-                            double lh = lwm + dm_ll7(pr.c0, h0[m], ke0) + dm_ll7(pr.c1, h1[m], ke1);
-                            double lm = lwm + dm_ll7(pr.c0, m0[m], ke0) + dm_ll7(pr.c1, m1[m], ke1);
-                            ls_m[m] = lse2(lh, lm);
-                            ltot = lse2(ltot, ls_m[m]);
+                        if(pattern[i]==shifts.size()) {
+                            double l0 = lw0 + dm_ll7(pr.c0, p0, ke0) + dm_ll7(pr.c1, p1, ke1);
+                            double lu = lwu + dm_ll7(pr.c0, UNIF7, 3.5) + dm_ll7(pr.c1, UNIF7, 3.5);
+                            double ls_m[6];
+                            double ltot = lse2(l0, lu);
+                            for (int m = 0; m < 6; ++m) {
+                                double lwm = std::log(0.45 * pi_alt * GPRI6[m]);
+                                double lh = lwm + dm_ll7(pr.c0, h0[m], ke0) + dm_ll7(pr.c1, h1[m], ke1);
+                                double lm = lwm + dm_ll7(pr.c0, m0[m], ke0) + dm_ll7(pr.c1, m1[m], ke1);
+                                ls_m[m] = lse2(lh, lm);
+                                ltot = lse2(ltot, ls_m[m]);
+                            }
+                            auto& row=shifts.emplace_back();
+                            for(int m=0;m<6;++m) row[m]=std::exp(ls_m[m]-ltot);
                         }
                         for (int m = 0; m < 6; ++m) {
-                            shift_mass[3 + SH6[m]] += std::exp(ls_m[m] - ltot);
+                            shift_mass[3 + SH6[m]] += shifts[pattern[i]][m];
                         }
                     }
                 }

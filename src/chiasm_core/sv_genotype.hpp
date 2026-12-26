@@ -176,7 +176,7 @@ class Genotypes {
 #ifdef _OPENMP
         const size_t batch=std::min(k,static_cast<size_t>(omp_get_num_threads()));
 #else
-        const size_t batch=1;
+        const size_t batch=std::min(k,static_cast<size_t>(1));
 #endif
         std::vector<std::vector<long double>> lines(batch,std::vector<long double>(n));
         for (size_t start=1;start<=k;start+=batch) {

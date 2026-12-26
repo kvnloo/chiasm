@@ -129,8 +129,9 @@ PYBIND11_MODULE(_core, m) {
             return d;
         });
 
-    m.def("calibrate_channel", &chiasm::calibrate_channel,
-          py::arg("bam_path"), py::arg("ref_path"), py::arg("region") = "", py::arg("threads") = 1);
+    m.def("calibrate_channel", [](const std::string& bam_path, const std::string& ref_path, const std::string& region, int threads) {
+        return chiasm::calibrate_channel_with_ploidy(bam_path, ref_path, region, threads, nullptr);
+    }, py::arg("bam_path"), py::arg("ref_path"), py::arg("region") = "", py::arg("threads") = 1);
 
     m.def("run_call", [](const std::string& bam_path,
                          const std::string& ref_path,

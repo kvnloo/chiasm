@@ -33,7 +33,7 @@ def _write_bam(tmp_path, fname, chrom, clen, reads_fn, fmt="bam", ref_fa=None):
 
 
 def test_version_and_api():
-    assert chiasm.__version__ == "2.0.0"
+    assert chiasm.__version__ == "2.1.0"
     assert callable(chiasm.call_variants)
     assert callable(chiasm.calibrate_channel)
 

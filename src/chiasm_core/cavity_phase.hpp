@@ -1,5 +1,7 @@
 #pragma once
 #include <algorithm>
+#include <bit>
+#include <limits>
 #include <cmath>
 #include <cstdint>
 #include <map>
@@ -36,12 +38,171 @@ struct CavityResult {
     std::vector<int64_t> read_ps_id;
 };
 
+namespace phase {
+// A column of observations usually has one absolute log-odds value and
+// one sign per template. In that case the pair weight is that smaller
+// magnitude times the dot product of two signed masks. A binary32 value
+// multiplied by at most 2^(53-24) terms, and every partial sum, is exact
+// in binary64. Otherwise use the ordered scalar sums. The relative work
+// of the two traversals is known from their incidence counts.
+struct Signs {
+    using Word=std::uint64_t;
+    static constexpr unsigned bits=std::numeric_limits<Word>::digits;
+    struct Row { Word pos=0,neg=0;uint32_t locus; };
+    std::vector<std::vector<Row>> blocks;
+    std::vector<std::vector<std::pair<uint32_t,uint32_t>>> at;
+    std::vector<float> weight;
+    bool build(size_t nr,const std::vector<std::vector<uint32_t>>& loci,
+               const std::vector<uint8_t>& anchors,const std::vector<PhaseObservation>& obs) {
+        if(nr>std::ldexp(1.,std::numeric_limits<double>::digits-std::numeric_limits<float>::digits))return false;
+        blocks.resize((nr+bits-1)/bits);
+        at.resize(loci.size());weight.resize(loci.size());
+        std::vector<uint32_t> visits(nr);
+        uint64_t ordered=0,packed=0;
+        for(uint32_t u=0;u<loci.size();++u)if(anchors[u]) {
+            for(auto j:loci[u]) {
+                const auto& o=obs[j];
+                const auto a=std::abs(o.llr);
+                if(a<1.)continue;
+                if(!std::isfinite(a) || (weight[u] && weight[u]!=a))return false;
+                weight[u]=a;
+                const auto slot=o.read_idx/bits;
+                const Word bit=Word(1)<<(o.read_idx%bits);
+                auto& rows=blocks[slot];
+                ordered+=visits[o.read_idx]++;
+                if(rows.empty() || rows.back().locus!=u) {
+                    packed+=rows.size();
+                    at[u].emplace_back(slot,rows.size());
+                    rows.push_back({0,0,u});
+                }
+                auto& p=rows.back();
+                if((p.pos|p.neg)&bit)return false;
+                (o.llr>0?p.pos:p.neg)|=bit;
+            }
+        }
+        return packed<ordered;
+    }
+    template<class Add>
+    void each(uint32_t u,Add add) const {
+        for(auto [slot,start]:at[u]) {
+            const auto& rows=blocks[slot];
+            const Row a=rows[start];
+            for(size_t i=start+1;i<rows.size();++i) {
+                const auto& b=rows[i];
+                int v=std::popcount((a.pos&b.pos)|(a.neg&b.neg))-
+                      std::popcount((a.pos&b.neg)|(a.neg&b.pos));
+                if(v)add(b.locus,v);
+            }
+        }
+    }
+};
+
+using Locus = CavityResult::LocusCavity;
+using Votes = std::map<int32_t, int>;
+using Blocks = std::vector<std::vector<std::pair<int32_t, double>>>;
+
+inline int32_t best(const Votes& votes, const std::vector<int64_t>& anchors) {
+    int32_t winner = -1, count = 0;
+    for (auto [cid, n] : votes) {
+        if (n > count || (n == count && winner >= 0 && anchors[cid] < anchors[winner])) {
+            count = n;
+            winner = cid;
+        }
+    }
+    return winner;
+}
+
+inline double probability(double h) {
+    if (std::abs(h) < 1e-4) return 0.5;
+    return 1.0 / (1.0 + std::exp(-std::clamp(2.0 * h, -24.0, 24.0)));
+}
+
+inline void count(Locus& lc, double p_h0, uint8_t strand, bool alt) {
+    double conf = std::abs(2.0 * p_h0 - 1.0);
+    if (conf < 1e-4) return;
+
+    lc.t0_w += p_h0;
+    lc.t1_w += (1.0 - p_h0);
+    if (alt) {
+        lc.a0_w += p_h0;
+        lc.a1_w += (1.0 - p_h0);
+    }
+    if (conf >= 0.64) {
+        if (p_h0 >= 0.5) {
+            lc.t0++; if (alt) lc.a0++;
+            if (strand == 0)      { lc.t0_s0++; if (alt) lc.a0_s0++; }
+            else if (strand == 1) { lc.t0_s1++; if (alt) lc.a0_s1++; }
+            else { lc.t0_s0++; lc.t0_s1++; if (alt) { lc.a0_s0++; lc.a0_s1++; } }
+        } else {
+            lc.t1++; if (alt) lc.a1++;
+            if (strand == 0)      { lc.t1_s0++; if (alt) lc.a1_s0++; }
+            else if (strand == 1) { lc.t1_s1++; if (alt) lc.a1_s1++; }
+            else { lc.t1_s0++; lc.t1_s1++; if (alt) { lc.a1_s0++; lc.a1_s1++; } }
+        }
+    }
+}
+
+inline void finish(Locus& lc, int64_t best_ps) {
+    lc.log_cav_het = cavity_exchangeability_log_bf(lc.a0, lc.t0, lc.a1, lc.t1, false);
+    lc.log_cav_mos = cavity_exchangeability_log_bf(lc.a0, lc.t0, lc.a1, lc.t1, true);
+
+    if (best_ps >= 0 && (lc.t0 + lc.t1) >= 2) {
+        double f0 = (lc.t0 > 0) ? static_cast<double>(lc.a0) / lc.t0 : 0.0;
+        double f1 = (lc.t1 > 0) ? static_cast<double>(lc.a1) / lc.t1 : 0.0;
+        if (f0 > f1 + 0.25 && lc.a0 >= 1) {
+            lc.phase = +1;
+            lc.ps_id = best_ps;
+        } else if (f1 > f0 + 0.25 && lc.a1 >= 1) {
+            lc.phase = -1;
+            lc.ps_id = best_ps;
+        }
+    }
+}
+
+// Non-anchors never send a message. Keep their generating read intervals
+// instead of materializing the product of depth and candidate count. The
+// two traversals are in molecule order, as were the per-locus adjacencies.
+struct Readout {
+    Blocks blocks;
+    std::vector<int64_t> anchors;
+
+    template<class Visit, class Alternate>
+    void observe(CavityResult& result, Visit visit, Alternate alternate) && {
+        if (anchors.empty()) return;
+        auto relevant = [&](uint32_t r) { return !blocks[r].empty(); };
+        std::vector<int32_t> chosen(result.loci.size(), -1);
+        {
+            std::vector<Votes> votes(result.loci.size());
+            visit(relevant, [&](uint32_t r, uint32_t b, uint8_t) {
+                for (auto [cid, h] : blocks[r])
+                    if (std::abs(h) >= 0.15) ++votes[b][cid];
+            });
+            for (size_t b = 0; b < chosen.size(); ++b) chosen[b] = best(votes[b], anchors);
+        }
+        // No self-message to subtract on these rows. Convert once per
+        // read and block, not once per covered base.
+        for (auto& row : blocks) for (auto& pair : row) pair.second = probability(pair.second);
+        visit(relevant, [&](uint32_t r, uint32_t b, uint8_t strand) {
+            if (chosen[b] < 0) return;
+            for (auto [cid, p] : blocks[r]) {
+                if (cid != chosen[b]) continue;
+                count(result.loci[b], p, strand, alternate(r, b));
+                break;
+            }
+        });
+        for (size_t b = 0; b < chosen.size(); ++b)
+            if (chosen[b] >= 0) finish(result.loci[b], anchors[chosen[b]]);
+    }
+};
+} // namespace phase
+
 inline CavityResult run_cavity_bp(
     uint32_t n_reads,
     uint32_t n_loci,
     const std::vector<int64_t>& locus_pos,
     const std::vector<uint8_t>& is_anchor_het,
-    const std::vector<PhaseObservation>& obs
+    const std::vector<PhaseObservation>& obs,
+    phase::Readout* readout = nullptr
 ) {
     CavityResult res;
     res.loci.resize(n_loci);
@@ -49,16 +210,8 @@ inline CavityResult run_cavity_bp(
     res.read_ps_id.assign(n_reads, -1);
     if (n_reads == 0 || n_loci == 0 || obs.empty()) return res;
 
-    std::vector<std::vector<uint32_t>> read_adj(n_reads);
     std::vector<std::vector<uint32_t>> locus_adj(n_loci);
-    for (uint32_t e = 0; e < obs.size(); ++e) {
-        // The read-side adjacency is used only for anchor couplings.
-        // Index eligible neighbors once instead of rescanning every
-        // ordinary call on every spanning molecule for every anchor.
-        if (is_anchor_het[obs[e].locus_idx] && std::abs(obs[e].llr)>=1.0)
-            read_adj[obs[e].read_idx].push_back(e);
-        locus_adj[obs[e].locus_idx].push_back(e);
-    }
+    for(uint32_t e=0;e<obs.size();++e)locus_adj[obs[e].locus_idx].push_back(e);
 
     // Connected-component seeding via BFS from anchor hets so each phase block has a single Z_2 gauge.
     std::vector<double> phi_init(n_loci, 0.0);
@@ -79,32 +232,49 @@ inline CavityResult run_cavity_bp(
     // than twice per comparison; all retained strengths are far from 0.
     struct AncEdge { uint32_t u, v; int64_t key; };
     std::vector<AncEdge> anc_edges;
-    std::vector<double> strength(n_loci);
-    std::vector<uint32_t> tag(n_loci,n_loci), touched;
-    for (uint32_t u = 0; u < n_loci; ++u) {
-        if (!is_anchor_het[u]) continue;
-        touched.clear();
-        for (uint32_t eu : locus_adj[u]) {
-            uint32_t r = obs[eu].read_idx;
-            double lu = obs[eu].llr;
-            if (std::abs(lu) < 1.0) continue;
-            for (uint32_t ev : read_adj[r]) {
-                uint32_t v = obs[ev].locus_idx;
-                if (v <= u) continue;
-                if (tag[v]!=u) {
+    {
+        phase::Signs signs;
+        const bool packed=signs.build(n_reads,locus_adj,is_anchor_het,obs);
+        std::vector<std::vector<uint32_t>> read_adj;
+        if(!packed) {
+            signs={};
+            read_adj.resize(n_reads);
+            for(uint32_t e=0;e<obs.size();++e)
+                if(is_anchor_het[obs[e].locus_idx] && std::abs(obs[e].llr)>=1.)
+                    read_adj[obs[e].read_idx].push_back(e);
+        }
+        std::vector<double> strength(n_loci);
+        std::vector<uint32_t> tag(n_loci,n_loci), touched;
+        for(uint32_t u=0;u<n_loci;++u) {
+            if(!is_anchor_het[u])continue;
+            touched.clear();
+            auto add=[&](uint32_t v,double amount) {
+                if(tag[v]!=u) {
                     tag[v]=u;
                     strength[v]=0.;
                     touched.push_back(v);
                 }
-                double lv = obs[ev].llr;
-                double sgn = ((lu > 0) == (lv > 0)) ? 1.0 : -1.0;
-                strength[v] += sgn * std::min(std::abs(lu), std::abs(lv));
+                strength[v]+=amount;
+            };
+            if(packed)signs.each(u,add);
+            else for(auto eu:locus_adj[u]) {
+                double lu=obs[eu].llr;
+                if(std::abs(lu)<1.)continue;
+                for(auto ev:read_adj[obs[eu].read_idx]) {
+                    uint32_t v=obs[ev].locus_idx;
+                    if(v<=u)continue;
+                    double lv=obs[ev].llr;
+                    double w=std::min(std::abs(lu),std::abs(lv));
+                    add(v,(lu>0)==(lv>0)?w:-w);
+                }
             }
-        }
-        // Same addition order and sorted edge emission as an ordered map.
-        std::sort(touched.begin(),touched.end());
-        for (auto v:touched) {
-            if (std::abs(strength[v])>=3.5) anc_edges.push_back({u,v,std::llround(strength[v]*1e6)});
+            // Equal sort keys must still reach Kruskal in identical order.
+            std::sort(touched.begin(),touched.end());
+            for(auto v:touched) {
+                double w=strength[v];
+                if(packed)w*=std::min(signs.weight[u],signs.weight[v]);
+                if(std::abs(w)>=3.5)anc_edges.push_back({u,v,std::llround(w*1e6)});
+            }
         }
     }
     // Precompute locus degrees for exact RC-symmetric tie-breaking (strict weak ordering guaranteed!)
@@ -182,7 +352,7 @@ inline CavityResult run_cavity_bp(
     std::vector<uint32_t> touched_reads;
 
     // Per-read (comp_id, total_v_sum) for reads touching each component (typically 0 or 1 entry per read).
-    std::vector<std::vector<std::pair<int32_t, double>>> read_comp_h(n_reads);
+    phase::Blocks read_comp_h(n_reads);
     std::vector<double> read_best_abs(n_reads, 0.0);
 
     static constexpr double TANH_CAP = 1.0 - 1e-12;
@@ -289,8 +459,12 @@ inline CavityResult run_cavity_bp(
         return 0.0;
     };
 
-    // Strictly leave-one-locus-out cavity statistics for every candidate locus b within a single Z_2 gauge.
+    std::vector<int64_t> anchors;
+    anchors.reserve(comps.size());
+    for (const auto& comp : comps) anchors.push_back(comp.ps_id);
+    // Anchors (including isolated ones) have explicit observations.
     for (uint32_t b = 0; b < n_loci; ++b) {
+        if (locus_adj[b].empty()) continue;
         auto& lc = res.loci[b];
         int32_t best_cid = comp_of[b];
         if (best_cid < 0) {
@@ -301,13 +475,7 @@ inline CavityResult run_cavity_bp(
                     if (std::abs(pr.second) >= 0.15) c_votes[pr.first]++;
                 }
             }
-            int max_v = 0;
-            for (const auto& kv : c_votes) {
-                if (kv.second > max_v || (kv.second == max_v && best_cid >= 0 && comps[kv.first].ps_id < comps[best_cid].ps_id)) {
-                    max_v = kv.second;
-                    best_cid = kv.first;
-                }
-            }
+            best_cid = phase::best(c_votes, anchors);
         }
         if (best_cid < 0) continue;
         int64_t best_ps = comps[best_cid].ps_id;
@@ -318,46 +486,13 @@ inline CavityResult run_cavity_bp(
             const auto& o = obs[idx];
             double h_tot = get_read_h_in_comp(o.read_idx, best_cid);
             double h_r2b = h_tot - (is_self_anc ? v_b2r[first++] : 0.0);
-            if (std::abs(h_r2b) < 1e-4) continue;
-            double p_h0 = 1.0 / (1.0 + std::exp(-std::clamp(2.0 * h_r2b, -24.0, 24.0)));
-            double conf = std::abs(2.0 * p_h0 - 1.0);
-            if (conf < 1e-4) continue;
-
-            lc.t0_w += p_h0;
-            lc.t1_w += (1.0 - p_h0);
-            if (o.is_alt) {
-                lc.a0_w += p_h0;
-                lc.a1_w += (1.0 - p_h0);
-            }
-            if (conf >= 0.64) {
-                if (p_h0 >= 0.5) {
-                    lc.t0++; if (o.is_alt) lc.a0++;
-                    if (o.strand == 0)      { lc.t0_s0++; if (o.is_alt) lc.a0_s0++; }
-                    else if (o.strand == 1) { lc.t0_s1++; if (o.is_alt) lc.a0_s1++; }
-                    else { lc.t0_s0++; lc.t0_s1++; if (o.is_alt) { lc.a0_s0++; lc.a0_s1++; } }
-                } else {
-                    lc.t1++; if (o.is_alt) lc.a1++;
-                    if (o.strand == 0)      { lc.t1_s0++; if (o.is_alt) lc.a1_s0++; }
-                    else if (o.strand == 1) { lc.t1_s1++; if (o.is_alt) lc.a1_s1++; }
-                    else { lc.t1_s0++; lc.t1_s1++; if (o.is_alt) { lc.a1_s0++; lc.a1_s1++; } }
-                }
-            }
+            phase::count(lc, phase::probability(h_r2b), o.strand, o.is_alt);
         }
-
-        lc.log_cav_het = cavity_exchangeability_log_bf(lc.a0, lc.t0, lc.a1, lc.t1, false);
-        lc.log_cav_mos = cavity_exchangeability_log_bf(lc.a0, lc.t0, lc.a1, lc.t1, true);
-
-        if (best_ps >= 0 && (lc.t0 + lc.t1) >= 2) {
-            double f0 = (lc.t0 > 0) ? static_cast<double>(lc.a0) / lc.t0 : 0.0;
-            double f1 = (lc.t1 > 0) ? static_cast<double>(lc.a1) / lc.t1 : 0.0;
-            if (f0 > f1 + 0.25 && lc.a0 >= 1) {
-                lc.phase = +1;
-                lc.ps_id = best_ps;
-            } else if (f1 > f0 + 0.25 && lc.a1 >= 1) {
-                lc.phase = -1;
-                lc.ps_id = best_ps;
-            }
-        }
+        phase::finish(lc, best_ps);
+    }
+    if (readout) {
+        readout->blocks = std::move(read_comp_h);
+        readout->anchors = std::move(anchors);
     }
 
     return res;

@@ -7,6 +7,19 @@ namespace hap {
 struct Feat {
     float wa = 0, wa2 = 0, wr = 0, ld = 0, vaf = 0, vaf1 = 0, vaf2 = 0, ka = 0, kr = 0, mqa = 0, mqr = 0, cla = 0;
     int na = 0, na2 = 0, nr = 0, s0_alt = 0, s1_alt = 0, s0_alt2 = 0, s1_alt2 = 0;
+    // takes over what is written to the record
+    void count(const Feat& f) {
+        na = f.na;
+        na2 = f.na2;
+        nr = f.nr;
+        s0_alt = f.s0_alt;
+        s1_alt = f.s1_alt;
+        s0_alt2 = f.s0_alt2;
+        s1_alt2 = f.s1_alt2;
+        vaf = f.vaf;
+        vaf1 = f.vaf1;
+        vaf2 = f.vaf2;
+    }
     void swap_alts() {
         std::swap(wa, wa2);
         std::swap(vaf1, vaf2);
@@ -272,16 +285,29 @@ struct Hot {
 };
 // log evidence (relative to all-ref) that alt support is confined to one suspicious read subset: [0] one strand, [1] ends of the reads, [2] one
 // molecule family, [3] reads that align only in part, [4] a small unstructured fraction, [5] errors of an error-prone place
-static constexpr int NSTR = 12;  // strengths of damage at read ends: weights of equal size under Jeffreys' law
+inline const std::array<double, NSTR>& strengths() {
+    static const std::array<double, NSTR> c = [] {
+        std::array<double, NSTR> c;
+        for (int m = 0; m < NSTR; ++m) {
+            const double z = std::sin(1.5707963267948966 * (m + 0.5) / NSTR);
+            c[m] = z * z;
+        }
+        return c;
+    }();
+    return c;
+}
 // its reach runs in octaves from four bases to a quarter of a read
 inline int reaches(int span) {
     int n = 0;
     for (double w = 4; w <= std::max(4.0, 0.25 * span); w *= 2) ++n;
     return n;
 }
-// span: length of a typical read; lend: log-frequency of every reach and strength of damage at read ends; cell: the evidence for each of them
+// span: length of a typical read; lend: log-frequency of every reach and strength of damage at read ends, side: of the rates of artefacts of one
+// strand; cell, row: the evidence for each of them
 inline std::array<double, NART> confined(const std::vector<ObsR>& o, int span, double b_stray, double b_hot, double apart,
-                                         const std::vector<double>& lend, std::vector<float>* cell = nullptr) {
+                                         const std::vector<double>& lend, const std::array<double, NSTR>& side, std::vector<float>* cell = nullptr,
+                                         std::array<float, NSTR>* row = nullptr) {
+    const auto& CQ = strengths();
     const auto fams = families((int)o.size(), [&](int i) { return o[i].fam; });
     auto part = [&](auto in) {
         std::vector<Family> F;
@@ -320,19 +346,38 @@ inline std::array<double, NART> confined(const std::vector<ObsR>& o, int span, d
         }
     }
     if (!(k > 0)) return t;
-    if ((np && nm) || np + nm < N)
-        t[0] = lse(bb([](const ObsR& x) { return x.rev == 0; }), bb([](const ObsR& x) { return x.rev == 1; })) - std::log(2.0);
+    if (row) row->fill((float)NEG);
+    // the reads of one strand show it, at a rate of its own at every place. How often each rate occurs is learned from the sample
+    if ((np && nm) || np + nm < N) {
+        std::array<double, NSTR> z;
+        z.fill(NEG);
+        for (int v = 0; v < 2; ++v) {
+            double k = 0, n = 0, s = 0;
+            for (auto& x : o)
+                if (x.rev == v) {
+                    n += x.w;
+                    if (x.d > 0) {
+                        k += x.w;
+                        s += x.d;
+                    }
+                }
+            if (!(k > 0)) continue;
+            const auto F = part([&](const ObsR& x) { return x.rev == v; });
+            for (int q = 0; q < NSTR; ++q) {
+                double y = s + k * std::log(CQ[q]) + (n - k) * std::log1p(-CQ[q]);
+                for (auto& f : F) y += kin(f, CQ[q], apart);
+                z[q] = lse(z[q], y);
+            }
+        }
+        for (int q = 0; q < NSTR; ++q) {
+            z[q] -= std::log(2.0);
+            t[0] = lse(t[0], z[q] + side[q]);
+            if (row) (*row)[q] = (float)z[q];
+        }
+    }
     // Damage at read ends hits a read with chance c g(d), d bases from its end: g = 1 / (1 + (d / w)^4), with a strength c and a reach w of its own
     // at every place. How often each of them occurs is learned from the sample
     {
-        static const std::array<double, NSTR> CQ = [] {
-            std::array<double, NSTR> c;
-            for (int m = 0; m < NSTR; ++m) {
-                const double z = std::sin(1.5707963267948966 * (m + 0.5) / NSTR);
-                c[m] = z * z;
-            }
-            return c;
-        }();
         const int nz = reaches(span);
         double z = NEG, w = 4;
         if (cell) cell->assign((size_t)nz * NSTR, 0.f);

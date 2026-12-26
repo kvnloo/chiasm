@@ -92,11 +92,10 @@ struct Foreign {
     }
     double base(const Call& c) const { return base(c, split(c)); }
     double base(const Call& c, const Bal& l) const {  // log P(counts | foreign) - log P(counts | home)
-        const double A = std::max(0.3, (double)c.ft.wa + c.ft.wa2), R = c.ft.wr, T = A + R,
-                     ch = std::lgamma(T + 1) - std::lgamma(A + 1) - std::lgamma(R + 1);
+        const double A = std::max(0.3, (double)c.ft.wa + c.ft.wa2), R = c.ft.wr, T = A + R, ch = lgam(T + 1) - lgam(A + 1) - lgam(R + 1);
         return lnn(R + 0.5, D0, sg) - std::log(std::max(A, 1.0) * 4.6) - (lnn(T, D0, sg) + ch + mixed(l));
     }
-    int qr(const Call& c) const { return c.ft.nr < 1 || c.ft.wr < 1 ? NM2 - 1 : bmq(c.ft.mqr); }
+    int qr(const Call& c) const { return c.ft.wr < 1 ? NM2 - 1 : bmq(c.ft.mqr); }
     // S: calls of the whole sample; depth: that at a typical read; D: how many places have each depth
     template <class Depth>
     void fit(const std::vector<const Call*>& S, double depth, const Depth& D) {

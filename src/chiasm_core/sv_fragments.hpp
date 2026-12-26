@@ -140,16 +140,15 @@ public:
 // the overlap correction: adjacent words on one read are not new votes.
 class Occupancy {
     const double rate,dispersion,prior;
-    const bool haploid;
 public:
+    const bool haploid;
     const int width;
     const double span,expected,background,penalty;
     Occupancy(const ChannelModel& cm,bool one_copy)
         : rate(cm.mean_rlen),dispersion(cm.phi_depth),prior(cm.junction_log_odds),
           haploid(one_copy),width(int(std::ceil(rate/2))),
           span((rate-width+1)*std::pow(1.-substitution(cm),width)),
-          expected(cm.median_depth*(static_cast<double>(one_copy ? 1 : 2)/std::max(1,cm.median_depth_ploidy))*span/rate),
-          background(cm.eps_chim),
+          expected(cm.expected_depth(one_copy ? 1 : 2)*span/rate),background(cm.eps_chim),
           penalty(-.5*std::log1p(expected)) {}
     // Negative-binomial log likelihood relative to its saturated value.
     double cost(double n,double mean) const {
@@ -291,18 +290,114 @@ struct Census {
     }
 };
 
+
+// Count exact, mapped two-anchor words with differences of prefix counts.
+// A whole read advances the two endpoints once; an indel or mismatch
+// interrupts the count.  No array lasts longer than one reference tile.
+using Apertures=std::vector<std::pair<std::int64_t,std::int64_t>>;
+class Depletion {
+    const int width;
+    const std::int64_t origin;
+    const std::string_view ref;
+    std::vector<int> difference;
+    void interval(std::int64_t p,int n) {
+        if(n<width) return;
+        auto a=std::max<std::int64_t>(0,p-origin);
+        auto b=std::min<std::int64_t>(ref.size(),p+n-width+1-origin);
+        if(a<b){ ++difference[a]; --difference[b]; }
+    }
+public:
+    Depletion(const ChannelModel& cm,std::int64_t lo,std::string_view text)
+        : width(2*word_size(cm)),origin(lo),ref(text),
+          difference(cm.is_paired && cm.mean_rlen>=width && !text.empty()?text.size()+1:0) {}
+    void observe(const bam1_t* b,const Read& read) {
+        if(difference.empty() || !read.quality || read.unplaced) return;
+        if(read.exact) { interval(read.begin,int(read.bases.size()));return; }
+        // An aligner may describe one exact run as any interleaving of
+        // M and = operations. Only a gap, mismatch or unknown letter can
+        // end it. In particular, do not discard a series of short M's.
+        auto p=b->core.pos;
+        int i=0,run=0;
+        auto close=[&](std::int64_t end){
+            if(run) interval(end-run,run);
+            run=0;
+        };
+        const auto* cigar=bam_get_cigar(b);
+        for(std::uint32_t t=0;t<b->core.n_cigar;++t) {
+            int op=bam_cigar_op(cigar[t]),n=bam_cigar_oplen(cigar[t]);
+            bool query=bam_cigar_type(op)&1,reference=bam_cigar_type(op)&2;
+            if(query && n>int(read.bases.size())-i)
+                throw std::runtime_error("Invalid CIGAR sequence length");
+            if(query && reference) {
+                for(int j=0;j<n;++j) {
+                    auto x=p+j-origin;
+                    if(x>=0 && x<std::int64_t(ref.size()) && ref[x]!='N' && ref[x]==read.bases[i+j]) ++run;
+                    else close(p+j);
+                }
+            } else if(query || reference) close(p);
+            if(query)i+=n;
+            if(reference)p+=n;
+        }
+        close(p);
+    }
+    // Log-odds for a copy deficit vs expected depth, with the same
+    // negative-binomial observation as the marker channel. Each read can
+    // cover many consecutive offsets: divide by that expected exposure.
+    void finish(const ChannelModel& cm,const std::string& chrom,std::int64_t first,std::int64_t last,
+                Apertures& out) {
+        if(difference.empty() || !std::isfinite(cm.junction_log_odds)) return;
+        double span=(cm.mean_rlen-width+1)*std::pow(1.-substitution(cm),width);
+        const double phi=cm.phi_depth;
+        const double mu_d=cm.expected_depth(2)*span/cm.mean_rlen, mu_h=cm.expected_depth(1)*span/cm.mean_rlen;
+        const double frac_d=(1.+cm.eps_chim)*.5, frac_h=cm.eps_chim;
+        const double alt_d=mu_d*frac_d, alt_h=mu_h*frac_h;
+        if(!(mu_d>0. && alt_d>0. && alt_d<mu_d && mu_h>0. && alt_h>0. && alt_h<mu_h)) return;
+        const double lf_d=std::log(frac_d), lf_h=std::log(frac_h);
+        const double st_d=phi?std::log((1.+alt_d*phi)/(1.+mu_d*phi)):0.;
+        const double st_h=phi?std::log((1.+alt_h*phi)/(1.+mu_h*phi)):0.;
+        const int n=int(ref.size());
+        // Once the prefix count has consumed a difference, that slot is
+        // free to hold the optimal tract's start for the backward pass.
+        auto& from=difference;
+        double inside=-INFINITY,complete=0.;
+        int depth=0,begin=-1,age=0;
+        for(int i=0;i+width<=n;++i) {
+            depth+=difference[i];
+            from[i]=-1;
+            if(!i) for(int j=0;j<width-1;++j) age=ref[j]=='N'?0:age+1;
+            age=ref[i+width-1]=='N'?0:age+1;
+            if(age<width){inside=-INFINITY;continue;}
+            if(inside<complete-cm.junction_log_odds){inside=complete-cm.junction_log_odds;begin=i;}
+            const bool hap=(cm.ploidy_at(chrom,origin+i)==1);
+            double gain=depth*(hap?lf_h:lf_d);
+            if(phi) gain-=(depth+1./phi)*(hap?st_h:st_d);
+            else gain+=(hap?(mu_h-alt_h):(mu_d-alt_d));
+            inside+=gain/span;
+            if(inside>complete){complete=inside;from[i]=begin;}
+        }
+        for(int i=n-width;i>=0;) {
+            if(from[i]<0){--i;continue;}
+            int j=from[i];
+            if(origin+j>=first && origin+j<last) out.emplace_back(origin+j,origin+i+width);
+            i=j-1;
+        }
+    }
+};
 class Stream {
     using Row=std::vector<Read>;
     const ChannelModel& model;
-    const Occupancy odds_dip,odds_hap;
-    const std::string chrom;
+    std::string chrom;
+    const Occupancy odds_dip;
+    const Occupancy odds_hap;
     const int k,length;
     const int64_t pad,reach;
     std::vector<Seed> pending,active;
     Copies& output;
+    Depletion depletion;
+    Apertures detected;
 
-    const Occupancy& odds_at(int64_t pos) const {
-        return (model.ploidy_at(chrom,pos)==1) ? odds_hap : odds_dip;
+    const Occupancy& odds_at(int64_t pos0) const {
+        return (model.ploidy_at(chrom, pos0) == 1) ? odds_hap : odds_dip;
     }
 
     void identify(const Row& rows,std::span<const Seed> seeds,
@@ -369,6 +464,7 @@ class Stream {
     void reconstruct(const Row& rows,std::span<const Seed> seeds,
                      const std::string& genome,int64_t origin) {
         int64_t a=seeds.front().cut,b=seeds.back().cut;
+        if(model.is_paired) detected.emplace_back(a,b);
         auto lo=std::max(origin,a-pad),hi=std::min(origin+int64_t(genome.size()),b+pad);
         std::vector<size_t> ids;
         for(size_t i=0;i<rows.size() && rows[i].begin<b+reach;++i)
@@ -381,17 +477,23 @@ class Stream {
         if(!proposals.empty()) nominate(odds_at(std::midpoint(a,b)),proposals,genome,origin,lo,hi,rows,ids,output);
     }
 public:
-    Stream(const ChannelModel& cm,const std::string& contig,Copies& out)
-        : model(cm),odds_dip(cm,false),odds_hap(cm,true),chrom(contig),k(word_size(cm)),
-          length(int(std::round(cm.mean_rlen))),
+    Stream(const ChannelModel& cm,std::string chrom_name,Copies& out,
+           std::int64_t origin=0,std::string_view reference={})
+        : model(cm),chrom(std::move(chrom_name)),odds_dip(cm,false),odds_hap(cm,true),k(word_size(cm)),length(int(std::round(cm.mean_rlen))),
           pad(halo(cm)),reach(std::min<int64_t>(pad,int64_t(std::ceil(std::max(cm.mean_rlen,cm.ins_mean))))),
-          output(out) {}
+          output(out),depletion(cm,origin,reference) {}
+
+    Apertures apertures(std::int64_t first,std::int64_t last) && {
+        depletion.finish(model,chrom,first,last,detected);
+        return std::move(detected);
+    }
 
     // These centers are for *paired* fragment extension. Unplaced mates
     // are already present in the library, in both possible orientations.
     void mark(const bam1_t* b,const Read& read,size_t rid,int64_t lo,int64_t hi,
               const std::string& genome,int64_t origin) {
         const auto& x=b->core;
+        depletion.observe(b,read);
         if(!(x.flag&BAM_FPAIRED) || x.qual<min_mapq || read.exact || x.l_qseq<2*k) return;
         const int n=x.l_qseq;
         auto put=[&](int64_t p,int index){

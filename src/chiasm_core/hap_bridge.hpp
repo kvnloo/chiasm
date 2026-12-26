@@ -3,6 +3,7 @@
 // (namespace hap) into CHIASM's unified VcfRecord & VCF/trio pipeline.
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -15,36 +16,10 @@
 
 namespace chiasm {
 
-template <typename VcfRecT, typename CallCfgT>
-inline void collect_hap_small_variants(
-    const CallCfgT& cfg,
-    std::vector<VcfRecT>& out_recs,
-    std::vector<std::pair<std::string, int64_t>>& out_contigs,
-    bool pass_only = false,
-    hap::PloidyMap* out_ploidy = nullptr
-) {
-    out_recs.clear();
-    out_contigs.clear();
-    if (out_ploidy) out_ploidy->clear();
-
-    hap::Options hop;
-    hop.bam = cfg.bam_path;
-    hop.ref = cfg.ref_path;
-    hop.out = cfg.out_vcf;
-    hop.region = cfg.region;
-    hop.threads = std::max(1, cfg.threads);
-    hop.verbose = cfg.verbose;
-
-    std::vector<hap::Call> hcalls;
-    hap::collect_germline(hop, hcalls, out_contigs, out_ploidy);
-
-    hap::Files F;
-    F.open(cfg.bam_path, cfg.ref_path);
-    std::vector<std::string> tid_names(F.hdr->n_targets);
-    for (int t = 0; t < F.hdr->n_targets; ++t) {
-        tid_names[t] = F.hdr->target_name[t];
-    }
-
+template <typename VcfRecT>
+inline void append_hap_records(const std::vector<hap::Call>& hcalls,
+                               const std::vector<std::string>& tid_names,
+                               std::vector<VcfRecT>& out_recs, bool pass_only) {
     out_recs.reserve(hcalls.size());
     for (const auto& c : hcalls) {
         if (c.tid < 0 || c.tid >= (int)tid_names.size() || c.alt.empty()) continue;
@@ -118,6 +93,7 @@ inline void collect_hap_small_variants(
             r.af = std::clamp(static_cast<double>(c.ft.vaf1), 0.0, 1.0);
             r.af2 = 0.0;
         }
+        r.dp = std::max(r.dp, r.ad_ref + r.ad_alt1 + r.ad_alt2);
         r.log_bf_net = c.qual * (hap::LN10 / 10.0);
         r.filter = std::move(filt);
         r.ps_id = -1;
@@ -181,6 +157,65 @@ inline void collect_hap_small_variants(
         }
         out_recs.push_back(std::move(r));
     }
+}
+
+inline void infer_hap_ploidy_map(
+    const std::string& bam_path,
+    const std::string& ref_path,
+    const std::string& region,
+    int threads,
+    hap::PloidyMap& out_ploidy
+) {
+    out_ploidy.clear();
+    hap::Options hop;
+    hop.bam = bam_path;
+    hop.ref = ref_path;
+    hop.region = region;
+    hop.threads = std::max(1, threads);
+    hop.verbose = false;
+    std::vector<hap::Call> dummy;
+    std::vector<std::pair<std::string, int64_t>> contigs;
+    hap::collect_germline(hop, dummy, contigs, &out_ploidy, {}, /*ploidy_only=*/true);
+}
+
+template <typename VcfRecT, typename CallCfgT>
+inline void collect_hap_small_variants(
+    const CallCfgT& cfg,
+    std::vector<VcfRecT>& out_recs,
+    std::vector<std::pair<std::string, int64_t>>& out_contigs,
+    bool pass_only = false,
+    hap::PloidyMap* out_ploidy = nullptr,
+    const std::function<void(int)>& consume = {}
+) {
+    out_recs.clear();
+    out_contigs.clear();
+    if (out_ploidy) out_ploidy->clear();
+
+    hap::Options hop;
+    hop.bam = cfg.bam_path;
+    hop.ref = cfg.ref_path;
+    hop.out = cfg.out_vcf;
+    hop.region = cfg.region;
+    hop.threads = std::max(1, cfg.threads);
+    hop.verbose = cfg.verbose;
+
+    std::vector<hap::Call> hcalls;
+
+    hap::Files F;
+    F.open(cfg.bam_path, cfg.ref_path);
+    std::vector<std::string> tid_names(F.hdr->n_targets);
+    for (int t = 0; t < F.hdr->n_targets; ++t) {
+        tid_names[t] = F.hdr->target_name[t];
+    }
+
+    hap::collect_germline(hop, hcalls, out_contigs, out_ploidy, [&](int through) {
+        append_hap_records(hcalls, tid_names, out_recs, pass_only);
+        decltype(hcalls)().swap(hcalls);
+        if (consume) {
+            consume(through);
+            out_recs.clear();
+        }
+    });
 }
 
 }  // namespace chiasm

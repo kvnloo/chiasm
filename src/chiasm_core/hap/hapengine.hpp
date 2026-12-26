@@ -13,12 +13,9 @@ struct Options {
     int threads = 4;
     bool verbose = false;
 };
-// a chunk, the bytes of the file that hold it, and how many of its positions four reads or more may cover
 struct Job {
     int tid, b, e;
-    double bytes = 1, hold = 0;
-    double first_guess() const { return std::min<double>(e - b, bytes / 4); }
-};
+};  // a chunk
 // The chunks of a file. Where all of them fit in memory at once, one for every thread, they are loaded once and used by every step
 struct Source {
     const Options& O;
@@ -35,6 +32,7 @@ void each_chunk(Source& S, const std::vector<Job>& v, int pad, const Model& md, 
     {
         Files G;
         Engine E(md, gp);
+        ChunkData C;
         auto guard = [&](auto f) {
             if (bad) return;
             try {
@@ -54,7 +52,6 @@ void each_chunk(Source& S, const std::vector<Job>& v, int pad, const Model& md, 
             guard([&] {
                 const Job& j = v[i];
                 const std::array<int, 4> key{j.tid, j.b, std::max(0, j.b - pad), std::min(G.length(j.tid), j.e + pad)};
-                ChunkData C;
                 bool got = false;
                 if (S.keep) {
 #pragma omp critical(hap_held)
@@ -78,16 +75,14 @@ void each_chunk(Source& S, const std::vector<Job>& v, int pad, const Model& md, 
     if (err) std::rethrow_exception(err);
 }
 // mm, tot, one: wrong bases, all bases and bases that one mate alone shows, by quality; cov, covn, cov4: bases on, positions with at least one read,
-// with at least four; d: how many positions have each depth; plain: covered positions outside repeats; seen: sum over the covered positions of the
-// chance that a heterozygous site shows its alternative; lone: expected number of heterozygous sites that show a single alternative read
+// with at least four; d: how many positions have each depth; plain: how many of those with four lie outside repeats; seen: sum over these positions
+// of the chance that a heterozygous site shows its alternative; lone: expected number of heterozygous sites that show a single alternative read
 struct Cal {
     std::array<double, 94> mm{}, tot{}, one{};
     double bases = 0, clips = 0, gaps = 0, gapext = 0, cov = 0, covn = 0, cov4 = 0, snps = 0, plain = 0, lone = 0, seen = 0;
     std::vector<int> span;
     Engine::Depth d;
-    // bases by 5-mer and quality, bases read by 5-mer (direction of the read), covered positions by trinucleotide (both strands together)
-    std::vector<double> t5, m5;
-    std::array<double, 32> n3{};
+    std::array<double, 32> n3{};  // covered positions by trinucleotide (both strands together)
     void add(const Cal& k) {
         for (int q = 0; q < 94; ++q) {
             mm[q] += k.mm[q];
@@ -108,13 +103,16 @@ struct Cal {
         d.add(k.d);
         lone += k.lone;
         span.insert(span.end(), k.span.begin(), k.span.end());
-        if (t5.empty()) {
-            t5 = k.t5;
-            m5 = k.m5;
-        } else if (!k.t5.empty()) {
-            for (size_t i = 0; i < t5.size(); ++i) t5[i] += k.t5[i];
-            for (size_t i = 0; i < m5.size(); ++i) m5[i] += k.m5[i];
-        }
+    }
+};
+// Bases by 5-mer and quality, and bases read by 5-mer (direction of the read), in units of 2^-28: whole numbers add up to the same whichever thread
+// adds them
+struct Mers {
+    static constexpr double ONE = 1 << 28;
+    std::vector<int64_t> t = std::vector<int64_t>(1024 * 94, 0), m = std::vector<int64_t>(4096, 0);
+    void add(const Mers& o) {
+        for (size_t i = 0; i < t.size(); ++i) t[i] += o.t[i];
+        for (size_t i = 0; i < m.size(); ++i) m[i] += o.m[i];
     }
 };
 
@@ -122,19 +120,27 @@ struct Cal {
 // Differences at positions that do not look like a variant are errors, with two exceptions. Reads of foreign copies bring clusters of differences: a
 // position counts the less the more variants are seen within 1 kb of it. And in shallow data a heterozygous site often shows its alternative once:
 // for every site where 2 to n - 2 of n reads show it, there are n / (2^n - 2 n - 2) sites where one read does
-inline void calib_chunk(const ChunkData& C, Cal& K) {
-    K.t5.assign(1024 * 94, 0);
-    K.m5.assign(1024 * 4, 0);
-    const int W = C.we - C.wb;
-    std::vector<std::array<uint16_t, 4>> c(W);
-    std::vector<uint16_t> n(W, 0);
+inline void calib_chunk(const ChunkData& C, Cal& K, Mers& five) {
+    const int W = C.we - C.wb, b0 = C.beg - C.wb, e0 = std::min(W, C.end - C.wb);
+    static thread_local std::vector<std::array<uint16_t, 4>> c;
+    static thread_local std::vector<uint16_t> n;
+    static thread_local std::vector<double> wt;
+    static thread_local std::vector<int16_t> fw, rv;
+    if ((int)n.size() < W) {
+        c.resize(W);
+        n.resize(W);
+        wt.resize(W);
+    }
+    for (auto& w : C.cov) {
+        std::fill(c.begin() + w[0], c.begin() + w[1], std::array<uint16_t, 4>{});
+        std::fill(n.begin() + w[0], n.begin() + w[1], 0);
+        std::fill(wt.begin() + w[0], wt.begin() + w[1], 0.0);
+    }
+    C.fives(fw, rv);
     auto each = [&](const Rd& r, auto fn) {
-        for (auto& b : r.m)
-            for (int x = std::max(0, C.wb - b.r); x < b.len && b.r + x < C.we; ++x) {
-                int q = b.q + x;
-                if (q < r.qb || q >= r.qe || r.q[q] < 3 || r.s[q] > 3 || r.shadow(q)) continue;
-                fn(b.r + x - C.wb, q);
-            }
+        C.each_base(r, [&](int p, int q) {
+            if (r.q[q] >= 3 && r.s[q] < 4 && !r.shadow(q)) fn(p, q);
+        });
     };
     for (auto& r : C.rd) {
         K.span.push_back(r.end - r.pos);
@@ -155,38 +161,33 @@ inline void calib_chunk(const ChunkData& C, Cal& K) {
             }
         return mx;
     };
-    auto mer = [&](int p, bool rev) {
-        if (p < 2 || p + 2 >= W) return -1;
-        int f = 0;
-        for (int k = -2; k <= 2; ++k) {
-            const int b = C.rb[rev ? p - k : p + k];
-            if (b > 3) return -1;
-            f = f * 4 + (rev ? 3 - b : b);
-        }
-        return f;
-    };
-    // positions that look like errors only; number of those that look like a variant before a position
-    std::vector<char> ok(W, 0);
-    std::vector<int> nv(W + 1, 0);
+    // vs: positions that look like a variant; wt: weight of those that look like errors only
     std::vector<int> vs;
-    for (int p = 0; p < W; ++p) {
-        nv[p + 1] = nv[p];
-        if (C.rb[p] > 3 || n[p] < 4) continue;
+    C.each_covered([&](int p) {
+        if (C.rb[p] > 3 || n[p] < 4) return;
         const int mx = most(p);
-        if (mx <= 1 || mx < 0.12 * n[p]) ok[p] = 1;
-        else {
-            ++nv[p + 1];
-            vs.push_back(p);
+        if (mx <= 1 || mx < 0.12 * n[p]) wt[p] = 1;
+        else vs.push_back(p);
+    });
+    // how many of them lie within 1 kb of p, which grows from call to call
+    struct Near {
+        const std::vector<int>& v;
+        size_t a = 0, b = 0;
+        int operator()(int p) {
+            while (b < v.size() && v[b] <= p + 1000) ++b;
+            while (a < b && v[a] < p - 1000) ++a;
+            return (int)(b - a);
         }
-    }
-    auto near = [&](int p) { return nv[std::min(W, p + 1001)] - nv[std::max(0, p - 1000)]; };
-    const int b0 = C.beg - C.wb, e0 = std::min(W, C.end - C.wb);
-    for (int p = b0; p < e0; ++p) {
-        if (C.rb[p] > 3 || !n[p]) continue;
+    } near{vs};
+    C.each_covered([&](int p) {
+        if (p < b0 || p >= e0) return;
+        if (wt[p] > 0) wt[p] = 1.0 / (1 + near(p));
+        if (C.rb[p] > 3 || !n[p]) return;
         K.cov += n[p];
         K.covn += 1;
         K.d.place(n[p], 1);
-        K.cov4 += n[p] >= 4;
+        if (n[p] < 4) return;
+        K.cov4 += 1;
         K.plain += C.tr_of[p] < 0;
         K.seen += 1 - std::exp2(-(double)n[p]);
         {
@@ -195,30 +196,34 @@ inline void calib_chunk(const ChunkData& C, Cal& K) {
         }
         const int mx = most(p);
         if (n[p] >= 8 && mx >= 0.3 * n[p] && mx >= 4) K.snps += 1;
-    }
+    });
     for (auto& r : C.rd) {
         if (r.w < 0.99) continue;
+        const auto& X = r.rev ? rv : fw;
         each(r, [&](int p, int q) {
-            if (p < b0 || p >= e0 || !ok[p]) return;
-            const double w = 1.0 / (1 + near(p));
-            K.tot[r.q[q]] += w;
-            if (r.strand(q) < 2) K.one[r.q[q]] += w;
-            if (r.s[q] != C.rb[p]) K.mm[r.q[q]] += w;
-            const int f = mer(p, r.rev);
+            const double w = wt[p];
+            if (!(w > 0) || p < b0 || p >= e0) return;
+            const int Q = r.q[q];
+            K.tot[Q] += w;
+            if (r.strand(q) < 2) K.one[Q] += w;
+            if (r.s[q] != C.rb[p]) K.mm[Q] += w;
+            const int f = X[p];
             if (f < 0) return;
-            K.t5[(size_t)f * 94 + r.q[q]] += w;
-            K.m5[(size_t)f * 4 + (r.rev ? 3 - r.s[q] : r.s[q])] += w;
+            const int64_t u = (int64_t)(w * Mers::ONE + 0.5);
+            five.t[(size_t)f * 94 + Q] += u;
+            five.m[(size_t)f * 4 + (r.rev ? 3 - r.s[q] : r.s[q])] += u;
         });
     }
-    for (int p : vs) {
+    for (Near close{vs}; int p : vs) {
         int b = 0;
         const int mx = most(p, &b), m = n[p];
         if (p < b0 || p >= e0 || mx > m - 2 || m > 40) continue;
-        const double w = m / (std::exp2((double)m) - 2 * m - 2) / near(p);
+        const double w = m / (std::exp2((double)m) - 2 * m - 2) / close(p);
         K.lone += w;
-        for (int s = 0; s < 2; ++s) {
-            const int f = mer(p, s);
-            if (f >= 0) K.m5[(size_t)f * 4 + (s ? 3 - b : b)] -= 0.5 * w;
+        const int64_t u = (int64_t)(0.5 * w * Mers::ONE + 0.5);
+        if (fw[p] >= 0) {
+            five.m[(size_t)fw[p] * 4 + b] -= u;
+            five.m[(size_t)rv[p] * 4 + 3 - b] -= u;
         }
     }
     std::map<std::pair<int, int>, int> gp;
@@ -250,7 +255,7 @@ inline double nb_shape(const std::vector<std::array<double, 2>>& v) {
     for (double k = 0.25; k < 3000; k *= 2) {
         double s = 0;
         for (auto& x : v)
-            if (x[1] > 0) s += std::lgamma(x[0] + k) - std::lgamma(k) + k * std::log(k / (k + x[1])) + x[0] * std::log(x[1] / (k + x[1]));
+            if (x[1] > 0) s += lgam(x[0] + k) - lgam(k) + k * std::log(k / (k + x[1])) + x[0] * std::log(x[1] / (k + x[1]));
         if (s > best) {
             best = s;
             bk = k;
@@ -260,15 +265,15 @@ inline double nb_shape(const std::vector<std::array<double, 2>>& v) {
 }
 // Factor of every 5-mer on the error rate, for each wrong base: errors seen there, relative to those expected if all that were seen were spread by
 // the qualities alone. It is shrunk towards the factor of its substitution type, and that towards one, each by a gamma law of learned shape
-inline void fit_context5(const Cal& K, Model& md) {
+inline void fit_context5(const Mers& K, Model& md) {
     md.cx5.assign(4096, 1.f);
     std::vector<double> E(1024, 0.0), o(4096, 0.0);
     double O = 0, X = 0;
     for (int f = 0; f < 1024; ++f) {
-        for (int q = 3; q < 94; ++q) E[f] += K.t5[(size_t)f * 94 + q] * md.eq[q] / 3;
+        for (int q = 3; q < 94; ++q) E[f] += K.t[(size_t)f * 94 + q] / Mers::ONE * md.eq[q] / 3;
         for (int b = 0; b < 4; ++b)
             if (b != ((f >> 4) & 3)) {
-                O += o[f * 4 + b] = std::max(0.0, K.m5[(size_t)f * 4 + b]);
+                O += o[f * 4 + b] = std::max(0.0, K.m[(size_t)f * 4 + b] / Mers::ONE);
                 X += E[f];
             }
     }
@@ -316,24 +321,22 @@ struct Hetero {
         size_t all = 0;
         for (auto& r : C.rd) all += r.s.size();
         const uint64_t share = 1 + all / 20000000;
-        for (auto& r : C.rd) {
-            if (r.w < 0.99 || r.nh % share) continue;
-            E.trace(C, r, t, 4);
-            const int m = (int)t.lam.size();
-            for (float x : t.ew) n += x;
-            for (int a = 0; a < NT; ++a) {
-                Engine::around(t, TAU[a]);
-                for (int k = 0; k < NK; ++k) {
-                    const float z = (float)KAP[k];
-                    float b = 0;
-                    for (int i = 0; i < m; ++i) b += t.lam[i] * (t.S[i] + z) / (t.M[i] + z);
-                    B[a][k] += b;
-                }
-                for (int i = 0; i < m; ++i)
-                    if (t.ew[i] > 0)
-                        for (int k = 0; k < NK; ++k) A[a][k] += t.ew[i] * std::log((t.S[i] + KAP[k]) / (t.M[i] + KAP[k]));
+        float d[8];
+        for (int t = 0; t < 8; ++t) d[t] = (float)std::exp(-1 / TAU[std::min(t, NT - 1)]);
+        std::vector<float> work;
+        double a[8 * NK] = {}, b[8 * NK] = {};
+        for (auto& r : C.rd)
+            if (r.w >= 0.99 && r.nh % share == 0) {
+                E.trace(C, r, t, 4);
+                for (float x : t.ew) n += x;
+                work.resize(16 * t.lam.size());
+                loops().lens(t.lam.data(), t.ew.data(), (int)t.lam.size(), d, KAP, NK, work.data(), a, b);
             }
-        }
+        for (int t = 0; t < NT; ++t)
+            for (int k = 0; k < NK; ++k) {
+                A[t][k] += a[t * NK + k];
+                B[t][k] += b[t * NK + k];
+            }
     }
     void settle(Model& md) const {
         double best = NEG;
@@ -480,6 +483,38 @@ double over(const std::vector<Engine::SiteL>& S, const std::vector<Rates>& w, in
     for (double x : t) v += x;
     return v;
 }
+// Log-frequencies l of a law over rows of NSTR strengths, from the number a of sites that show each. The counts are drawn, by twenty sites, towards
+// their average over neighbouring rows and strengths, and that towards an even spread, by five
+inline void draw_law(const std::vector<double>& a, double* l) {
+    static const double wq[3] = {1, 0.5, 0.2}, wl[2] = {1, 0.3};
+    const int C = (int)a.size(), L = C / NSTR;
+    std::vector<double> b(C, 0.0);
+    double t = 0, n = 20;
+    for (double v : a) n += v;
+    // 3.84: sum of the weights
+    for (int i = 0; i < L; ++i)
+        for (int q = 0; q < NSTR; ++q)
+            for (int m = std::max(0, i - 1); m <= std::min(L - 1, i + 1); ++m)
+                for (int r = std::max(0, q - 2); r <= std::min(NSTR - 1, q + 2); ++r) {
+                    const double v = a[(size_t)m * NSTR + r] * wl[std::abs(m - i)] * wq[std::abs(r - q)] / 3.84;
+                    b[(size_t)i * NSTR + q] += v;
+                    t += v;
+                }
+    for (int k = 0; k < C; ++k) l[k] = std::log((a[k] + 20 * (b[k] + 5.0 / C) / (t + 5)) / n);
+}
+// The rates at which the reads of one strand show an artefact of that strand
+inline void learn_side(std::vector<Engine::SiteL>& S, const std::vector<Rates>& W, std::array<double, NSTR>& l) {
+    std::vector<double> a(NSTR, 0.0);
+    for (size_t i = 0; i < S.size(); ++i)
+        if (W[i][3] > 1e-3)
+            for (int q = 0; q < NSTR; ++q) a[q] += W[i][3] * std::exp(S[i].row[q] + l[q] - S[i].art[0]);
+    draw_law(a, l.data());
+    for (auto& x : S) {
+        double z = NEG;
+        for (int q = 0; q < NSTR; ++q) z = lse(z, x.row[q] + l[q]);
+        x.art[0] = z;
+    }
+}
 template <class G, class F>
 double pick(const G& grid, F f) {
     double bv = NEG, bx = grid[0];
@@ -594,8 +629,7 @@ inline void fit_rates(std::vector<Engine::SiteL>& S, double n, double seen, cons
             md.b_hom = pick(GB, [&](double g) { return over(S, W, 2, [&](const Engine::SiteL& x) { return stray(0, x.kr, x.n, g); }); });
             md.b_stray =
                 pick(GB, [&](double g) { return over(S, W, 7, [&](const Engine::SiteL& x) { return drawn(x.ka, x.n, x.fam, md.apart, 1, g); }); });
-            // Reach and strength of the damage at read ends. The counts are drawn, by twenty places, towards their average over neighbouring reaches
-            // and strengths, and that towards an even spread, by five
+            // Reach and strength of the damage at read ends, and the rates of artefacts of one strand
             {
                 size_t C = 0;
                 for (auto& x : S) C = std::max(C, x.cell.size());
@@ -604,22 +638,7 @@ inline void fit_rates(std::vector<Engine::SiteL>& S, double n, double seen, cons
                 for (size_t i = 0; i < (size_t)N; ++i)
                     if (W[i][4] > 1e-3 && S[i].cell.size() == C)
                         for (size_t k = 0; k < C; ++k) a[k] += W[i][4] * std::exp(S[i].cell[k] + md.lend[k] - S[i].art[1]);
-                static const double wq[3] = {1, 0.5, 0.2}, wl[2] = {1, 0.3};
-                const int L = (int)(C / NSTR);
-                std::vector<double> b(C, 0.0);
-                double t = 0;
-                // 3.84: sum of the weights
-                for (int l = 0; l < L; ++l)
-                    for (int q = 0; q < NSTR; ++q)
-                        for (int m = std::max(0, l - 1); m <= std::min(L - 1, l + 1); ++m)
-                            for (int r = std::max(0, q - 2); r <= std::min(NSTR - 1, q + 2); ++r) {
-                                const double v = a[(size_t)m * NSTR + r] * wl[std::abs(m - l)] * wq[std::abs(r - q)] / 3.84;
-                                b[(size_t)l * NSTR + q] += v;
-                                t += v;
-                            }
-                double n = 20;
-                for (double v : a) n += v;
-                for (size_t k = 0; k < C; ++k) md.lend[k] = std::log((a[k] + 20 * (b[k] + 5.0 / C) / (t + 5)) / n);
+                draw_law(a, md.lend.data());
                 for (auto& x : S)
                     if (x.cell.size() == C && C) {
                         double z = NEG;
@@ -627,6 +646,7 @@ inline void fit_rates(std::vector<Engine::SiteL>& S, double n, double seen, cons
                         x.art[1] = z;
                     }
             }
+            learn_side(S, W, md.side);
             md.b_hot = pick(GH, [&](double g) { return over(S, W, 8, [&](const Engine::SiteL& x) { return x.hot.lr(g); }); });
         }
     }
@@ -638,7 +658,7 @@ inline void fit_rates(std::vector<Engine::SiteL>& S, double n, double seen, cons
 }
 
 // The same for insertions and deletions outside repeats, over n covered positions. The rates start with two variants, those of a human genome
-inline void fit_gaps(const std::vector<Engine::SiteL>& S, double n, double seen, Model& md) {
+inline void fit_gaps(std::vector<Engine::SiteL>& S, double n, double seen, Model& md) {
     static constexpr int K = 3 + NART;
     const Rates p0{4.5e-5, 2.5e-5, 3e-7, 1e-6, 1e-6, 1e-7, 1e-7, 1e-6, 1e-6};
     auto pi = p0;
@@ -686,6 +706,7 @@ inline void fit_gaps(const std::vector<Engine::SiteL>& S, double n, double seen,
         const double now = settle(pi, em);
         if (now - top < 1) break;
         top = now;
+        learn_side(S, W, md.gside);
         md.even_gap.learn(
             [&](double g) { return over(S, W, 0, [&](const Engine::SiteL& x) { return Balance::at(x.ka, x.n, x.fam, md.apart, g); }); });
         static const std::array<double, 17> GH = [] {
@@ -771,6 +792,8 @@ struct CopyNumber {
     };
     // number of its places that can show a heterozygous site
     double seen(const Tile& t) const { return t.d.seen - (1 - shown) * t.d.below(shallow()); }
+    // unbiased covered bases of a tile (excluding stray off-target reads), used for depth medians so shallow 1-copy tiles are not downweighted by both(d)
+    double cov_seen(const Tile& t) const { return t.d.cov - (1 - shown) * t.d.cov_below(shallow()); }
     static Depth all(const std::vector<Tile>& T) {
         Depth D;
         for (auto& t : T) D.add(t.d);
@@ -780,11 +803,11 @@ struct CopyNumber {
     double typical(const std::vector<Tile>& T, const Even& by) const {
         Weighted v;
         for (auto& t : T)
-            if (t.d.seen > 0) v.push_back({by.mean(t.d), seen(t)});
+            if (t.d.seen > 0) v.push_back({by.mean(t.d), cov_seen(t)});
         return weighted_median(v);
     }
     static double lnb(double h, double mu, double k) {
-        return std::lgamma(h + k) - std::lgamma(k) - std::lgamma(h + 1) + k * std::log(k / (k + mu)) + h * std::log(mu / (k + mu));
+        return lgam(h + k) - lgam(k) - lgam(h + 1) + k * std::log(k / (k + mu)) + h * std::log(mu / (k + mu));
     }
     // log-likelihood of the heterozygous sites of a tile in one copy, and in two; expected from their density in the genome and from the homozygous
     // sites of the same tile
@@ -1039,6 +1062,8 @@ struct CopyNumber {
     }
 };
 
+// Everything that is learned from a file before its variants are called. pad: context on both sides of a chunk, one typical read; cdep, local: typical
+// depth of every contig with calls, and the law of foreign copies there
 // Contig-level copy number plus any 200-kb stretches of a single-copy contig called diploid (e.g., male chrX PAR1/PAR2).
 struct PloidyMap {
     std::unordered_map<std::string, int> contig;
@@ -1048,122 +1073,58 @@ struct PloidyMap {
     bool empty() const { return contig.empty() && diploid_stretches.empty(); }
 };
 
-// calls every variant of the requested region; contigs: names and lengths of all contigs that the reads' file and the reference share
-inline void collect_germline(const Options& O, std::vector<Call>& out, std::vector<std::pair<std::string, int64_t>>& contigs, PloidyMap* out_ploidy = nullptr) {
-#ifdef _OPENMP
-    omp_set_num_threads(std::max(1, O.threads));
-#endif
-    const double T0 = seconds();
-    Files F;
-    F.open(O.bam, O.ref);
+struct Learned {
     Model md;
-    const int CH = 200000;
-    out.clear();
-    contigs.clear();
-    for (int t = 0; t < F.hdr->n_targets; ++t)
-        if (const int L = F.length(t)) contigs.push_back({F.hdr->target_name[t], L});
-    if (contigs.empty() && F.hdr->n_targets) throw std::runtime_error("no contig of " + O.bam + " is in the reference " + O.ref);
-    int rt = -1, rb = 0, re = 0;
-    if (!O.region.empty()) {
-        hts_pos_t b, e;
-        if (!sam_parse_region(F.hdr, O.region.c_str(), &rt, &b, &e, 0) || rt < 0) throw std::runtime_error("cannot parse region " + O.region);
-        if (!F.length(rt))
-            throw std::runtime_error(std::string("contig ") + F.hdr->target_name[rt] + " of the region is not in the reference " + O.ref);
-        rb = (int)std::max<hts_pos_t>(0, b);
-        re = (int)std::min<hts_pos_t>(e, F.length(rt));
+    GPrior gp;
+    Ancestry age;
+    Foreign origin;
+    CopyNumber CN;
+    int pad = 1000;
+    size_t stretches = 0;
+    std::map<int, double> cdep;
+    std::map<int, Foreign> local;
+    // Merged, sorted [beg, end) intervals on single-copy contigs called diploid (data-driven 1-kb boundaries).
+    std::map<int, std::vector<std::pair<int64_t, int64_t>>> diploid_ivs;
+};
+static constexpr int CH = 200000;  // length of a chunk
+// What is learned is learned from some of the chunks: a draw without replacement, with chances in proportion to their lengths, whose random
+// numbers are the multiples of the golden ratio, so that every part of the draw is spread evenly over the genome. Which chunks these are depends
+// on the genome alone, not on the file, for the same reads must give the same calls in every format. They are drawn in rounds, each as large as
+// all before it, until they hold enough
+struct Lot {
+    std::vector<Job> v;
+    double have = 0;
+    size_t n = 0, want = 0;  // have: what the n chunks drawn so far hold
+    explicit Lot(const std::vector<Job>& a = {}, size_t first = 0) : want(first) {
+        std::vector<std::pair<double, size_t>> o;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const double g = (i + 0.5) * 0.6180339887498949;
+            o.push_back({-std::log(g - std::floor(g)) / (a[i].e - a[i].b), i});
+        }
+        std::sort(o.begin(), o.end());
+        for (auto& x : o) v.push_back(a[x.second]);
     }
-    // the grid is anchored at contig starts, so a call never depends on which region was asked for
-    std::vector<Job> all, jobs, cj;
-    {
-        // the index of a CRAM file holds no counts
-        const bool cram = F.fp->format.format == ::cram;
-        for (int t = 0; t < F.hdr->n_targets; ++t) {
-            uint64_t mp = 0, um = 0;
-            if (!cram && hts_idx_get_stat(F.idx, t, &mp, &um) == 0 && mp == 0) continue;
-            const int L = F.length(t);
-
-            // z: bytes of the file that hold this chunk; a block of 64 kB takes about 16
-            for (int b = 0; b < L; b += CH) {
-                Job j{t, b, std::min(L, b + CH)};
-                hts_itr_t* it = sam_itr_queryi(F.idx, t, j.b, j.e);
-                const bool any = it && (cram || it->n_off > 0);
-                double z = cram ? 1e9 : 1;
-                if (it) {
-                    if (!cram)
-                        for (int k = 0; k < it->n_off; ++k) {
-                            const auto& x = it->off[k];
-                            z += (double)((x.v >> 16) - (x.u >> 16)) + ((double)(x.v & 0xffff) - (double)(x.u & 0xffff)) / 4;
-                        }
-                    hts_itr_destroy(it);
-                }
-                if (!any) continue;
-                j.bytes = std::max(1.0, z);
-                j.hold = j.first_guess();
-                all.push_back(j);
-                if (rt < 0 || (t == rt && b < re && j.e > rb)) jobs.push_back(j);
-            }
-        }
+    std::vector<Job> draw() {
+        const size_t k = std::min(want, v.size() - n);
+        n += k;
+        want = 0;
+        return {v.begin() + (n - k), v.begin() + n};
     }
-    // What is learned is learned from some of the chunks. They are drawn one after the other, evenly spread over the genome (multiples of the golden
-    // ratio) and with chances in proportion to what they may hold. The first guess is that a file takes one byte for a base (the index of a CRAM file
-    // tells nothing); what chunks of about the same number of bytes did hold corrects it, each of them ten times as good a guess. They are drawn in
-    // rounds, each as large as all before it, until they hold enough or the next round is expected to add less than a tenth
-    struct Lot {
-        std::vector<Job> v;
-        double have = 0;
-        size_t n = 0, k = 0, want = 0;
-        std::map<int, std::array<double, 2>> seen;
-        explicit Lot(const std::vector<Job>& v_ = {}, size_t first = 0) : v(v_), want(first) {}
-        // x: what a chunk that was drawn did hold
-        void add(const Job& j, double x) {
-            have += x;
-            auto& s = seen[std::ilogb(j.bytes)];
-            s[0] += x;
-            s[1] += 1;
-        }
-        void next(double enough) {
-            double a = 0, b = 0;
-            for (auto& j : v)
-                if (j.hold > 0) {
-                    const auto s = seen.find(std::ilogb(j.bytes));
-                    if (s != seen.end()) j.hold = (s->second[0] + 0.1 * j.first_guess()) / (s->second[1] + 0.1);
-                    a += j.hold;
-                    b += j.hold * j.hold;
-                }
-            want = have >= enough || !(a > 0) ? 0 : std::min({n, (size_t)512, (size_t)std::ceil((enough - have) / std::max(have / n, 1.0))});
-            if (want && std::min(a, want * b / a) < 0.1 * have) want = 0;
-        }
-    };
-    auto draw = [&](Lot& s) {
-        bam1_t* br = bam_init1();
-        std::vector<Job> r;
-        std::vector<double> c(s.v.size());
-        while (r.size() < s.want) {
-            double t = 0;
-            for (size_t i = 0; i < c.size(); ++i) c[i] = t += s.v[i].hold;
-            if (!(t > 0)) break;
-            const double g = (s.k++ + 0.5) * 0.6180339887498949;
-            Job& j = s.v[std::min<size_t>(std::upper_bound(c.begin(), c.end(), (g - std::floor(g)) * t) - c.begin(), c.size() - 1)];
-            if (!(j.hold > 0)) continue;
-            // the index may promise reads where there are none
-            hts_itr_t* it = sam_itr_queryi(F.idx, j.tid, j.b, j.e);
-            const int got = it ? sam_itr_next(F.fp, it, br) : -1;
-            if (it) hts_itr_destroy(it);
-            if (got < -1) throw std::runtime_error("cannot read " + O.bam + ": the file is damaged or truncated");
-            if (got >= 0) r.push_back(j);
-            j.hold = 0;
-        }
-        s.n += r.size();
-        if (r.empty()) s.want = 0;
-        bam_destroy1(br);
-        return r;
-    };
+    void next(double enough) { want = have >= enough ? 0 : std::min(n, (size_t)std::ceil((enough - have) / std::max(have / n, 1.0))); }
+};
+// the laws of the reads, the variants and the artefacts, from some of the chunks
+inline void learn(Source& S, const std::vector<Job>& all, Learned& know) {
     auto in_order = [](const Job& a, const Job& b) { return a.tid != b.tid ? a.tid < b.tid : a.b < b.b; };
-    if (jobs.empty()) return;
-    Source S{O, all.size() <= (size_t)std::max(1, O.threads), {}};
+    Model& md = know.md;
+    GPrior& gp = know.gp;
+    Ancestry& age = know.age;
+    Foreign& origin = know.origin;
+    CopyNumber& CN = know.CN;
     for (int q = 0; q < 94; ++q) md.eq[q] = std::clamp(std::pow(10.0, -0.1 * q), 1e-5, 0.75);
     // everything below is learned from chunks that hold 12 million positions which four reads or more cover, or all that the file has
     Cal K;
+    Mers five;
+    std::vector<Job> cj;
     std::vector<double> cvn;
     std::vector<std::array<double, 32>> n3c;
     {
@@ -1173,18 +1134,28 @@ inline void collect_germline(const Options& O, std::vector<Call>& out, std::vect
         std::vector<std::array<double, 32>> c3;
         Lot lot(all, 60);
         while (lot.want) {
-            const auto more = draw(lot);
+            const auto more = lot.draw();
             if (more.empty()) break;
             std::vector<Cal> kk(more.size());
-            each_chunk(S, more, 1000, md, GPrior(), [](Engine&) {}, [&](int i, ChunkData& C, Engine&) { calib_chunk(C, kk[i]); });
-            for (size_t i = 0; i < kk.size(); ++i) {
-                K.add(kk[i]);
-                o.push_back(c.size());
-                c.push_back(more[i]);
-                cv.push_back(kk[i].covn);
-                c3.push_back(kk[i].n3);
-                lot.add(more[i], kk[i].cov4);
-            }
+            std::vector<std::unique_ptr<Mers>> part;
+            auto mine = [&](Engine& E) {
+#pragma omp critical(hap_part)
+                {
+                    part.push_back(std::make_unique<Mers>());
+                    E.mers = part.back().get();
+                }
+            };
+            each_chunk(S, more, 1000, md, GPrior(), mine, [&](int i, ChunkData& C, Engine& E) { calib_chunk(C, kk[i], *E.mers); });
+            for (auto& p : part) five.add(*p);
+            for (size_t i = 0; i < kk.size(); ++i)
+                if (kk[i].covn > 0) {
+                    K.add(kk[i]);
+                    o.push_back(c.size());
+                    c.push_back(more[i]);
+                    cv.push_back(kk[i].cov4);
+                    c3.push_back(kk[i].n3);
+                    lot.have += kk[i].cov4;
+                }
             lot.next(60.0 * CH);
         }
         std::sort(o.begin(), o.end(), [&](size_t a, size_t b) { return in_order(c[a], c[b]); });
@@ -1217,7 +1188,7 @@ inline void collect_germline(const Options& O, std::vector<Call>& out, std::vect
     md.tail = std::clamp((K.clips + 1) / (K.bases + 1e5), 1e-8, 1e-2);
     md.go_base = std::clamp((K.gaps + 1) / (K.bases + 1e5) / 2, 2e-6, 0.02);
     md.ge = std::clamp((K.gapext + 1) / (K.gaps + K.gapext + 5), 0.05, 0.6);
-    if (!K.t5.empty()) fit_context5(K, md);
+    fit_context5(five, md);
     // twenty chunks are plenty for two numbers
     {
         const size_t st = std::max<size_t>(1, cj.size() / 20);
@@ -1237,18 +1208,14 @@ inline void collect_germline(const Options& O, std::vector<Call>& out, std::vect
     // rates of heterozygous and of homozygous substitutions
     auto each_kind = [&] { return std::array<double, 2>{md.pi_snp / (1 + md.r_hom), md.pi_snp * md.r_hom / (1 + md.r_hom)}; };
     const auto start = each_kind();
-    Ancestry age;
     age.sight(start[0], start[1]);
-    const int pad = std::max(1000, (int)md.span);  // context on both sides of a chunk: one typical read
-    GPrior gp;
+    const int pad = know.pad = std::max(1000, (int)md.span);
     init_slip(md, gp);
-    Foreign origin;
     std::vector<TLoc> loci;
     std::vector<Engine::SiteL> SL, GL;
     std::vector<Call> cc;
     std::vector<int> cof, gof;
     std::vector<CopyNumber::Tile> tiles;
-    CopyNumber CN;
     std::vector<Ancestry::Track> tk(cj.size());
     std::vector<std::array<double, NTURN>> tu(cj.size(), std::array<double, NTURN>{});
     {
@@ -1286,7 +1253,7 @@ inline void collect_germline(const Options& O, std::vector<Call>& out, std::vect
         }
         loci = pick_loci(ll);
     }
-    double covn = K.covn;
+    double covn = K.cov4;
     std::array<double, 32> n3 = K.n3;
     {
         std::vector<const Call*> v;
@@ -1337,14 +1304,14 @@ inline void collect_germline(const Options& O, std::vector<Call>& out, std::vect
             covn += f[i] * cvn[i];
             for (int k = 0; k < 32; ++k) n3[k] += f[i] * n3c[i][k];
         }
-        for (size_t i = 0; i < SL.size(); ++i) SL[i].w *= f[cof[i]];
-        for (size_t i = 0; i < GL.size(); ++i) GL[i].w = f[gof[i]];
+        for (size_t i = 0; i < SL.size(); ++i) SL[i].w *= SL[i].few ? 0 : f[cof[i]];
+        for (size_t i = 0; i < GL.size(); ++i) GL[i].w = GL[i].few ? 0 : f[gof[i]];
         for (auto& L : loci) L.w *= f[L.chunk];
     }
     md.depth = origin.dcal = origin.D0;  // from here on, depths are told relative to that of a typical variant
-    const double seen = K.seen / std::max(K.covn, 1.0);
+    const double seen = K.seen / std::max(K.cov4, 1.0);
     fit_rates(SL, covn, seen, n3, md);
-    fit_gaps(GL, covn * K.plain / std::max(K.covn, 1.0), seen, md);
+    fit_gaps(GL, covn * K.plain / std::max(K.cov4, 1.0), seen, md);
     // how the age of the ancestry varies, and what it is around every repeat used for learning
     // the chain tells the local rate itself; it is passed on relative to the rates above
     {
@@ -1370,135 +1337,427 @@ inline void collect_germline(const Options& O, std::vector<Call>& out, std::vect
         age.sight(now[0], now[1]);
     }
     fit_slip(loci, md, gp);
-    // ---- copy number of each requested contig, from evenly spaced covered tiles; differences of the home copy only: a foreign copy piled onto a
-    // single-copy stretch must not look like a second haplotype
-    std::map<int, double> cdep;
-    std::map<int, Foreign> local;
-    auto look = [&](Engine& E, ChunkData& C, std::vector<Call>& v) {
-        std::vector<Item> it;
-        E.prepare(C, it);
-        E.calls.clear();
-        for (auto& x : it)
-            if (x.a >= C.beg && x.a < C.end) E.snp_site(C, C.covering(x.a, x.a + 1), x.a, 2);
-        v.swap(E.calls);
-        E.calls.clear();
-        CopyNumber::Tile h;
-        h.d = Engine::core_depth(C);
-        std::vector<Engine::SiteL> g;
-        E.gap_sites(C, g);
-        for (auto& x : g)
-            if (std::min(x.ka, x.kr) > 1.5) h.sites.push_back({(float)x.n, (float)E.het_gap(x)});
-        return h;
+    know.stretches = cj.size();
+}
+// The substitutions and the short insertions and deletions of a stretch as they look in two copies, for its copy number; differences of the home copy
+// only: a foreign copy piled onto a single-copy stretch must not look like a second haplotype
+inline CopyNumber::Tile look(Engine& E, ChunkData& C, std::vector<Call>& v) {
+    std::vector<Item> it;
+    E.prepare(C, it);
+    E.calls.clear();
+    for (auto& x : it)
+        if (x.a >= C.beg && x.a < C.end) E.snp_site(C, C.covering(x.a, x.a + 1), x.a, 2);
+    v.swap(E.calls);
+    E.calls.clear();
+    CopyNumber::Tile h;
+    h.d = Engine::core_depth(C);
+    std::vector<Engine::SiteL> g;
+    E.gap_sites(C, g);
+    for (auto& x : g)
+        if (std::min(x.ka, x.kr) > 1.5) h.sites.push_back({(float)x.n, (float)E.het_gap(x)});
+    return h;
+}
+inline void home(CopyNumber::Tile& h, std::vector<Call>& v, const Foreign& F, int span) {
+    score_origin(v.data(), v.size(), F, span);
+    for (auto& c : v)
+        if (c.origin < 0) h.add(c, 1);
+    v.clear();
+}
+// copy number of each requested contig, from evenly spaced covered tiles
+inline void copies(Source& S, const std::vector<Job>& all, const std::vector<Job>& jobs, Learned& know) {
+    Model& md = know.md;
+    const GPrior& gp = know.gp;
+    const CopyNumber& CN = know.CN;
+    const Foreign& origin = know.origin;
+    std::vector<int> tids;
+    for (auto& j : jobs)
+        if (tids.empty() || tids.back() != j.tid) tids.push_back(j.tid);
+    // five tiles, and more until heterozygous sites would have been seen in a million bases: targeted data cover little of a tile
+    struct Con {
+        Lot lot;
+        std::vector<Job> t;
+        std::vector<CopyNumber::Tile> h;
+        std::vector<std::vector<Call>> cv;
     };
-    auto home = [&](CopyNumber::Tile& h, std::vector<Call>& v, const Foreign& F) {
-        score_origin(v.data(), v.size(), F, (int)md.span);
-        for (auto& c : v)
-            if (c.origin < 0) h.add(c, 1);
-        v.clear();
-    };
+    std::map<int, Con> con;
     {
-        std::vector<int> tids;
-        for (auto& j : jobs)
-            if (tids.empty() || tids.back() != j.tid) tids.push_back(j.tid);
-        // five tiles, and more until heterozygous sites would have been seen in a million bases: targeted data cover little of a tile
-        struct Con {
-            Lot lot;
-            std::vector<Job> t;
-            std::vector<CopyNumber::Tile> h;
-            std::vector<std::vector<Call>> cv;
-        };
-        std::map<int, Con> con;
-        {
-            std::map<int, std::vector<Job>> v;
-            for (auto& a : all) v[a.tid].push_back(a);
-            for (int t : tids) con[t].lot = Lot(v[t], 5);
-        }
-        for (;;) {
-            std::vector<Job> tl;
-            std::vector<int> of;
-            for (int t : tids)
-                if (con[t].lot.want)
-                    for (const Job& j : draw(con[t].lot)) {
-                        tl.push_back(j);
-                        of.push_back(t);
-                    }
-            if (tl.empty()) break;
-            std::vector<CopyNumber::Tile> h(tl.size());
-            std::vector<std::vector<Call>> sv(tl.size());
-            each_chunk(S, tl, 1000, md, gp, [](Engine& E) { E.phasing = false; }, [&](int i, ChunkData& C, Engine& E) { h[i] = look(E, C, sv[i]); });
-            for (size_t i = 0; i < tl.size(); ++i) {
+        std::map<int, std::vector<Job>> v;
+        for (auto& a : all) v[a.tid].push_back(a);
+        for (int t : tids) con[t].lot = Lot(v[t], 5);
+    }
+    for (;;) {
+        std::vector<Job> tl;
+        std::vector<int> of;
+        for (int t : tids)
+            for (const Job& j : con[t].lot.draw()) {
+                tl.push_back(j);
+                of.push_back(t);
+            }
+        if (tl.empty()) break;
+        std::vector<CopyNumber::Tile> h(tl.size());
+        std::vector<std::vector<Call>> sv(tl.size());
+        each_chunk(S, tl, 1000, md, gp, [](Engine& E) { E.phasing = false; }, [&](int i, ChunkData& C, Engine& E) { h[i] = look(E, C, sv[i]); });
+        for (size_t i = 0; i < tl.size(); ++i)
+            if (h[i].d.seen > 0) {
                 Con& c = con[of[i]];
                 c.t.push_back(tl[i]);
                 c.h.push_back(h[i]);
                 c.cv.push_back(std::move(sv[i]));
-                c.lot.add(tl[i], CN.seen(h[i]));
+                c.lot.have += CN.seen(h[i]);
             }
-            for (int t : tids)
-                if (con[t].lot.want) con[t].lot.next(5.0 * CH);
+        for (int t : tids) con[t].lot.next(5.0 * CH);
+    }
+    for (int t : tids) {
+        Con& c = con[t];
+        const double d = CN.typical(c.h, CN.places);
+        Foreign f = origin;
+        f.D0 *= CN.own(c.h);
+        for (size_t i = 0; i < c.h.size(); ++i) home(c.h[i], c.cv[i], f, (int)md.span);
+        if (CN.single(c.h)) md.ploidy[t] = 1;
+        know.cdep[t] = d;
+        know.local[t] = f;
+    }
+    // Pre-compute per-stretch copy number on single-copy contigs (e.g., male chrX PAR1/PAR2)
+    // and refine every 2<->1 boundary to 1-kb data-driven change-point precision using the
+    // exact same CopyNumber depth + heterozygosity likelihood (zero new constants).
+    know.diploid_ivs.clear();
+    std::vector<Job> sc_jobs;
+    if (!CN.haploid && !md.ploidy.empty()) {
+        // Evaluate canonical whole-genome `all` chunks overlapping `jobs` plus +-1 adjacent
+        // `all` chunks on each single-copy contig so 1-kb boundary refinement is invariant to `-r` slicing.
+        std::vector<char> take(all.size(), 0);
+        for (size_t ai = 0; ai < all.size(); ++ai) {
+            const Job& aj = all[ai];
+            if (!md.ploidy.count(aj.tid)) continue;
+            for (const Job& rj : jobs) {
+                if (rj.tid == aj.tid && aj.e > rj.b && aj.b < rj.e) {
+                    take[ai] = 1;
+                    if (ai > 0 && all[ai - 1].tid == aj.tid) take[ai - 1] = 1;
+                    if (ai + 1 < all.size() && all[ai + 1].tid == aj.tid) take[ai + 1] = 1;
+                    break;
+                }
+            }
         }
-        for (int t : tids) {
-            Con& c = con[t];
-            const double d = CN.typical(c.h, CN.places);
-            Foreign f = origin;
-            f.D0 *= CN.own(c.h);
-            for (size_t i = 0; i < c.h.size(); ++i) home(c.h[i], c.cv[i], f);
-            if (CN.single(c.h)) md.ploidy[t] = 1;
-            cdep[t] = d;
-            local[t] = f;
-            if (out_ploidy && (CN.haploid || CN.htyp > 0)) out_ploidy->contig[F.hdr->target_name[t]] = (CN.haploid || md.ploidy.count(t)) ? 1 : 2;
+        for (size_t ai = 0; ai < all.size(); ++ai)
+            if (take[ai]) sc_jobs.push_back(all[ai]);
+    }
+    if (!sc_jobs.empty()) {
+        static constexpr int CN_BIN = 1000;
+        struct CnBin {
+            float dp_sum = 0, dp_n = 0, hets = 0;
+        };
+        std::vector<int> sc_cn(sc_jobs.size(), 1);
+        std::vector<std::vector<CnBin>> sc_bins(sc_jobs.size());
+        each_chunk(
+            S, sc_jobs, 1000, md, gp, [](Engine& E) { E.phasing = false; },
+            [&](int i, ChunkData& C, Engine& E) {
+                const int t = sc_jobs[i].tid;
+                Foreign law = know.local.at(t), two = law;
+                two.D0 *= 2;
+                std::vector<Call> v;
+                auto h1 = look(E, C, v), h2 = h1;
+                auto w = v;
+                home(h1, v, law, (int)md.span);
+                score_origin(w.data(), w.size(), two, (int)md.span);
+                const int nb = std::max(1, (C.end - C.beg + CN_BIN - 1) / CN_BIN);
+                auto& bins = sc_bins[i];
+                bins.assign(nb, CnBin{});
+                for (auto& c : w) {
+                    if (c.origin < 0) {
+                        h2.add(c, 1);
+                        if (!c.g0 && std::min(c.ft.wa, c.ft.wr) > 1.5 && c.pos >= C.beg && c.pos < C.end)
+                            bins[(c.pos - C.beg) / CN_BIN].hets += 1.0f;
+                    }
+                }
+                sc_cn[i] = CN.twice(h1, h2, know.cdep.at(t), md.span) ? 2 : 1;
+                // Record 20-bp subsampled read depth per 1-kb bin (same sweep as Engine::core_depth)
+                std::vector<double> d;
+                size_t ri = 0;
+                for (auto& cv : C.cov) {
+                    d.assign(cv[1] - cv[0] + 1, 0.0);
+                    for (; ri < C.rd.size() && std::max(0, C.rd[ri].pos - C.wb) < cv[1]; ++ri) {
+                        d[std::max(0, C.rd[ri].pos - C.wb) - cv[0]] += C.rd[ri].w;
+                        d[std::min(C.we, C.rd[ri].end) - C.wb - cv[0]] -= C.rd[ri].w;
+                    }
+                    double x = 0;
+                    for (int p = cv[0]; p < cv[1]; ++p) {
+                        x += d[p - cv[0]];
+                        const int k = p + C.wb;
+                        if (k >= C.beg && k < C.end && (k - C.beg) % 20 == 0 && x > 1) {
+                            auto& bn = bins[(k - C.beg) / CN_BIN];
+                            bn.dp_sum += (float)x;
+                            bn.dp_n += 1.0f;
+                        }
+                    }
+                }
+            });
+
+        // Build per-contig diploid intervals, refining every 2<->1 transition across the adjacent chunk pair.
+        auto bin_llr = [&](const CnBin& b, double d1) -> double {
+            if (b.dp_n <= 0 || d1 <= 0) return 0.0;
+            const double dm = b.dp_sum / b.dp_n;
+            const double cov_bp = b.dp_n * 20.0;
+            const double frac = std::min(1.0, cov_bp / (double)CN_BIN);
+            const double s = std::sqrt(CN.sdep * CN.sdep + md.span / std::max(1.0, d1 * cov_bp));
+            const double z1 = std::log(std::max(dm, 0.25) / d1) / s;
+            const double z2 = std::log(std::max(dm, 0.25) / (2.0 * d1)) / s;
+            const double ll_dep = 0.5 * (z1 * z1 - z2 * z2) * frac;
+            const double l2 = std::max(CN.htyp * cov_bp * Engine::both(dm), 1e-6);
+            const double l1 = 0.08 * l2;
+            const double ll_het = (b.hets * std::log(l2 / l1) - (l2 - l1));
+            return ll_dep + ll_het;
+        };
+
+        for (size_t a = 0; a < sc_jobs.size(); ) {
+            const int t = sc_jobs[a].tid;
+            size_t z = a + 1;
+            while (z < sc_jobs.size() && sc_jobs[z].tid == t) ++z;
+            const double d1 = know.cdep.at(t);
+            // Collect maximal runs of sc_cn == 2 on contig t, then refine each interior edge against its neighboring chunk.
+            std::vector<std::pair<int64_t, int64_t>> raw_runs;
+            for (size_t k = a; k < z; ) {
+                if (sc_cn[k] != 2) { ++k; continue; }
+                size_t r = k + 1;
+                while (r < z && sc_cn[r] == 2 && sc_jobs[r].b == sc_jobs[r - 1].e) ++r;
+                int64_t iv_b = sc_jobs[k].b;
+                int64_t iv_e = sc_jobs[r - 1].e;
+                // Refine left boundary if preceded by a contiguous haploid chunk (1 -> 2 transition)
+                if (k > a && sc_jobs[k - 1].e == sc_jobs[k].b) {
+                    const int64_t w_beg = sc_jobs[k - 1].b;
+                    std::vector<double> delta;
+                    for (const auto& bn : sc_bins[k - 1]) delta.push_back(bin_llr(bn, d1));
+                    for (const auto& bn : sc_bins[k]) delta.push_back(bin_llr(bn, d1));
+                    double suf = 0.0, best = 0.0;
+                    size_t best_s = delta.size();
+                    for (size_t j = delta.size(); j-- > 0; ) {
+                        suf += delta[j];
+                        if (suf > best) { best = suf; best_s = j; }
+                    }
+                    iv_b = std::min<int64_t>(sc_jobs[k].e, w_beg + (int64_t)best_s * CN_BIN);
+                }
+                // Refine right boundary if followed by a contiguous haploid chunk (2 -> 1 transition)
+                if (r < z && sc_jobs[r - 1].e == sc_jobs[r].b) {
+                    const int64_t w_beg = sc_jobs[r - 1].b;
+                    std::vector<double> delta;
+                    for (const auto& bn : sc_bins[r - 1]) delta.push_back(bin_llr(bn, d1));
+                    for (const auto& bn : sc_bins[r]) delta.push_back(bin_llr(bn, d1));
+                    double pref = 0.0, best = 0.0;
+                    size_t best_s = 0;
+                    for (size_t j = 0; j < delta.size(); ++j) {
+                        pref += delta[j];
+                        if (pref > best) { best = pref; best_s = j + 1; }
+                    }
+                    iv_e = std::max(iv_b, std::min<int64_t>(sc_jobs[r].e, w_beg + (int64_t)best_s * CN_BIN));
+                }
+                if (iv_e > iv_b) {
+                    if (!raw_runs.empty() && iv_b <= raw_runs.back().second)
+                        raw_runs.back().second = std::max(raw_runs.back().second, iv_e);
+                    else
+                        raw_runs.emplace_back(iv_b, iv_e);
+                }
+                k = r;
+            }
+            if (!raw_runs.empty()) know.diploid_ivs[t] = std::move(raw_runs);
+            a = z;
         }
-        if (out_ploidy) out_ploidy->genome_haploid = CN.haploid;
+    }
+}
+// calls the variants of a batch of chunks using pre-computed data-driven copy-number intervals
+inline std::vector<std::vector<Call>> call(Source& S, const std::vector<Job>& jobs, const Learned& know) {
+    const Model& md = know.md;
+    const CopyNumber& CN = know.CN;
+    std::vector<std::vector<Call>> res(jobs.size());
+    each_chunk(
+        S, jobs, know.pad, md, know.gp, [&](Engine& E) { E.age = &know.age; },
+        [&](int i, ChunkData& C, Engine& E) {
+            const int t = jobs[i].tid;
+            // Partition [C.beg, C.end) into sub-intervals of uniform copy number (1 single span except on rare boundary chunks).
+            std::vector<std::tuple<int, int, int>> spans;
+            if (!md.ploidy.count(t)) {
+                spans.emplace_back(C.beg, C.end, 2);
+            } else {
+                auto it = know.diploid_ivs.find(t);
+                int cur = C.beg;
+                if (it != know.diploid_ivs.end()) {
+                    for (const auto& [db, de] : it->second) {
+                        if (de <= cur) continue;
+                        if (db >= C.end) break;
+                        const int ob = (int)std::max<int64_t>(cur, db);
+                        const int oe = (int)std::min<int64_t>(C.end, de);
+                        if (ob > cur) spans.emplace_back(cur, ob, 1);
+                        if (oe > ob) spans.emplace_back(ob, oe, 2);
+                        cur = oe;
+                    }
+                }
+                if (cur < C.end) spans.emplace_back(cur, C.end, 1);
+            }
+            auto call_span = [&](int sb, int se, int cn) {
+                const int b0 = C.beg, e0 = C.end;
+                C.beg = sb;
+                C.end = se;
+                Foreign law = know.local.at(t);
+                if (md.ploidy.count(t) && cn == 2) law.D0 *= 2;
+                E.judge = [&](std::vector<Call>& v) {
+                    if (!v.empty()) score_origin(v.data(), v.size(), law, (int)md.span);
+                };
+                auto calls_of = [&] {
+                    E.calls.clear();
+                    E.run(C, cn);
+                    std::vector<Call> v;
+                    v.swap(E.calls);
+                    std::stable_sort(v.begin(), v.end(), [](const Call& a, const Call& b) { return a.pos < b.pos; });
+                    E.judge(v);
+                    return v;
+                };
+                auto v = calls_of();
+                for (auto& x : shared_places(C, know.cdep.at(t), CN.sdep, cn))
+                    if (x.one > 0.5 && x.a < C.end && x.b > C.beg) {
+                        const int sb0 = C.beg, se0 = C.end;
+                        C.beg = std::max(sb0, x.a);
+                        C.end = std::min(se0, x.b);
+                        std::vector<std::pair<int, std::pair<float, uint8_t>>> was;
+                        for (int k = 0; k < (int)C.rd.size(); ++k)
+                            if (Rd& r = C.rd[k]; r.places && r.pos >= x.a && r.pos < x.b) {
+                                was.push_back({k, {r.w, r.mapq}});
+                                r.w = 1 - 1e-6f;
+                                r.mapq = 60;
+                            }
+                        auto w = calls_of();
+                        auto sure = [](double q) { return 1 - std::pow(10.0, -0.1 * q); };
+                        auto phred1 = [](double p) { return std::min(990.0, -10 * std::log10(std::max(1 - p, 1e-99))); };
+                        for (auto& c : w) {
+                            double q = 0, g = 0;
+                            for (auto& o : v)
+                                if (o.pos == c.pos && o.ref == c.ref && o.alt == c.alt) {
+                                    q = sure(o.qual);
+                                    g = o.g0 == c.g0 && o.g1 == c.g1 ? sure(o.gq) : 0;
+                                }
+                            c.qual = phred1(x.one * sure(c.qual) + (1 - x.one) * q);
+                            c.gq = phred1(x.one * sure(c.gq) + (1 - x.one) * g);
+                            if (!c.pl.empty()) c.pl[0] = std::min(c.pl[0], (int)std::lround(c.qual));
+                        }
+                        v.erase(std::remove_if(v.begin(), v.end(), [&](const Call& c) { return c.pos >= C.beg && c.pos < C.end; }), v.end());
+                        for (auto& c : w)
+                            if (c.pos >= C.beg && c.pos < C.end) v.push_back(std::move(c));
+                        std::stable_sort(v.begin(), v.end(), [](const Call& a, const Call& b) { return a.pos < b.pos; });
+                        for (auto& y : was) {
+                            C.rd[y.first].w = y.second.first;
+                            C.rd[y.first].mapq = y.second.second;
+                        }
+                        C.beg = sb0;
+                        C.end = se0;
+                    }
+                C.beg = b0;
+                C.end = e0;
+                return v;
+            };
+            std::vector<Call> v;
+            for (const auto& [sb, se, cn] : spans) {
+                auto part = call_span(sb, se, cn);
+                if (v.empty()) v = std::move(part);
+                else {
+                    v.insert(v.end(), std::make_move_iterator(part.begin()), std::make_move_iterator(part.end()));
+                    std::stable_sort(v.begin(), v.end(), [](const Call& a, const Call& b) { return a.pos < b.pos; });
+                }
+            }
+            res[i] = std::move(v);
+        },
+        true);
+    return res;
+}
+// calls every variant of the requested region; contigs: names and lengths of all contigs that the reads' file and the reference share; out_ploidy:
+// copies of each contig, where the data tell
+inline void collect_germline(const Options& O, std::vector<Call>& out, std::vector<std::pair<std::string, int64_t>>& contigs,
+                             PloidyMap* out_ploidy = nullptr,
+                             const std::function<void(int)>& consume = {},
+                             bool ploidy_only = false) {
+#ifdef _OPENMP
+    omp_set_num_threads(std::max(1, O.threads));
+#endif
+    const double T0 = seconds();
+    Files F;
+    F.open(O.bam, O.ref);
+    out.clear();
+    contigs.clear();
+    for (int t = 0; t < F.hdr->n_targets; ++t)
+        if (const int L = F.length(t)) contigs.push_back({F.hdr->target_name[t], L});
+    if (contigs.empty() && F.hdr->n_targets) throw std::runtime_error("no contig of " + O.bam + " is in the reference " + O.ref);
+    int rt = -1, rb = 0, re = 0;
+    if (!O.region.empty()) {
+        hts_pos_t b, e;
+        if (!sam_parse_region(F.hdr, O.region.c_str(), &rt, &b, &e, 0) || rt < 0) throw std::runtime_error("cannot parse region " + O.region);
+        if (!F.length(rt))
+            throw std::runtime_error(std::string("contig ") + F.hdr->target_name[rt] + " of the region is not in the reference " + O.ref);
+        rb = (int)std::max<hts_pos_t>(0, b);
+        re = (int)std::min<hts_pos_t>(e, F.length(rt));
+    }
+    // the grid is anchored at contig starts, so a call never depends on which region was asked for
+    // filled: chunks that may hold reads, as far as the index tells; that of a CRAM file holds no counts
+    std::vector<Job> all, jobs;
+    size_t filled = 0;
+    {
+        const bool cram = F.fp->format.format == ::cram;
+        for (int t = 0; t < F.hdr->n_targets; ++t) {
+            uint64_t mp = 0, um = 0;
+            const bool none = !cram && hts_idx_get_stat(F.idx, t, &mp, &um) == 0 && mp == 0;
+            const int L = F.length(t);
+            for (int b = 0; b < L; b += CH) {
+                const Job j{t, b, std::min(L, b + CH)};
+                all.push_back(j);
+                bool any = cram;
+                if (!cram && !none)
+                    if (hts_itr_t* it = sam_itr_queryi(F.idx, t, j.b, j.e)) {
+                        any = it->n_off > 0;
+                        hts_itr_destroy(it);
+                    }
+                filled += any;
+                if (any && (rt < 0 || (t == rt && b < re && j.e > rb))) jobs.push_back(j);
+            }
+        }
+    }
+    if (jobs.empty()) return;
+    Source S{O, filled <= (size_t)std::max(1, O.threads), {}};
+    Learned know;
+    learn(S, all, know);
+    copies(S, all, jobs, know);
+    if (out_ploidy) {
+        if (know.CN.haploid || know.CN.htyp > 0 || !know.md.ploidy.empty())
+            for (auto& x : know.local)
+                out_ploidy->contig[F.hdr->target_name[x.first]] = know.md.ploidy.count(x.first) ? 1 : 2;
+        out_ploidy->genome_haploid = know.CN.haploid;
+        if (!know.CN.haploid) {
+            for (const auto& [tid_k, ivs] : know.diploid_ivs)
+                if (!ivs.empty()) out_ploidy->diploid_stretches[F.hdr->target_name[tid_k]] = ivs;
+        }
     }
     if (O.verbose)
         fprintf(stderr,
                 "chiasm: learned from %zu stretches of this file in %.0f s: depth %.1f, read span %.0f, %.2e substitutions and %.2e indels per base, "
                 "%s genome\n",
-                cj.size(), seconds() - T0, md.depth, md.span, md.pi_snp, md.pi_indel, CN.haploid ? "single-copy" : "diploid");
-    // ---- call
-    std::vector<std::vector<Call>> res(jobs.size());
-    std::vector<int> job_cn(jobs.size(), 2);
-    each_chunk(
-        S, jobs, pad, md, gp, [&](Engine& E) { E.age = &age; },
-        [&](int i, ChunkData& C, Engine& E) {
-            const int t = jobs[i].tid;
-            int cn = 2;
-            Foreign law = local.at(t);
-            if (md.ploidy.count(t)) {
-                std::vector<Call> v;
-                auto h1 = look(E, C, v), h2 = h1;
-                auto w = v;
-                Foreign two = law;
-                two.D0 *= 2;
-                home(h1, v, law);
-                home(h2, w, two);
-                cn = !CN.haploid && CN.twice(h1, h2, cdep.at(t), md.span) ? 2 : 1;
-                if (cn == 2) law = two;
-            }
-            job_cn[i] = cn;
-            E.judge = [&](std::vector<Call>& v) {
-                if (!v.empty()) score_origin(v.data(), v.size(), law, (int)md.span);
-            };
-            E.calls.clear();
-            E.run(C, cn);
-            auto& v = E.calls;
-            std::stable_sort(v.begin(), v.end(), [](const Call& a, const Call& b) { return a.pos < b.pos; });
-            E.judge(v);
-            res[i] = std::move(v);
-        },
-        true);
-    if (out_ploidy && !CN.haploid && CN.htyp > 0) {
-        for (size_t i = 0; i < jobs.size(); ++i) {
-            if (job_cn[i] == 2 && md.ploidy.count(jobs[i].tid)) {
-                auto& ivs = out_ploidy->diploid_stretches[F.hdr->target_name[jobs[i].tid]];
-                const int64_t b = jobs[i].b, e = jobs[i].e;
-                if (!ivs.empty() && b <= ivs.back().second) ivs.back().second = std::max(ivs.back().second, e);
-                else ivs.emplace_back(b, e);
-            }
+                know.stretches, seconds() - T0, know.md.depth, know.md.span, know.md.pi_snp, know.md.pi_indel, know.CN.haploid ? "single-copy" : "diploid");
+    if (ploidy_only) return;
+    // Batched whole-contig calling: bounds intermediate call memory by one complete contig while packing sparse contigs together.
+    size_t capacity = std::max(1, O.threads);
+    for (const auto& [name, len] : contigs)
+        capacity = std::max(capacity, static_cast<size_t>(1 + (len - 1) / CH));
+    for (size_t first = 0, end = 0; first < jobs.size(); first = end) {
+        end = first + std::min(capacity, jobs.size() - first);
+        while (end < jobs.size() && end > first && jobs[end - 1].tid == jobs[end].tid) --end;
+        if (end == first) throw std::logic_error("contig exceeds its grid");
+        const std::vector<Job> batch(jobs.begin() + first, jobs.begin() + end);
+        auto res = call(S, batch, know);
+        size_t n = 0;
+        for (const auto& v : res) n += v.size();
+        if (consume) out.reserve(n);
+        for (auto& v : res)
+            for (auto& c : v)
+                if (rt < 0 || (c.pos >= rb && c.pos < re)) out.push_back(std::move(c));
+        if (consume) {
+            decltype(res)().swap(res);
+            consume(batch.back().tid);
+            out.clear();
         }
     }
-    for (auto& v : res)
-        for (auto& c : v)
-            if (rt < 0 || (c.pos >= rb && c.pos < re)) out.push_back(std::move(c));
     if (O.verbose) fprintf(stderr, "chiasm: %zu regions called in %.0f s\n", jobs.size(), seconds() - T0);
 }
 

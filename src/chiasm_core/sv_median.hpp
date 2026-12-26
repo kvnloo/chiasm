@@ -156,8 +156,14 @@ inline Polish median(const std::string& seed, const std::vector<std::string>& wo
                 if(!(seen<needed))break;
             }
             const auto& s=seq[h]; double w=mass[h];seen.push(w);seen.push(w);
-            Rows(s).align(current,radius(s.size(),current.size(),e),&path); ++result.aligned;
-            size_t i=0,j=0,t=0;
+            // Removing an equal prefix preserves every suffix DP score.
+            // At its boundary the remaining cost equals the length gap;
+            // traceback prefers all mandatory gaps before a diagonal.
+            size_t i=0;
+            while(i<s.size() && i<current.size() && s[i]==current[i]) ++i;
+            std::string_view q=std::string_view(s).substr(i), ref=std::string_view(current).substr(i);
+            Rows(q).align(ref,radius(q.size(),ref.size(),e),&path); ++result.aligned;
+            size_t j=i,t=0;
             for(char c:path) {
                 if(c=='I') {
                     auto& a=added[j]; if(t==a.size()) a.emplace_back();

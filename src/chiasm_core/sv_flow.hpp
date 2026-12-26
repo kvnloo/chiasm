@@ -54,7 +54,6 @@ struct SvCall {
     int ref_dp = 0;
     int s0_sup = 0, s1_sup = 0;
     int gt = 1;
-    int ploidy = 2;
     int8_t phase = 0;
     int64_t ps_id = -1;
     std::array<int, 3> pl = {0, 0, 0};
@@ -350,7 +349,7 @@ inline std::vector<SvCall> call_structural_variants(
     bool enable_flow_kirchhoff,
     bool enable_cavity_split,
     int chrom_ploidy = 2,
-    const std::string& chrom = ""
+    const std::string& chrom_name = ""
 ) {
     std::vector<SvCall> calls;
     if (sigs.empty()) return calls;
@@ -503,9 +502,6 @@ inline std::vector<SvCall> call_structural_variants(
 
         int64_t end0 = (type == SvType::INS) ? pos0 : std::min<int64_t>(chrom_len - 1, pos0 + abs_len);
         if (pos0 < chunk_beg || pos0 >= chunk_beg + static_cast<int64_t>(chrom_ref.size()) - 2) return;
-        const int loc_ploidy = (!chrom.empty() && chrom_ploidy == 1)
-            ? cm.ploidy_at(chrom, pos0 + std::max<int64_t>(0, end0 - pos0) / 2)
-            : chrom_ploidy;
 
         int64_t rel_p = pos0 - chunk_beg;
         int dp_loc = 0;
@@ -562,6 +558,7 @@ inline std::vector<SvCall> call_structural_variants(
         // Independent per-channel evidence scoring: strictly monotone in both BP and PE support!
         int pe_s0 = (n_bp_sig == 0) ? s0_sup : (n_pe_sig / 2);
         int pe_s1 = (n_bp_sig == 0) ? s1_sup : (n_pe_sig - pe_s0);
+        const int loc_ploidy = chrom_name.empty() ? chrom_ploidy : cm.ploidy_at(chrom_name, pos0);
         AlleleScore sc_bp = (n_bp_sig > 0) ? score_biallelic_locus(
             bp_s0, n0, bp_s1, n1, e_sv_bp, kappa_sv_bp, e_sv_bp, kappa_sv_bp,
             cm.log_pi_art_ratio, 0.0, 0.0, sv_cav, alt_err_hom, false, 0.02, false, cm.k_het_emp, cm.k_hom_emp, 7.0, loc_ploidy
@@ -640,7 +637,6 @@ inline std::vector<SvCall> call_structural_variants(
         vc.s0_sup = s0_sup;
         vc.s1_sup = s1_sup;
         vc.gt = best_gt;
-        vc.ploidy = loc_ploidy;
         vc.phase = ph;
         vc.ps_id = (ph != 0) ? best_ps : -1;
         vc.pl = pl;

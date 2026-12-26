@@ -12,100 +12,138 @@ namespace chiasm::junction {
 // cost are per query, not per placement. Unknown read bases contribute no
 // mismatches; unknown reference bases are excluded from opportunity counts.
 class Probe {
-    static constexpr size_t bytes = sizeof(uint64_t);  // comparison block, not a length limit
-    struct Block { unsigned char low[bytes]{}, high[bytes]{}, mask[bytes]{}; };
-    std::array<std::vector<Block>,8> phases;
-    using Byte = unsigned char;
-    using Counter = int (*)(const Byte*, const Byte*, const Block*, size_t, int);
+    using Word=std::uint64_t;
+    using Byte=unsigned char;
+    static constexpr size_t bits=8*sizeof(Word);
+    // Adjacent planes, so a vector load compares consecutive positions.
+    // Even the last word uses the identical mask and zero padding.
+    std::array<std::vector<Word>,8> phases;
+    using Counter=int(*)(const Byte*,const Byte*,const Word*,size_t,int);
     Counter counter;
-
+    static Word load(const Byte* p) {Word x;std::memcpy(&x,p,sizeof(x));return x;}
 #if defined(__GNUC__) || defined(__clang__)
     __attribute__((always_inline))
 #endif
-    static inline int scan(const Byte* low, const Byte* high, const Block* q, size_t n, int limit) {
-        int d = 0;
-        // Evaluate a cache line before checking the bound when the
-        // allowance covers it. The independent counts hide POPCNT latency
-        // in long queries; the tail retains one-word early termination.
-        constexpr size_t line = 64 / bytes;
-        size_t i=0;
-        if (limit >= static_cast<int>(line*8*bytes)) {
-            for (; i + line <= n; i += line, low += line*bytes, high += line*bytes) {
-                int count=0;
-                for (size_t j=0;j<line;++j) {
-                    auto load=[](const Byte* p){uint64_t w; std::memcpy(&w,p,sizeof(w));return w;};
-                    const auto x=load(low+j*bytes) ^ load(q[i+j].low);
-                    const auto y=load(high+j*bytes) ^ load(q[i+j].high);
-                    count+=std::popcount((x|y)&load(q[i+j].mask));
-                }
-                d += count;
-                if (d > limit) return -1;
-            }
-        }
-        for (; i < n; ++i, low += bytes, high += bytes) {
-            int count = 0;
-            for (size_t j = 0; j < bytes; j += sizeof(uint64_t)) {
-                auto load = [j](const Byte* p) {
-                    uint64_t w;
-                    std::memcpy(&w,p+j,sizeof(w));
-                    return w;
-                };
-                const auto m = (load(low) ^ load(q[i].low)) | (load(high) ^ load(q[i].high));
-                count += std::popcount(m & load(q[i].mask));
-            }
-            d += count;
-            if (d > limit) return -1;
+    static inline int tail(const Byte* a,const Byte* b,const Word* q,size_t n,int limit,size_t i,int d) {
+        for(;i<n;++i) {
+            auto x=load(a+i*sizeof(Word))^q[i],y=load(b+i*sizeof(Word))^q[n+i];
+            d+=std::popcount((x|y)&q[n+n+i]);
+            if(d>limit)return -1;
         }
         return d;
     }
+    static int scan(const Byte* a,const Byte* b,const Word* q,size_t n,int limit) {
+        return tail(a,b,q,n,limit,0,0);
+    }
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     __attribute__((target("popcnt")))
-    static int hardware(const Byte* a, const Byte* b, const Block* q, size_t n, int limit) {
-        return scan(a,b,q,n,limit);
+    static int hardware(const Byte* a,const Byte* b,const Word* q,size_t n,int limit) {
+        return tail(a,b,q,n,limit,0,0);
+    }
+    __attribute__((target("avx2,popcnt")))
+    static int wide(const Byte* a,const Byte* b,const Word* q,size_t n,int limit) {
+        int d=0;
+        size_t i=0;
+        // Four vectors (two cache lines) sum to at most 32 per byte.
+        // A partial mismatch sum can only increase on the rest of a read.
+        constexpr size_t lanes=sizeof(__m256i)/sizeof(Word),step=lanes*lanes;
+        if(limit>=int(lanes*bits)) {
+            const auto pop=_mm256_setr_epi8(0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4,
+                                            0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4);
+            const auto half=_mm256_set1_epi8(15);
+            for(;i+step<=n;i+=step) {
+                auto total=_mm256_setzero_si256();
+                for(size_t j=i;j<i+step;j+=lanes) {
+                    auto x=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a+j*sizeof(Word)));
+                    auto y=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b+j*sizeof(Word)));
+                    x=_mm256_xor_si256(x,_mm256_loadu_si256(reinterpret_cast<const __m256i*>(q+j)));
+                    y=_mm256_xor_si256(y,_mm256_loadu_si256(reinterpret_cast<const __m256i*>(q+n+j)));
+                    auto mask=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(q+2*n+j));
+                    auto z=_mm256_and_si256(_mm256_or_si256(x,y),mask);
+                    auto left=_mm256_shuffle_epi8(pop,_mm256_and_si256(z,half));
+                    auto right=_mm256_shuffle_epi8(pop,_mm256_and_si256(_mm256_srli_epi16(z,4),half));
+                    total=_mm256_add_epi8(total,_mm256_add_epi8(left,right));
+                }
+                auto count=_mm256_sad_epu8(total,_mm256_setzero_si256());
+                auto sum=_mm_add_epi64(_mm256_castsi256_si128(count),_mm256_extracti128_si256(count,1));
+                d+=_mm_cvtsi128_si32(sum)+_mm_cvtsi128_si32(_mm_srli_si128(sum,8));
+                if(d>limit)return -1;
+            }
+        }
+        return tail(a,b,q,n,limit,i,d);
+    }
+#if defined(__AVX512VPOPCNTDQINTRIN_H_INCLUDED) || defined(__AVX512VPOPCNTDQINTRIN_H)
+    __attribute__((target("avx512f,avx512vpopcntdq,popcnt")))
+    static int wide512(const Byte* a,const Byte* b,const Word* q,size_t n,int limit) {
+        int d=0;
+        size_t i=0;
+        constexpr size_t lanes=sizeof(__m512i)/sizeof(Word),step=2*lanes;
+        if(limit>=int(lanes*bits)) {
+            for(;i+step<=n;i+=step) {
+                auto total=_mm512_setzero_si512();
+                for(size_t j=i;j<i+step;j+=lanes) {
+                    auto x=_mm512_xor_si512(_mm512_loadu_si512(a+j*sizeof(Word)),_mm512_loadu_si512(q+j));
+                    auto y=_mm512_xor_si512(_mm512_loadu_si512(b+j*sizeof(Word)),_mm512_loadu_si512(q+n+j));
+                    auto z=_mm512_and_si512(_mm512_or_si512(x,y),_mm512_loadu_si512(q+2*n+j));
+                    total=_mm512_add_epi64(total,_mm512_popcnt_epi64(z));
+                }
+                d+=int(_mm512_reduce_add_epi64(total));
+                if(d>limit)return -1;
+            }
+        }
+        return tail(a,b,q,n,limit,i,d);
     }
 #endif
+#endif
+    static Counter select() {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if(__builtin_cpu_supports("popcnt")) {
+#if defined(__AVX512VPOPCNTDQINTRIN_H_INCLUDED) || defined(__AVX512VPOPCNTDQINTRIN_H)
+            if(__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vpopcntdq"))return wide512;
+#endif
+            if(__builtin_cpu_supports("avx2"))return wide;
+            return hardware;
+        }
+#endif
+        return scan;
+    }
 public:
     size_t size;
-    int64_t known = 0;
-    explicit Probe(std::string_view text) : counter(scan), size(text.size()) {
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        if (__builtin_cpu_supports("popcnt")) counter = hardware;
-#endif
-        for (size_t s=0;s<phases.size();++s) {
-            auto& phase=phases[s];
-            phase.resize((size+s+8*bytes-1)/(8*bytes));
-            if (s!=0 && std::endian::native==std::endian::little) {
-                // All eight word alignments are shifts of a single encoding.
-                // Byte arrays keep the scalar/SIMD loads alias-safe.
-                auto shift=[&](auto part){
-                    uint64_t carry=0;
-                    for (size_t j=0;j<phase.size();++j) {
-                        uint64_t v=0;
-                        if (j<phases[0].size()) std::memcpy(&v,phases[0][j].*part,bytes);
-                        uint64_t word=(v<<s)|carry;
-                        std::memcpy(phase[j].*part,&word,bytes);
-                        carry=v>>(8*bytes-s);
+    int64_t known=0;
+    explicit Probe(std::string_view text):counter(select()),size(text.size()) {
+        for(size_t shift=0;shift<phases.size();++shift) {
+            const auto n=(size+shift+bits-1)/bits;
+            auto& phase=phases[shift];
+            phase.resize(n*3);
+            if(shift && std::endian::native==std::endian::little) {
+                const auto stride=phases[0].size()/3;
+                for(size_t plane=0;plane<3;++plane) {
+                    Word carry=0;
+                    for(size_t j=0;j<n;++j) {
+                        const auto v=j<stride ? phases[0][stride*plane+j] : 0;
+                        phase[plane*n+j]=(v<<shift)|carry;
+                        carry=v>>(bits-shift);
                     }
-                };
-                shift(&Block::low);shift(&Block::high);shift(&Block::mask);
-                continue;
-            }
-            for (size_t i = 0; i < size; ++i) {
-                int x = base2idx(text[i]);
-                if (x < 0) continue;
-                known += (s == 0);
-                size_t pos = (i + s)/8, j = pos%bytes;
-                auto bit = static_cast<Byte>(1u << ((i+s)%8));
-                auto& b = phase[pos/bytes];
-                b.mask[j] |= bit;
-                if (x & 1) b.low[j] |= bit;
-                if (x & 2) b.high[j] |= bit;
+                }
+            } else {
+                auto* p=reinterpret_cast<Byte*>(phase.data());
+                const size_t stride=n*sizeof(Word);
+                for(size_t i=0;i<size;++i) {
+                    int x=base2idx(text[i]);
+                    if(x<0)continue;
+                    known+=!shift;
+                    const size_t pos=(i+shift)/8;
+                    auto bit=static_cast<Byte>(1u<<((i+shift)%8));
+                    p[2*stride+pos]|=bit;
+                    if(x&1)p[pos]|=bit;
+                    if(x&2)p[stride+pos]|=bit;
+                }
             }
         }
     }
-    int compare(const Byte* a, const Byte* b, size_t start, int limit) const {
-        const auto& ph = phases[start%8];
-        return counter(a+start/8,b+start/8,ph.data(),ph.size(),limit);
+    int compare(const Byte* a,const Byte* b,size_t start,int limit) const {
+        const auto& ph=phases[start%8];
+        return counter(a+start/8,b+start/8,ph.data(),ph.size()/3,limit);
     }
     // Compare the first machine word of all eight aligned query phases
     // to one register load. A prefix mismatch count cannot decrease when
@@ -117,8 +155,9 @@ public:
         auto load=[](const Byte* p){uint64_t v;std::memcpy(&v,p,sizeof(v));return v;};
         std::array<uint64_t,8> low,high,mask;
         for(size_t i=0;i<8;++i){
-            auto& x=phases[i].front();
-            low[i]=load(x.low);high[i]=load(x.high);mask[i]=load(x.mask);
+            const auto& x=phases[i];
+            const auto n=x.size()/3;
+            low[i]=x[0];high[i]=x[n];mask[i]=x[2*n];
         }
         for(size_t p=0;p<starts;p+=8){
             const auto x=load(a+p/8),y=load(b+p/8);
@@ -139,7 +178,7 @@ public:
     template<class Visit>
     void reference(const Byte* a,const Byte* b,size_t starts,const int& limit,Visit& visit) const {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        if (counter==hardware && size>=8*bytes && limit < static_cast<int>(8*bytes)) {screen(a,b,starts,limit,visit);return;}
+        if (counter!=scan && size>=bits && limit < static_cast<int>(bits)) {screen(a,b,starts,limit,visit);return;}
 #endif
         for(size_t i=0;i<starts;++i)visit(i);
     }
@@ -171,6 +210,20 @@ public:
             if (x & 2) high[i/8] |= bit;
         }
         if (size > start) runs.emplace_back(start,size);
+    }
+    // The first and last queried base can lie in partial bytes. The
+    // existing zero padding also covers the last two full prefix words.
+    std::pair<std::uint64_t,std::uint64_t> planes(size_t start) const {
+        auto take=[&](const auto& bits) {
+            const auto* p=bits.data()+start/8;
+            std::uint64_t word=0;
+            if constexpr(std::endian::native==std::endian::little) std::memcpy(&word,p,sizeof(word));
+            else for(size_t i=0;i<sizeof(word);++i) word|=std::uint64_t(p[i])<<(8*i);
+            const auto shift=start%8;
+            if(shift) word=(word>>shift)|(std::uint64_t(p[sizeof(word)])<<(64-shift));
+            return word;
+        };
+        return {take(low),take(high)};
     }
     size_t starts(size_t n) const {
         size_t result = 0;

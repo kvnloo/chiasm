@@ -11,10 +11,11 @@ namespace chiasm::junction::fragment {
 // Propagating through suffix links gives both multiplicity and recurrence
 // on independent physical molecules. No read-to-read overlap matrix.
 class Contexts {
-    static constexpr int empty=-1, recurrent=-2;
+    friend class Bridge;
+    static constexpr int empty=-1, recurrent=-2, guide=-3;
     struct Node {
         int next[4]{};
-        int parent=-1, length=0, count=0, owner=empty;
+        int parent=-1, length=0, count=0, owner=empty, supplied=0;
         void observe(int id) {
             if(owner==empty) owner=id;
             else if(id!=owner) owner=recurrent;
@@ -27,7 +28,7 @@ class Contexts {
         int clone=int(states.size());
         states.push_back(states[u]);
         states[clone].length=states[v].length+1;
-        states[clone].count=0;
+        states[clone].count=states[clone].supplied=0;
         states[clone].owner=empty;
         do {
             states[v].next[c]=clone;
@@ -56,7 +57,10 @@ class Contexts {
             int c=base2idx(s[reverse?s.size()-1-j:j]);
             if(c<0) { v=0; continue; }
             v=add(v,c);
-            // In a single reference store the position of the endpoint.
+            // The reference provides a route across an ordinary gap in
+            // coverage. It is not an independent template, and never
+            // licenses an anchor in the absence of two actual molecules.
+            if(id==guide){ ++states[v].supplied; continue; }
             states[v].observe(id==empty ? int(j) : id);
             ++states[v].count;
         }
@@ -70,6 +74,7 @@ class Contexts {
             const auto& u=states[order[i]];
             auto& v=states[u.parent];
             v.count+=u.count;
+            v.supplied+=u.supplied;
             if(u.owner!=empty) v.observe(u.owner);
         }
     }
@@ -99,8 +104,8 @@ public:
         append(ref,empty,false);
         finish();
     }
-    Contexts(const std::vector<Read>& reads,std::span<const size_t> ids,bool reverse) {
-        size_t total=0;
+    Contexts(const std::vector<Read>& reads,std::span<const size_t> ids,bool reverse,std::string_view prior={}) {
+        size_t total=prior.size();
         for(auto i:ids) total+=reads[i].bases.size();
         prepare(total);
         for(auto i:ids) {
@@ -109,6 +114,7 @@ public:
                 throw std::length_error("Too many local template identities");
             append(r.bases,int(r.molecule),reverse);
         }
+        append(prior,guide,reverse);
         finish();
     }
     struct Anchor {

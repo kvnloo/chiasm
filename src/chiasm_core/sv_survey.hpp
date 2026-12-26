@@ -34,7 +34,37 @@ inline Event positions(std::string_view ref,int k,double e,std::int64_t begin,st
         // using the entire extension length and worst increment.
         const double scale=double(limit)*std::numeric_limits<double>::epsilon();
         const double guard=scale<.5 ? 2.*scale*double(limit)*std::max(hit,-miss) : INFINITY;
-        for(std::int64_t j=0;j<limit;++j) {
+        // The best prefix is at least zero. Use blocks to bound the
+        // last prefix that can reach zero, then evaluate every candidate
+        // prefix in the original double-addition order. Only the bound,
+        // never the score, groups letters. The same sequential-sum
+        // allowance also covers both products and their sum for n>=64.
+        // Ignoring N's in the bound cannot discard any legal prefix.
+        std::int64_t needed=limit;
+        constexpr std::int64_t line=64; // one cache line of text
+        if(limit>=line && hit>0. && miss<0. && std::isfinite(guard)) {
+            std::int64_t matches=0;
+            needed=0;
+            for(std::int64_t j=0;j<limit;) {
+                const auto n=std::min(line,(j<change?std::min(change,limit):limit)-j);
+                const auto optimistic=(matches+n)*hit+(j-matches)*miss+guard;
+                if(optimistic>=0.) needed=j+n;
+                const auto x=sign<0?begin-j-n:end+j;
+                const auto* a=ref.data()+x;
+                const auto* b=j<change?alt.data()+(sign<0?change-j-n:removed+j)
+                                      :a-sign*std::abs(change);
+                if(n==line) {
+                    int same=0;
+                    for(int h=0;h<line;++h) same+=a[h]==b[h];
+                    matches+=same;
+                } else {
+                    for(std::int64_t h=0;h<n;++h) matches+=a[h]==b[h];
+                }
+                j+=n;
+                if((matches+limit-j)*hit+(j-matches)*miss+guard<0.) break;
+            }
+        }
+        for(std::int64_t j=0;j<needed;++j) {
             auto x=sign<0?begin-1-j:end+j;
             char a=ref[x];
             char b=j<change?alt[sign<0?change-1-j:removed+j]:ref[x-sign*std::abs(change)];

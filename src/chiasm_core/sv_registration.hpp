@@ -169,7 +169,7 @@ std::vector<Registration> project(const Sample& data,const std::vector<std::stri
         const double log_floor=std::log(noise)+2.*std::log(std::numeric_limits<double>::epsilon());
         horizon=int(std::min<double>(horizon,std::ceil(log_floor/std::log(ratio))));
     }
-    auto distance=[&](std::string_view q,std::string_view s) {
+    auto distance=[&](std::string_view q,std::string_view s,int stop) {
         size_t a=0,b=0,n=std::min(q.size(),s.size());
         while(a<n && q[a]==s[a]) ++a;
         while(a+b<n && q[q.size()-1-b]==s[s.size()-1-b]) ++b;
@@ -178,7 +178,7 @@ std::vector<Registration> project(const Sample& data,const std::vector<std::stri
         // the lengths differ; only the scalar optimum is used here.
         if(s.size()>q.size())std::swap(s,q);
         if(s.empty())return int(q.size());
-        return edit::Rows(q).align(s,edit::radius(q.size(),s.size(),error));
+        return edit::Rows(q).align(s,edit::radius(q.size(),s.size(),error),nullptr,stop);
     };
     std::vector<std::array<int,2>> known(data.words.size(),{-1,-1});
     for(const auto& [change,carriers]:changes) {
@@ -215,9 +215,17 @@ std::vector<Registration> project(const Sample& data,const std::vector<std::stri
                 const auto& t=order[k];
                 if(t.lower-std::min(costs.present,costs.absent)>=horizon) break;
                 if(t.lower>=*t.best) continue;
-                int d=distance(q,t.copy);
-                *t.best=std::min(*t.best,d);
-                if(t.cache)*t.cache=d;
+                // The same bound applies *inside* the edit calculation.
+                // Above it the probability already rounds to the floor.
+                // A truncated value must never enter the cross-event cache.
+                int stop=*t.best;
+                const int low=std::min(costs.present,costs.absent);
+                if(stop-low>horizon) stop=low+horizon;
+                int d=distance(q,t.copy,stop);
+                if(d<stop) {
+                    *t.best=d;
+                    if(t.cache)*t.cache=d;
+                }
             }
         }
         result.push_back(genotype(change,data,table,error,log_odds,copies.size()==1));

@@ -1,6 +1,7 @@
 #pragma once
 #include "hapage.hpp"
 #include "hapcall.hpp"
+#include "hapsimd.hpp"
 namespace hap {
 
 struct ChunkData {
@@ -10,11 +11,52 @@ struct ChunkData {
     int beg, end, wb, we;
     std::string ref;
     std::vector<uint8_t> rb;
+    Store store;
     std::vector<Rd> rd;
     std::vector<Tract> tr;
     std::vector<int> tr_of;   // tr_of[pos] = index of the longest tract covering pos or -1
     std::vector<int> maxend;  // running maximum of read ends (reads sorted by start)
     int nfrag = 0;
+    // the parts of the window within 1 kb of a read: where a file covers little of the genome, work goes with its reads, not with the length of the
+    // chunk
+    std::vector<std::array<int, 2>> on;
+    std::vector<std::array<int, 2>> cov;  // the parts that reads cover
+    template <class F>
+    void each_covered(F f) const {
+        for (auto& w : cov)
+            for (int p = w[0]; p < w[1]; ++p) f(p);
+    }
+    // offset in the window, and index in the read, of every aligned base
+    template <class F>
+    void each_base(const Rd& r, F f) const {
+        for (auto& b : r.m)
+            for (int x = std::max({0, wb - b.r, r.qb - b.q}), y = std::min({b.len, we - b.r, r.qe - b.q}), d = b.r - wb; x < y; ++x)
+                f(d + x, b.q + x);
+    }
+    // the five bases around every covered place as a number, on either strand; -1 where one of them is unknown
+    void fives(std::vector<int16_t>& fw, std::vector<int16_t>& rv) const {
+        const int W = we - wb;
+        if ((int)fw.size() < W) {
+            fw.resize(W);
+            rv.resize(W);
+        }
+        for (auto& w : cov) {
+            int f = 0, g = 0, n = 0;
+            for (int p = std::max(0, w[0] - 2); p < w[1] + 2; ++p) {
+                const int b = p < W ? rb[p] : 4;
+                if (b > 3) n = 0;
+                else {
+                    f = (f * 4 + b) & 1023;
+                    g = g >> 2 | (3 - b) << 8;
+                    ++n;
+                }
+                if (p - 2 >= w[0]) {
+                    fw[p - 2] = (int16_t)(n >= 5 ? f : -1);
+                    rv[p - 2] = (int16_t)(n >= 5 ? g : -1);
+                }
+            }
+        }
+    }
     std::vector<int> tmaxe;  // running maximum of tract ends
     // every tract that touches the closed interval [a, b] of chunk offsets
     template <class Fn>
@@ -622,7 +664,9 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
     if (!acc) R.t.assign(TS * TS, NEG);
     const int n = (int)o.size(), pc = pair_class(u, base);
     cp = std::min(cp, KC - 1);
-    // sites deviate from the average error behaviour: probability of every pair of effects on the two strands, for the effects that occur at all
+    const Loops& K = loops();
+    // Sites deviate from the average error behaviour: J is the probability of every pair of effects on the two strands, for the effects nd that occur
+    // at all, in Q lanes; one: of an effect on one strand; qc: an average site
     const auto& PR = md.pair[pc][cp];
     int nd[NSH], nq = 0;
     for (int k = 0; k < NSH; ++k) {
@@ -630,176 +674,145 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
         for (int p = 0; p < NSH; ++p) a += PR[k * NSH + p];
         if (a > 1e-7) nd[nq++] = k;
     }
-    double J[NSH * NSH];
-    for (int q = 0; q < nq; ++q)
-        for (int p = 0; p < nq; ++p) J[q * nq + p] = PR[nd[q] * NSH + nd[p]];
-    static thread_local std::vector<double> lk, LS, LU;
-    lk.resize((size_t)nq * n * TS);
-    bool can[TS];
+    constexpr int LQ = (NSH + 3) / 4 * 4;
+    const int Q = (nq + 3) / 4 * 4;
+    double J[LQ * LQ] = {}, one[LQ] = {};
+    int qc = 0;
+    for (int q = 0; q < nq; ++q) {
+        for (int p = 0; p < nq; ++p) one[q] += J[q * Q + p] = PR[nd[q] * NSH + nd[p]];
+        if (std::fabs(SHN[nd[q]]) < std::fabs(SHN[nd[qc]])) qc = q;
+    }
+    // changes of length that a read shows, or nearly shows, and the place of each in the tables
+    int can[TS], at[TS], nc = 0;
     for (int a = 0; a < TS; ++a) {
-        can[a] = a == TG;
+        bool c = a == TG;
         for (auto& x : o)
             if (x.cens ? (x.d - (a - TG) >= 0 && x.d - (a - TG) <= 1 && x.d > 0) : std::abs(x.d - (a - TG)) <= 1) {
-                can[a] = true;
+                c = true;
                 break;
             }
+        at[a] = nc;
+        if (c) can[nc++] = a;
     }
-    for (int q = 0; q < nq; ++q)
+    // The reads, those of the first strand before those of the second. lk: chance of what a read shows, given the change of its copy and the effect
+    // of the site; reads that show the same are of one kind
+    static thread_local std::vector<double> lk, raw, LS, ph_, wt;
+    static thread_local std::vector<int> kind, first;
+    const size_t step = (size_t)nc * Q;
+    lk.resize(n * step);
+    raw.clear();
+    ph_.clear();
+    wt.clear();
+    kind.clear();
+    first.clear();
+    int ns[2] = {0, 0};
+    bool phased = false;
+    for (int z = 0; z < 2; ++z)
         for (int r = 0; r < n; ++r)
-            for (int s = 0; s < TS; ++s)
-                if (can[s])
-                    lk[((size_t)q * n + r) * TS + s] =
-                        kern(md, o[r].cls, cp + s - TG, o[r].qb, o[r].d - (s - TG), o[r].cens, cm[o[r].st] + SHN[nd[q]]) * o[r].w +
-                        (1 - o[r].w) * 0.05;
-    // qc: an average site
-    int qc = 0;
-    for (int q = 1; q < nq; ++q)
-        if (std::fabs(SHN[nd[q]]) < std::fabs(SHN[nd[qc]])) qc = q;
+            if (const TO& x = o[r]; x.st == z) {
+                size_t k = 0;
+                for (; k < first.size(); ++k)
+                    if (const TO& y = o[first[k]]; y.d == x.d && y.qb == x.qb && y.st == x.st && y.cens == x.cens && y.cls == x.cls) break;
+                if (k == first.size()) {
+                    first.push_back(r);
+                    raw.resize((k + 1) * step, 0.0);
+                    double* t = &raw[k * step];
+                    for (int c = 0; c < nc; ++c)
+                        for (int q = 0; q < nq; ++q)
+                            t[c * Q + q] = kern(md, x.cls, cp + can[c] - TG, x.qb, x.d - (can[c] - TG), x.cens, cm[z] + SHN[nd[q]]);
+                }
+                double* t = &lk[kind.size() * step];
+                const double* s = &raw[k * step];
+                const double b = (1 - x.w) * 0.05;
+                for (size_t i = 0; i < step; ++i) t[i] = s[i] * x.w + b;
+                kind.push_back(x.cens ? -1 : (int)k);
+                ph_.push_back(x.p);
+                wt.push_back(x.w);
+                ++ns[z];
+                phased |= std::fabs(x.p - 0.5) > 1e-6;
+            }
     const double hl0 = std::log1p(-md.phi_hom), hl1 = std::log(md.phi_hom);
-    // chance of a change on every branch, and the prior of the pair (sa on copy A, sb on copy B): all ways to split the two sizes between the common
-    // and the private branches
+    // chance of a change by k units on every branch, and the prior of the pair (sa on copy A, sb on copy B): all ways to split the two changes
+    // between the common branch and the private ones
     const Branches tr(gp, pc, cp, br, ploidy);
     const double mt = tr.m;
-    auto on = [&](int x, int k) { return tr.on(x, k); };
-    auto tree = [&](int sa, int sb) { return tr.pair(sa, sb); };
-    bool phased = false;
-    for (auto& x : o)
-        if (std::fabs(x.p - 0.5) > 1e-6) {
-            phased = true;
-            break;
-        }
-    int ns[2] = {0, 0};
-    for (auto& x : o) ++ns[x.st];
-    LS.assign((size_t)TS * TS * 2 * nq, 0.0);
-    LU.assign(2 * nq, 0.0);
-    // likelihood of both strands from the per-shift sums; optionally the posterior of every pair of effects (P) and of the effect on each strand (p0,
-    // p1)
-    auto joint = [&](const double* X, double* P = nullptr, double* p0 = nullptr, double* p1 = nullptr) {
-        double m0 = NEG, m1 = NEG;
-        for (int q = 0; q < nq; ++q) {
-            m0 = std::max(m0, X[q]);
-            m1 = std::max(m1, X[nq + q]);
-        }
-        double t = 1e-300, e0[NSH], e1[NSH];
-        for (int q = 0; q < nq; ++q) {
-            e0[q] = std::exp(X[q] - m0);
-            e1[q] = std::exp(X[nq + q] - m1);
-        }
-        for (int q = 0; q < nq; ++q) {
-            double a = 0;
-            for (int p = 0; p < nq; ++p) a += J[q * nq + p] * e1[p];
-            t += a * e0[q];
-        }
-        if (P) {
-            for (int q = 0; q < nq; ++q) p0[q] = p1[q] = 0;
-            for (int q = 0; q < nq; ++q)
-                for (int p = 0; p < nq; ++p) {
-                    const double x = J[q * nq + p] * e0[q] * e1[p] / t;
-                    P[q * nq + p] = x;
-                    p0[q] += x;
-                    p1[p] += x;
-                }
-        }
-        return m0 + m1 + std::log(t);
-    };
-    double lp[TS][TS], tot = NEG;
-    double clean[TS];
-    std::fill(clean, clean + TS, 1.0);  // clean: share of the explanation without stray reads
+    double on[3][4 * TG + 8] = {};
+    for (int k = -TG; k <= TG; ++k) {
+        on[2][k + TG] = tr.on(2, k);
+        on[0][2 * TG - k] = tr.on(0, k);
+        on[1][2 * TG - k] = tr.on(1, k);
+    }
+    auto tree = [&](int sa, int sb) { return K.triple(on[2], on[0] + TG - sa, on[1] + TG - sb, TS); };
+    // For every pair of lengths, the products over the reads of either strand by the effect there (LS), brought to one, and their logarithms. joint:
+    // likelihood, summed over the effects; optionally the posterior of every pair of effects (P) and of the effect on each strand (p0, p1)
+    LS.assign((size_t)nc * nc * 2 * Q, 0.0);
+    double U[2 * LQ];
+    std::vector<std::array<double, 2>> SC((size_t)nc * nc);
+    auto joint = [&](const double* X, double s) { return s + std::log(K.form(J, X, X + Q, Q) + 1e-300); };
+    // clean: share of the explanation without stray reads
+    std::vector<double> lp((size_t)nc * nc, NEG), x(n), y(n);
+    double tot = NEG, clean[TS];
+    std::fill(clean, clean + TS, 1.0);
+    const int n0 = ns[0], zero = at[TG];
+    // a few reads of another origin, showing the reference, may sit on two changed copies: their share follows Beta(1, b), summed over a doubling
+    // grid
     static constexpr int NST = 7;
-    static const double STF[NST] = {0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64};
-    for (int a = 0; a < TS; ++a)
-        for (int b = 0; b < TS; ++b) {
-            lp[a][b] = NEG;
-            if (!can[a] || !can[b]) continue;
-            if (!phased && b < a) continue;
-            if (ploidy == 1 && a != b) continue;
-            int sa = a - TG, sb = b - TG;
-            if (cp + sa < 0 || cp + sb < 0) continue;
+    static const double STF[NST + 1] = {0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 0};
+    double few[NST] = {-1};
+    for (int i = 0; i < nc; ++i)
+        for (int j = phased ? 0 : i; j < nc; ++j) {
+            const int a = can[i], b = can[j], sa = a - TG, sb = b - TG;
+            if ((ploidy == 1 && a != b) || cp + sa < 0 || cp + sb < 0) continue;
             const double pr = tree(sa, sb) + (phased || sa == sb ? 0.0 : tree(sb, sa));
             if (pr <= 1e-200) continue;
             const bool mix = phased && a != b;  // phase can be wrong: keep the unphased explanation in the mixture
-            double* X = &LS[((size_t)a * TS + b) * 2 * nq];
-            for (int z = 0; z < 2; ++z)
-                for (int q = 0; q < nq; ++q) {
-                    double x = 0, m = 1, xu = 0, mu = 1;
-                    int c = 0;
-                    for (int r = 0; r < n; ++r) {
-                        if (o[r].st != z) continue;
-                        const double* L = &lk[((size_t)q * n + r) * TS];
-                        m *= o[r].p * L[a] + (1 - o[r].p) * L[b];
-                        if (mix) mu *= 0.5 * (L[a] + L[b]);
-                        if (++c % 24 == 0) {
-                            x += std::log(m);
-                            m = 1;
-                            if (mix) {
-                                xu += std::log(mu);
-                                mu = 1;
-                            }
-                        }
-                    }
-                    X[z * nq + q] = x + std::log(m);
-                    LU[z * nq + q] = xu + std::log(mu);
+            double *X = &LS[((size_t)i * nc + j) * 2 * Q], s = 0, su = 0;
+            auto& sc = SC[(size_t)i * nc + j];
+            for (int z = 0; z < 2; ++z) {
+                const int r = z ? n0 : 0;
+                double t[2];
+                K.product(&lk[r * step + i * Q], &lk[r * step + j * Q], step, ph_.data() + r, ns[z], Q, X + z * Q, mix ? U + z * Q : nullptr, t);
+                s += sc[z] = t[0];
+                su += t[1];
+            }
+            double l = joint(X, s);
+            if (mix) l = lse(l + std::log(0.9), joint(U, su) + std::log(0.1));
+            // what the reads show under the changes at c and at k, at an average site
+            auto show = [&](int c, int k, int from, int m) {
+                for (int r = 0; r < m; ++r) {
+                    const double* t = &lk[(from + r) * step + qc];
+                    x[r] = t[c * Q];
+                    y[r] = t[k * Q];
                 }
-            double l = joint(X);
-            if (mix) l = lse(l + std::log(0.9), joint(LU.data()) + std::log(0.1));
-            // a few reads of another origin, showing the reference, may sit on two changed copies: their share follows Beta(1, b), summed over a doubling
-            // grid
+            };
             if (a == b && a != TG) {
-                double v = NEG;
-                for (int j = 0; j < NST; ++j) {
-                    double x = 0, m = 1;
-                    int c = 0;
-                    for (int r = 0; r < n; ++r) {
-                        const double* L = &lk[((size_t)qc * n + r) * TS];
-                        m *= (1 - STF[j]) * L[a] + STF[j] * L[TG];
-                        if (++c % 24 == 0) {
-                            x += std::log(m);
-                            m = 1;
-                        }
-                    }
-                    v = lse(v,
-                            x + std::log(m) +
-                                std::log(std::pow(1 - STF[j] / 1.4142, md.b_hom) - std::pow(1 - std::min(1.0, STF[j] * 1.4142), md.b_hom) + 1e-12));
-                }
+                if (few[0] < 0)
+                    for (int k = 0; k < NST; ++k)
+                        few[k] = std::pow(1 - STF[k] / 1.4142, md.b_hom) - std::pow(1 - std::min(1.0, STF[k] * 1.4142), md.b_hom) + 1e-12;
+                double m[8], v = 0;
+                show(i, zero, 0, n);
+                const double t = K.blend(x.data(), y.data(), n, STF, m);
+                for (int k = 0; k < NST; ++k) v += m[k] * few[k];
                 const double l1 = l + hl0;
-                l = lse(l1, hl1 + v);
+                l = lse(l1, hl1 + t + std::log(v));
                 clean[a] = std::exp(l1 - l);
             }
             // errors that pile up on one strand: at a few repeats a share c of its reads, of any size (Jeffreys' law), shows another length, and the
             // other strand none
             if (a == TG && b == TG && ns[0] && ns[1]) {
-                static constexpr int NC = NJF;
-                const auto& CJ = jeffreys();
                 double v = NEG;
                 for (int z = 0; z < 2; ++z) {
-                    double other = NEG, t = NEG;
-                    for (int q = 0; q < nq; ++q) {
-                        double p = 0;
-                        for (int y = 0; y < nq; ++y) p += J[q * nq + y];
-                        other = lse(other, X[(1 - z) * nq + q] + std::log(p + 1e-300));
-                    }
+                    double other = 0, t = NEG;
+                    for (int q = 0; q < nq; ++q) other += X[(1 - z) * Q + q] * one[q];
                     for (int k : {-2, -1, 1, 2})
-                        if (can[TG + k]) {
-                            double x[NC], m[NC];
-                            std::fill(x, x + NC, 0.0);
-                            std::fill(m, m + NC, 1.0);
-                            int c = 0;
-                            auto fold = [&] {
-                                for (int j = 0; j < NC; ++j) {
-                                    x[j] += std::log(m[j]);
-                                    m[j] = 1;
-                                }
-                            };
-                            for (int r = 0; r < n; ++r) {
-                                if (o[r].st != z) continue;
-                                const double* L = &lk[((size_t)qc * n + r) * TS];
-                                for (int j = 0; j < NC; ++j) m[j] *= (1 - CJ[j]) * L[TG] + CJ[j] * L[TG + k];
-                                if (++c % 24 == 0) fold();
-                            }
-                            fold();
-                            for (int j = 0; j < NC; ++j) t = lse(t, x[j] + std::log((std::abs(k) == 1 ? 0.35 : 0.15) / NC));
+                        if (const int c = at[TG + k]; c < nc && can[c] == TG + k) {
+                            double m[NJF], w = 0;
+                            show(zero, c, z ? n0 : 0, ns[z]);
+                            const double f = K.blend(x.data(), y.data(), ns[z], jeffreys().data(), m);
+                            for (double q : m) w += q;
+                            t = lse(t, f + std::log(w * (std::abs(k) == 1 ? 0.35 : 0.15) / NJF));
                         }
-                    v = lse(v, t + other + std::log(0.5));
+                    v = lse(v, t + sc[1 - z] + std::log(other + 1e-300) + std::log(0.5));
                 }
                 const double l1 = l + std::log1p(-md.pi_one[pc]);
                 l = lse(l1, v + std::log(md.pi_one[pc]));
@@ -807,91 +820,109 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
             }
             l += std::log(pr);
             if (!acc) R.t[a * TS + b] = l;
-            lp[a][b] = l;
+            lp[(size_t)i * nc + j] = l;
             tot = lse(tot, l);
         }
-    conclude(R, lp, tot, phased);
-    if (acc)
-        for (int a = 0; a < TS; ++a)
-            for (int b = 0; b < TS; ++b)
-                if (lp[a][b] > NEG / 2) {
-                    double w = std::exp(lp[a][b] - tot);
-                    if (w > 1e-3) {
-                        w *= lw_;
-                        int sa = a - TG, sb = b - TG;
-                        for (int o2 = 0; o2 < (phased || sa == sb ? 1 : 2); ++o2) {
-                            const int x = o2 ? sb : sa, y = o2 ? sa : sb;
-                            const double z = tree(sa, sb) + (phased || sa == sb ? 0.0 : tree(sb, sa));
-                            auto& H = acc->H[pc][cp];
-                            for (int h = -TG; h <= TG; ++h) {
-                                const double v = w * many * on(2, h) * on(0, x - h) * on(1, y - h) / z;
-                                if (v < 1e-9) continue;
-                                auto on_branch = [&](int b, int k) {
-                                    if (!k) return;
-                                    H[TG + k] += v;
-                                    const double g = gp.extra[b == 2];
-                                    acc->more[b == 2][0] += v * g / (br[b] + g);
-                                };
-                                on_branch(2, h);
-                                on_branch(0, x - h);
-                                on_branch(1, y - h);
-                            }
-                        }
-                        if (a == b) w *= clean[a];
-                        double ps[NSH * NSH], pz[2][NSH];
-                        joint(&LS[((size_t)a * TS + b) * 2 * nq], ps, pz[0], pz[1]);
-                        bool any[2] = {false, false};
-                        for (auto& x : o) any[x.st] = true;
-                        if (any[0] && any[1])
-                            for (int q = 0; q < nq; ++q)
-                                for (int p = 0; p < nq; ++p) acc->S[pc][cp][nd[q] * NSH + nd[p]] += w * ps[q * nq + p];
-                        for (int z = 0; z < 2; ++z) {
-                            if (!any[z]) continue;
+    // the most likely genotype, whichever copy carries which length
+    {
+        int b1 = zero, b2 = zero;
+        double best = NEG;
+        auto L = [&](int i, int j) { return lp[(size_t)i * nc + j]; };
+        for (int i = 0; i < nc; ++i)
+            for (int j = i; j < nc; ++j) {
+                const double l = phased && i != j ? lse(L(i, j), L(j, i)) : L(i, j);
+                if (l > best) {
+                    best = l;
+                    b1 = i;
+                    b2 = j;
+                }
+            }
+        if (phased && L(b2, b1) > L(b1, b2)) std::swap(b1, b2);
+        R.s1 = can[b1] - TG;
+        R.s2 = can[b2] - TG;
+        R.post = std::exp(best - tot);
+        R.l0 = L(zero, zero) - tot;
+        R.pv = 1 - std::exp(R.l0);
+    }
+    if (!acc) return R;
+    // ---- to learn: what this repeat says about slips, site effects and changes
+    static thread_local std::vector<double> C;
+    for (int i = 0; i < nc; ++i)
+        for (int j = 0; j < nc; ++j)
+            if (const double l = lp[(size_t)i * nc + j]; l > NEG / 2) {
+                double w = std::exp(l - tot);
+                if (w <= 1e-3) continue;
+                w *= lw_;
+                const int a = can[i], b = can[j], sa = a - TG, sb = b - TG;
+                const double z = tree(sa, sb) + (phased || sa == sb ? 0.0 : tree(sb, sa));
+                auto& H = acc->H[pc][cp];
+                for (int o2 = 0; o2 < (phased || sa == sb ? 1 : 2); ++o2) {
+                    const int s = o2 ? sb : sa, t = o2 ? sa : sb;
+                    for (int h = -TG; h <= TG; ++h) {
+                        const double v = w * many * on[2][h + TG] * on[0][2 * TG - s + h] * on[1][2 * TG - t + h] / z;
+                        if (v < 1e-9) continue;
+                        auto on_branch = [&](int b, int k) {
+                            if (!k) return;
+                            H[TG + k] += v;
+                            const double g = gp.extra[b == 2];
+                            acc->more[b == 2][0] += v * g / (br[b] + g);
+                        };
+                        on_branch(2, h);
+                        on_branch(0, s - h);
+                        on_branch(1, t - h);
+                    }
+                }
+                if (a == b) w *= clean[a];
+                const double* X = &LS[((size_t)i * nc + j) * 2 * Q];
+                const double t = K.form(J, X, X + Q, Q) + 1e-300;
+                double pz[2][LQ] = {};
+                for (int q = 0; q < nq; ++q)
+                    for (int p = 0; p < nq; ++p) {
+                        const double v = J[q * Q + p] * X[q] * X[Q + p] / t;
+                        pz[0][q] += v;
+                        pz[1][p] += v;
+                        if (ns[0] && ns[1]) acc->S[pc][cp][nd[q] * NSH + nd[p]] += w * v;
+                    }
+                C.assign(first.size() * 2 * Q, 0.0);
+                K.share(&lk[i * Q], &lk[j * Q], step, ph_.data(), wt.data(), kind.data(), n, Q, C.data());
+                for (size_t k = 0; k < first.size(); ++k)
+                    if (const TO& r = o[first[k]]; !r.cens)
+                        for (int h = 0; h < 2; ++h) {
+                            const int s = (h ? b : a) - TG, d = r.d - s;
+                            if (cp + s < 0 || d < -KD || d > KD) continue;
+                            const int c2 = std::min(KC - 1, cp + s);
+                            const auto& F = md.slip[r.cls][c2][r.qb];
+                            auto& A = acc->K[r.cls][c2][r.qb];
+                            const double* cw = &C[(2 * k + h) * Q];
                             for (int q = 0; q < nq; ++q) {
-                                const double wq = w * pz[z][q];
+                                const double wq = w * pz[r.st][q];
                                 if (wq < 1e-3 * lw_) continue;
-                                for (int r = 0; r < n; ++r) {
-                                    if (o[r].st != z || o[r].cens) continue;
-                                    const double* L = &lk[((size_t)q * n + r) * TS];
-                                    double x1 = o[r].p * L[a], x2 = (1 - o[r].p) * L[b], q1 = x1 / (x1 + x2 + 1e-300);
-                                    for (int h = 0; h < 2; ++h) {
-                                        int s = h ? b : a, k = s - TG, d = o[r].d - k;
-                                        double ww = wq * (h ? 1 - q1 : q1);
-                                        if (ww < 1e-5 * lw_ || cp + k < 0 || d < -KD || d > KD) continue;
-                                        int c2 = std::min(KC - 1, cp + k), cl = o[r].cls, qb = o[r].qb;
-                                        const auto& K = md.slip[cl][c2][qb];
-                                        const double mu = (cm[z] + SHN[nd[q]]) * md.sq[cl][c2][qb];
-                                        const int f0 = (int)std::floor(mu);
-                                        const double fr = mu - f0;
-                                        const int d0 = d - f0, d1 = d0 - 1;
-                                        const double v0 = d0 >= -KD && d0 <= KD ? (1 - fr) * K[d0 + KD] : 0,
-                                                     v1 = d1 >= -KD && d1 <= KD ? fr * K[d1 + KD] : 0;
-                                        if (v0 + v1 <= 0) continue;
-                                        ww *= std::max(1e-6, v0 + v1) * o[r].w / L[s];
-                                        auto& A = acc->K[cl][c2][qb];
-                                        if (v0 > 0) A[d0 + KD] += many * ww * v0 / (v0 + v1);
-                                        if (v1 > 0) A[d1 + KD] += many * ww * v1 / (v0 + v1);
-                                        if (yz) {
-                                            yz[z] += ww * md.sc[cl][c2][qb][d + KD];
-                                            yz[2 + z] += ww;
-                                        }
-                                    }
+                                const double mu = (cm[r.st] + SHN[nd[q]]) * md.sq[r.cls][c2][r.qb];
+                                const int f0 = (int)std::floor(mu);
+                                const double fr = mu - f0;
+                                const int d0 = d - f0, d1 = d0 - 1;
+                                const double v0 = d0 >= -KD && d0 <= KD ? (1 - fr) * F[d0 + KD] : 0, v1 = d1 >= -KD && d1 <= KD ? fr * F[d1 + KD] : 0;
+                                if (v0 + v1 <= 0) continue;
+                                const double ww = wq * cw[q] * std::max(1e-6, v0 + v1);
+                                if (v0 > 0) A[d0 + KD] += many * ww * v0 / (v0 + v1);
+                                if (v1 > 0) A[d1 + KD] += many * ww * v1 / (v0 + v1);
+                                if (yz) {
+                                    yz[r.st] += ww * md.sc[r.cls][c2][r.qb][d + KD];
+                                    yz[2 + r.st] += ww;
                                 }
                             }
                         }
-                    }
-                }
-    if (acc && ns[0] && ns[1]) {
-        acc->one[pc] += lw_ * std::exp(lp[TG][TG] - tot) * (1 - clean[TG]);
+            }
+    const double p0 = std::exp(lp[(size_t)zero * nc + zero] - tot);
+    if (ns[0] && ns[1]) {
+        acc->one[pc] += lw_ * p0 * (1 - clean[TG]);
         acc->sites[pc] += lw_;
     }
-    if (acc) {
-        acc->ll += lw_ * tot;
-        for (int x = 0; x < 3; ++x) {
-            const double b = br[x] + gp.extra[x == 2], t = lw_ * many / (1 + mt * b);
-            acc->T[pc][cp] += t * b;
-            acc->more[x == 2][1] += t * mt;
-        }
+    acc->ll += lw_ * tot;
+    for (int k = 0; k < 3; ++k) {
+        const double b = br[k] + gp.extra[k == 2], t = lw_ * many / (1 + mt * b);
+        acc->T[pc][cp] += t * b;
+        acc->more[k == 2][1] += t * mt;
     }
     return R;
 }

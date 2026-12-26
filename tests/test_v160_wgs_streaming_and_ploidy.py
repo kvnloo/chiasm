@@ -68,7 +68,8 @@ def _build_multi_contig_bam(tmp_path: pathlib.Path, tag: str, specs, err_rate: f
         ("lowcov_6x_diploid", 6, True, 40, 0, 0.0, 2),
         ("noisy_20x_10pct_diploid", 20, True, 40, 0, 0.10, 2),
         ("noisy_20x_10pct_haploid", 20, False, 40, 0, 0.10, 1),
-        ("noisy_6x_10pct_0var_haploid", 6, False, 0, 0, 0.10, 1),
+        ("noisy_20x_10pct_0var_haploid", 20, False, 0, 0, 0.10, 1),
+        ("extreme_dropout_6x_10pct_stays_diploid", 6, False, 0, 0, 0.10, 2),
         ("haploid_with_2_paralogs", 20, False, 30, 2, 0.0, 1),
     ],
 )

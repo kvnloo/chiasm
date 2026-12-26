@@ -1,5 +1,6 @@
 #pragma once
 // Bayesian haplotype engine: one generative model for every sequencing technology, with every rate learned from the sample itself.
+#include <bit>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -76,6 +77,14 @@ inline int b2i(char c) {
             return 4;
     }
 }
+inline uint64_t mix64(uint64_t h) {
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33;
+    return h;
+}
 inline char i2b(int i) { return "ACGTN"[i < 0 || i > 4 ? 4 : i]; }
 static const uint8_t NT16_4[16] = {4, 0, 1, 4, 2, 4, 4, 4, 3, 4, 4, 4, 4, 4, 4, 4};
 
@@ -86,33 +95,56 @@ struct Tract {
 };  // [s,e) periodic with smallest unit u
 inline double sigm(double z) { return 1.0 / (1.0 + std::exp(-z)); }
 inline int tract_min_len(int u) { return u == 1 ? 4 : (u == 2 ? 6 : 3 * u); }
-// the tracts of a sequence b of length n that touch one of the stretches in `where`
+// The tracts of a sequence b (0 to 3, 4: unknown) of length n that touch one of the stretches in `where`
 inline std::vector<Tract> find_tracts(const uint8_t* b, int n, const std::vector<std::array<int, 2>>& where) {
     std::vector<Tract> out;
+    // where a repeat of unit u ends: bit k tells whether base i + k is unknown or differs from the one u before it. Eight bases are compared at once,
+    // as the bytes of a number, and the marks of the bytes are drawn together by a multiplication
+    auto ends = [&](int i, int u) {
+        uint64_t r = 0;
+        for (int k = 0; k < 64; k += 8) {
+            uint64_t x = 0x0404040404040404ULL, y = 0;
+            const int m = std::clamp(n - i - k, 0, 8);
+            if (m > 0) {
+                std::memcpy(&x, b + i + k, m);
+                std::memcpy(&y, b + i + k - u, m);
+            }
+            r |= ((((((x ^ y) + 0x7f7f7f7f7f7f7f7fULL) | x << 5) >> 7 & 0x0101010101010101ULL) * 0x0102040810204080ULL) >> 56) << k;
+        }
+        return r;
+    };
     for (auto& w : where)
         for (int u = 1; u <= 6; ++u) {
             // back to where a repeat that is under way began
-            int run = 0, i = std::max(u, w[0]);
+            const int need = tract_min_len(u) - u;
+            int i = std::max(u, w[0]);
             while (i > u && b[i - 1] < 4 && b[i - 1] == b[i - 1 - u]) --i;
-            for (; i <= n; ++i) {
-                if (i < n && b[i] < 4 && b[i] == b[i - u]) {
-                    ++run;
+            while (i <= std::min(w[1], n - 1)) {
+                // bit k: does a run of `need` equal bases begin here?
+                uint64_t g = ~ends(i, u);
+                for (int k = need - 1, d = 1; k > 0; k -= d, d *= 2) {
+                    const int m = std::min(k, d);
+                    g &= g >> m;
+                    if (m < d) break;
+                }
+                if (const int most = 65 - need; most < 64) g &= (1ULL << most) - 1;
+                if (!g) {
+                    i += 65 - need;
                     continue;
                 }
-                if (run + u >= tract_min_len(u) && run > 0) {
-                    int s = i - run - u, e = i;
-                    bool sub = false;
-                    for (int d = 1; d < u && !sub; ++d)
-                        if (u % d == 0) {
-                            bool per = true;
-                            for (int k = s + d; k < s + u && per; ++k)
-                                if (b[k] != b[k - d]) per = false;
-                            sub = per;
-                        }
-                    if (!sub) out.push_back({s, e, u});
-                }
-                run = 0;
-                if (i >= w[1]) break;
+                const int s = i + std::countr_zero(g);
+                if (s > w[1]) break;
+                int e = s + need;
+                for (uint64_t x; !(x = ends(e, u)) || (e += std::countr_zero(x), false);) e += 64;
+                // the unit is itself a repeat of a shorter one
+                bool sub = false;
+                for (int d = 1; d < u && !sub; ++d)
+                    if (u % d == 0) {
+                        sub = true;
+                        for (int k = s - u + d; k < s && sub; ++k) sub = b[k] == b[k - d];
+                    }
+                if (!sub) out.push_back({s - u, e, u});
+                i = e + 1;
             }
         }
     std::sort(out.begin(), out.end(), [](const Tract& a, const Tract& b) { return a.s != b.s ? a.s < b.s : a.u < b.u; });
@@ -139,9 +171,19 @@ inline const std::array<double, NEL>& err_table() {
     return t;
 }
 inline uint8_t err_level(double e) { return (uint8_t)std::clamp((int)std::lround(-40 * std::log10(std::max(e, 1e-12) / 0.75)), 0, NEL - 1); }
-static constexpr int NART = 6;  // kinds of artefacts, see confined()
-inline double lbeta(double a, double b) { return std::lgamma(a) + std::lgamma(b) - std::lgamma(a + b); }
-// the first and the second derivative of lgamma
+static constexpr int NART = 6;   // kinds of artefacts, see confined()
+static constexpr int NSTR = 12;  // rates of an artefact among the reads that it can hit: weights of equal size under Jeffreys' law
+// log of the gamma function, x > 0. That of the library stores a sign in a variable that all threads share, so that they wait for each other
+inline double lgam(double x) {
+    double p = 1;
+    for (; x < 8; ++x) p *= x;
+    const double r = 1 / x, q = r * r;
+    return (x - 0.5) * std::log(x) - x + 0.91893853320467274 +
+           r * (1.0 / 12 - q * (1.0 / 360 - q * (1.0 / 1260 - q * (1.0 / 1680 - q * (1.0 / 1188 - q * (691.0 / 360360 - q / 156)))))) -
+           (p == 1 ? 0 : std::log(p));
+}
+inline double lbeta(double a, double b) { return lgam(a) + lgam(b) - lgam(a + b); }
+// its first and its second derivative
 inline double digamma(double x) {
     double r = 0;
     for (; x < 6; ++x) r -= 1 / x;
@@ -182,7 +224,10 @@ std::vector<std::vector<int>> families(int n, F of) {
 // log of x (x + 1) ... (x + k - 1), straight between whole numbers k
 inline double rising(double x, double k) {
     const double m = std::floor(k);
-    return (m > 0 ? std::lgamma(x + m) - std::lgamma(x) : 0) + (k > m ? (k - m) * std::log(x + m) : 0);
+    double p = 1;
+    if (m <= 12)
+        for (int i = 0; i < (int)m; ++i) p *= x + i;
+    return (m > 12 ? lgam(x + m) - lgam(x) : std::log(p)) + (k > m ? (k - m) * std::log(x + m) : 0);
 }
 // log-chance that a family has the property in a reads and lacks it in b, relative to reads that all draw it for themselves with chance p
 inline double kin(const Family& f, double p, double apart) {
@@ -198,13 +243,14 @@ inline double drawn(double k, double n, const std::vector<Family>& F, double apa
     // na, nb: number of families in which more than j reads have the property, or lack it
     constexpr int J = 32;
     double na[J] = {}, nb[J] = {}, x = A / (A + B), lo = 0, hi = 1;
+    int ja = 0, jb = 0;
     std::vector<Family> big;
     for (auto& f : F) {
         A -= f.a;
         B -= f.b;
         v -= rising(apart, f.a + f.b);
-        for (int j = 0; j < J && j < f.a; ++j) na[j] += std::min(1.0, f.a - j);
-        for (int j = 0; j < J && j < f.b; ++j) nb[j] += std::min(1.0, f.b - j);
+        for (int j = 0; j < J && j < f.a; ++j) na[j] += std::min(1.0, f.a - j), ja = std::max(ja, j + 1);
+        for (int j = 0; j < J && j < f.b; ++j) nb[j] += std::min(1.0, f.b - j), jb = std::max(jb, j + 1);
         if (f.a > J || f.b > J) big.push_back(f);
     }
     A = std::max(A, p);
@@ -213,11 +259,15 @@ inline double drawn(double k, double n, const std::vector<Family>& F, double apa
     for (int it = 0;; ++it) {
         const double z = 1 - x, y = apart * x, w = apart * z, g = apart * apart;
         double a = A, b = B, c = A / (x * x) + B / (z * z);
-        for (int j = 0; j < J; ++j) {
-            const double r = 1 / (y + j), t = 1 / (w + j);
+        for (int j = 0; j < ja; ++j) {
+            const double r = 1 / (y + j);
             a += na[j] * y * r;
+            c += g * na[j] * r * r;
+        }
+        for (int j = 0; j < jb; ++j) {
+            const double t = 1 / (w + j);
             b += nb[j] * w * t;
-            c += g * (na[j] * r * r + nb[j] * t * t);
+            c += g * nb[j] * t * t;
         }
         for (auto& f : big) {
             if (f.a > J) {
@@ -233,13 +283,11 @@ inline double drawn(double k, double n, const std::vector<Family>& F, double apa
         const double h = x * z * c, m = a / (a + b), d = (a + b) * (m - x) / (x * z * h);
         if (std::fabs(d) < 1e-4 || it == 100) {
             v += A * std::log(x) + B * std::log(z);
-            for (int j = 0; j < J; ++j) {
-                if (na[j] > 0) v += na[j] * std::log(y + j);
-                if (nb[j] > 0) v += nb[j] * std::log(w + j);
-            }
+            for (int j = 0; j < ja; ++j) v += na[j] * std::log(y + j);
+            for (int j = 0; j < jb; ++j) v += nb[j] * std::log(w + j);
             for (auto& f : big) {
-                if (f.a > J) v += std::lgamma(y + f.a) - std::lgamma(y + J);
-                if (f.b > J) v += std::lgamma(w + f.b) - std::lgamma(w + J);
+                if (f.a > J) v += lgam(y + f.a) - lgam(y + J);
+                if (f.b > J) v += lgam(w + f.b) - lgam(w + J);
             }
             return v + lbeta(h * x, h * z) - h * (x * std::log(x) + z * std::log(z));
         }
@@ -430,6 +478,14 @@ struct Model {
     Balance even, even_gap;  // balance of the copies at heterozygous substitutions, and at insertions and deletions outside repeats (learned)
     double b_stray = 30, b_hom = 30;  // fraction of stray reads ~ Beta(1, b), at reference and at homozygous sites (learned)
     std::vector<double> lend;         // damage at read ends: log-frequency of every reach and strength (learned)
+    // log-frequency of the rates at which the reads of one strand show an artefact of that strand, for substitutions and for changes of length
+    std::array<double, NSTR> side =
+                                 [] {
+                                     std::array<double, NSTR> l;
+                                     l.fill(-std::log((double)NSTR));
+                                     return l;
+                                 }(),
+                             gside = side;
     // error-prone places: fraction of wrong reads ~ Beta(1, b) (learned); mean error rate of a base that one strand alone shows
     double b_hot = 4, e_mean = 2e-3;
     double eps_map = 3e-5;
@@ -455,9 +511,53 @@ inline int slip_class(int u, int base, bool rev = false) { return u == 1 ? (base
 struct Blk {
     int32_t r, q, len;
 };  // matched block
+// A piece of a store: used like a vector, but without a place of its own on the heap
+template <class T>
+struct Part {
+    T* p = nullptr;
+    uint32_t n = 0;
+    T& operator[](size_t i) { return p[i]; }
+    const T& operator[](size_t i) const { return p[i]; }
+    size_t size() const { return n; }
+    bool empty() const { return !n; }
+    T* data() { return p; }
+    const T* data() const { return p; }
+    T* begin() { return p; }
+    T* end() { return p + n; }
+    const T* begin() const { return p; }
+    const T* end() const { return p + n; }
+    const T& front() const { return p[0]; }
+    const T& back() const { return p[n - 1]; }
+};
+// The bases of all reads of a stretch lie here in the order in which they were read, and the next stretch takes the same blocks again
+struct Store {
+    struct Block {
+        std::unique_ptr<uint8_t[]> p;
+        size_t n;
+    };
+    std::vector<Block> v;
+    size_t b = 0, at = 0;
+    void clear() { b = at = 0; }
+    template <class T>
+    Part<T> take(size_t n) {
+        const size_t k = (n * sizeof(T) + 15) / 16 * 16;
+        while (b < v.size() && at + k > v[b].n) {
+            ++b;
+            at = 0;
+        }
+        if (b == v.size()) {
+            const size_t m = std::max(k, (size_t)1 << 22);
+            v.push_back({std::unique_ptr<uint8_t[]>(new uint8_t[m]), m});
+        }
+        T* p = (T*)(v[b].p.get() + at);
+        at += k;
+        return {p, (uint32_t)n};
+    }
+};
 struct Rd {
     int32_t pos = 0, end = 0, mpos = -1, tlen = 0;
-    uint8_t mapq = 0, rev = 0, first = 1;
+    // places: how many other places of the reference the read fits as well, if the aligner tells
+    uint8_t mapq = 0, rev = 0, first = 1, places = 0;
     bool paired = false;
     int32_t frag = -1, mate = -1;  // molecule, and the other read of it, if both lie over the same stretch
     int32_t qb = 0, qe = 0;        // usable query range (adapter-trimmed)
@@ -476,15 +576,13 @@ struct Rd {
         return std::max(0, std::min(d, n - d - gone));
     }
     float w = 1.f;
-    std::vector<std::pair<int, float>> bz;  // (phase block, log-odds of haplotype A)
     uint64_t fam = 0, nh = 0;
     // bases, qualities, error levels; fl: empty, or per base bit 0 = the mate reports this position, bit 1 = both mates (both strands) agree
-    std::vector<uint8_t> s, q, z, fl;
+    Part<uint8_t> s, q, z, fl;
     double err(int i) const { return err_table()[z[i]]; }
     bool shadow(int i) const { return !fl.empty() && (fl[i] & 1); }
     uint8_t strand(int i) const { return !fl.empty() && (fl[i] & 2) ? 2 : rev; }
-    std::vector<Blk> m;
-    std::vector<uint32_t> cg;
+    Part<Blk> m;
 };
 // query index aligned at the first matched ref position >= p ; returns ref position in rp
 inline int q_ge(const Rd& r, int p, int& rp) {
@@ -568,53 +666,70 @@ inline void raw_align(const char* R, int n, const char* A, int m, std::vector<Ev
         raw.push_back({p, 1, std::string(A + p, 1)});
         return;
     }
+    // the same two sequences come up again and again, in every form of a window
+    static thread_local std::unordered_map<std::string, std::vector<Ev>> known;
+    if (known.size() > 20000) known.clear();
+    std::string key(R + p, N);
+    key.push_back(' ');
+    key.append(A + p, M);
+    if (const auto x = known.find(key); x != known.end()) {
+        raw = x->second;
+        for (auto& e : raw) e.pos += p;
+        return;
+    }
     const int MA = 1, MM = -4, GO = -6, GE = -1;
     const int INF = -1000000;
-    static thread_local std::vector<int> H, E, F;
+    // H, E: best scores of the row above, or as far as the row is done, of this one; tb: where each came from
+    static thread_local std::vector<int> H, E;
     static thread_local std::vector<uint8_t> tb;
     const int D = M - N, least = std::min(N, M);
     int lo = 0, W = 0;
     auto I = [&](int i, int j) { return (size_t)i * W + (j - i - lo); };
-    for (int b = 16;;) {
+    for (int b = 4;;) {
         lo = std::max(-N, std::min(0, D) - b);
         const int hi = std::min(M, std::max(0, D) + b);
         W = hi - lo + 1;
-        const size_t z = (size_t)(N + 1) * W;
-        H.assign(z, INF);
-        E.assign(z, INF);
-        F.assign(z, INF);
-        tb.assign(z, 0);
-        H[I(0, 0)] = 0;
-        for (int i = 0; i <= N; ++i)
+        H.assign(W + 1, INF);
+        E.assign(W + 1, INF);
+        tb.resize((size_t)(N + 1) * W);
+        int last = INF;
+        for (int i = 0; i <= N; ++i) {
+            uint8_t* t = &tb[(size_t)i * W];
+            int f = INF, left = INF;
             for (int j = std::max(0, i + lo), je = std::min(M, i + hi); j <= je; ++j) {
-                if (!i && !j) continue;
-                const size_t k = I(i, j);
-                uint8_t t = 0;
-                if (i && j - i < hi) {
-                    int a = H[I(i - 1, j)] + GO + GE, b = E[I(i - 1, j)] + GE;
-                    if (b > a) t |= 4;
-                    E[k] = std::max(a, b);
-                }
-                if (j && j - i > lo) {
-                    int a = H[I(i, j - 1)] + GO + GE, b = F[I(i, j - 1)] + GE;
-                    if (b > a) t |= 8;
-                    F[k] = std::max(a, b);
-                }
-                int d = (i && j) ? H[I(i - 1, j - 1)] + (R[p + i - 1] == A[p + j - 1] ? MA : MM) : INF;
-                int h = d;
+                const int k = j - i - lo;
                 uint8_t c = 0;
-                if (E[k] > h) {
-                    h = E[k];
-                    c = 1;
+                int h = INF;
+                if (!i && !j) h = 0;
+                else {
+                    if (i && j) h = H[k] + (R[p + i - 1] == A[p + j - 1] ? MA : MM);
+                    int e = INF;
+                    if (i && k + 1 < W) {
+                        const int a = H[k + 1] + GO + GE, x = E[k + 1] + GE;
+                        if (x > a) c |= 4;
+                        e = std::max(a, x);
+                    }
+                    E[k] = e;
+                    if (j && k > 0) {
+                        const int a = left + GO + GE, x = f + GE;
+                        if (x > a) c |= 8;
+                        f = std::max(a, x);
+                    } else f = INF;
+                    if (e > h) {
+                        h = e;
+                        c |= 1;
+                    }
+                    if (f > h) {
+                        h = f;
+                        c = (c & ~3) | 2;
+                    }
                 }
-                if (F[k] > h) {
-                    h = F[k];
-                    c = 2;
-                }
-                H[k] = h;
-                tb[k] = t | c;
+                H[k] = left = h;
+                t[k] = c;
+                last = h;
             }
-        const int need = MA * least + 2 * GO + GE * std::abs(D) - H[I(N, M)];
+        }
+        const int need = MA * least + 2 * GO + GE * std::abs(D) - last;
         if ((b + 1) * (MA - 2 * GE) > need || (lo == -N && hi == M)) break;
         b = need / (MA - 2 * GE) + 1;
     }
@@ -647,6 +762,8 @@ inline void raw_align(const char* R, int n, const char* A, int m, std::vector<Ev
         }
     }
     std::reverse(raw.begin(), raw.end());
+    auto& x = known[key] = raw;
+    for (auto& e : x) e.pos -= p;
 }
 inline void norm_events(const std::string& ref, int roff, int rs, std::vector<Ev>& ev) {
     int lo = rs;  // left-normalise without crossing the previous event
@@ -674,228 +791,4 @@ inline void align_events(const std::string& ref, int roff, int rs, int re, const
     norm_events(ref, roff, rs, bw);
 }
 
-// ---------------------------------------------------------------- pair-HMM with repeat-tract block transitions
-struct HmmBuf {
-    std::vector<double> M0, I0, D0, M1, I1, D1;
-    std::vector<std::vector<double>> pend;
-    std::vector<double> pe, st, leave;
-};
-// Part of a read that is laid on the haplotypes: read index, query range, whether either end is tied to the reference, and where. If neither is, as
-// in a read that lies wholly between the first and the last change, rl is the place of its base rr
-struct Slice {
-    int ri;
-    int qs, qe;
-    bool al, ar;
-    int rl, rr;
-    bool operator==(const Slice& o) const { return ri == o.ri && qs == o.qs && qe == o.qe && al == o.al && ar == o.ar && rl == o.rl && rr == o.rr; }
-};
-// log P(read slice | haplotype)
-// best: the highest value any other haplotype has reached for this read; a haplotype that cannot come within 60 of it is not worth a table
-inline double pair_hmm(const Rd& rd, const Slice& sl, const Hap& h, int rs /*region start*/, const Model& md, HmmBuf& B, int band,
-                       double best = NEG) {
-    const int n = sl.qe - sl.qs, m = (int)h.b.size();
-    const uint8_t* s = rd.s.data() + sl.qs;
-    const uint8_t* q = rd.q.data() + sl.qs;
-    const uint8_t* z = rd.z.data() + sl.qs;
-    const auto& ER = err_table();
-    // expected diagonals (hap column of read row 0) from both anchors
-    int dL, dR;
-    if (sl.al) dL = h.r2h[sl.rl - rs];
-    else dL = 1 << 29;
-    if (sl.ar) dR = h.r2h[sl.rr - rs] + 1 - n;
-    else dR = 1 << 29;
-    if (!sl.al && !sl.ar) dL = dR = h.r2h[sl.rl - rs] - (sl.rr - sl.qs);
-    else if (!sl.al) dL = dR;
-    else if (!sl.ar) dR = dL;
-    // a difference in length between read and haplotype must be paid for by gaps, less what changes of repeat length can take up
-    if (sl.al && sl.ar) {
-        int gap = std::abs(dL - dR);
-        for (auto& T : h.tr) gap -= KD * T.u;
-        if (gap > 0) {
-            const double top = std::log(md.go_base) + gap * std::log(md.ge);
-            if (top < best - 60) return top;
-        }
-    }
-    // from a loose end, a gap longer than this always costs more than leaving the genome
-    else
-        band = std::min(band, 12 + (int)((n * std::log(4.0) + std::max(0.0, std::log(md.go_base / md.tail))) / -std::log(md.ge)));
-    int dmin = std::min(dL, dR) - band, dmax = std::max(dL, dR) + band;
-    if (!sl.al || !sl.ar) {
-        dmin -= band;
-        dmax += band;
-    }
-    auto& M0 = B.M0;
-    auto& I0 = B.I0;
-    auto& D0 = B.D0;
-    auto& M1 = B.M1;
-    auto& I1 = B.I1;
-    auto& D1 = B.D1;
-    M0.assign(m + 2, 0);
-    I0.assign(m + 2, 0);
-    D0.assign(m + 2, 0);
-    M1.assign(m + 2, 0);
-    I1.assign(m + 2, 0);
-    D1.assign(m + 2, 0);
-    const int nt = (int)h.tr.size();
-    B.pend.resize(nt);
-    for (int t = 0; t < nt; ++t) B.pend[t].assign(n + 2, 0.0);
-    B.pe.assign(n + 1, 0.0);
-    for (int i = 0; i < n; ++i) B.pe[i + 1] = B.pe[i] + (q[i] < 3 ? 0.05 : md.eq[q[i]]);
-    // stay-probability of a tract as this read sees it (stratum of the bases around the expected location)
-    double K0[64];
-    for (int t = 0; t < nt; ++t) {
-        const auto& T = h.tr[t];
-        int a = std::clamp(T.s - dL, 0, n), b = std::clamp(T.e - dR, 0, n);
-        double me = b > a ? (B.pe[b] - B.pe[a]) / (b - a) : B.pe[n] / std::max(1, n);
-        if (t < 64) K0[t] = md.slip[slip_class(T.u, h.b[T.s], rd.rev)][std::min(KC - 1, (T.e - T.s) / T.u)][md.qbin(me)][KD];
-    }
-    // a path pays for the length of a repeat once, on the step that takes it past the last base of the repeat
-    B.leave.assign(m + 2, 1.0);
-    for (int t = 0; t < std::min(nt, 64); ++t) B.leave[h.tr[t].e] *= K0[t];
-    // leaving a repeat t by a change of length may also take the path past the end of a repeat that began before t and ends in it: that one was read
-    // at its full length
-    double also[64];
-    for (int t = 0; t < std::min(nt, 64); ++t) {
-        also[t] = 1;
-        for (int o = 0; o < std::min(nt, 64); ++o)
-            if (h.tr[o].s < h.tr[t].s && h.tr[o].e > h.tr[t].s && h.tr[o].e <= h.tr[t].e) also[t] *= K0[o];
-    }
-    const double INIT = 1e250;
-    const double go = md.go_base, ge = md.ge, stay = 1 - 2 * go, gx = 1 - ge;
-    // initialise row 0
-    if (sl.al) {
-        int c = std::clamp(dL, 0, m);
-        double v = INIT;
-        for (int t = 0; t < nt; ++t) {
-            const auto& T = h.tr[t];
-            if (t < 64 && c > T.s && c < T.e) v /= K0[t];
-        }
-        M0[c] = v;
-    } else {
-        int a = std::max(0, dmin), b = std::min(m, dmax);
-        B.st.assign(m + 1, INIT);  // weight of a read that starts at each column; a start inside a repeat does not pay for the repeat's length
-        for (int t = 0; t < std::min(nt, 64); ++t)
-            for (int j = h.tr[t].s + 1; j < h.tr[t].e; ++j) B.st[j] /= K0[t];
-        for (int j = a; j <= b; ++j) M0[j] = B.st[j];
-        for (int t = 0; t < nt; ++t) {
-            const auto& T = h.tr[t];
-            const int len = T.e - T.s, u = T.u, cp = len / u, cc = std::min(KC - 1, cp);
-            if (T.e < a || T.s > b) continue;
-            const auto& KQ = md.slip[slip_class(u, h.b[T.s], rd.rev)][cc];
-            for (int x = len + 1; x <= std::min(n, len + KD * u); ++x) {
-                double pr = 1;
-                for (int i = 0; i < x && pr > 1e-30; ++i) {
-                    int qb = s[i], hb = h.b[T.e - 1 - (x - 1 - i) % u];
-                    double e = ER[z[i]];
-                    pr *= (qb > 3 || q[i] < 3) ? 0.25 : (qb == hb ? 1 - e : e / 3);
-                }
-                if (pr <= 1e-30) continue;
-                double tl = 0;
-                const auto& K = KQ[md.qbin(B.pe[x] / x)];
-                for (int d = (x - len + u - 1) / u; d <= KD; ++d) tl += K[d + KD];
-                B.pend[t][x] += INIT * pr * tl;
-            }
-        }
-    }
-    double fin = 0;
-    // tract lookup by start column / end column
-    for (int i = 0; i <= n; ++i) {
-        // M0.. holds row i
-        int lo = std::max(0, i + dmin), hi = std::min(m, i + dmax);
-        // paths that crossed a repeat with another length than the haplotype's arrive behind it
-        if (i > 0)
-            for (int t = 0; t < nt; ++t) {
-                const int c1 = h.tr[t].e;
-                if (c1 >= lo && c1 <= hi) M0[c1] += B.pend[t][i];
-            }
-        // an end of the read that is not tied to the reference may be foreign: any number of random bases before the first or after the last one that
-        // belongs here
-        if (i > 0 && i < n) {
-            if (!sl.al) {
-                const double w = md.tail * std::pow(0.25, i);
-                for (int j = lo; j <= hi; ++j) M0[j] += w * B.st[j];
-            }
-            if (!sl.ar) {
-                double x = 0;
-                for (int j = lo; j <= hi; ++j) x += M0[j] + I0[j] * gx;
-                fin += x * md.tail * std::pow(0.25, n - i);
-            }
-        }
-        // deletions within the row
-        if (i > 0 || sl.al)
-            for (int j = std::max(1, lo); j <= hi; ++j) D0[j] = (M0[j - 1] * go + D0[j - 1] * ge) * B.leave[j];
-        if (i == n) break;
-        // tract entries at row i
-        for (int t = 0; t < nt; ++t) {
-            const auto& T = h.tr[t];
-            int c0 = T.s;
-            if (c0 < lo || c0 > hi) continue;
-            double S = (M0[c0] + (I0[c0] + D0[c0]) * gx) * (t < 64 ? also[t] : 1.0);
-            if (S <= 0) continue;
-            int u = T.u, cp = (T.e - T.s) / u, rem = (T.e - T.s) - cp * u, c = std::min(KC - 1, cp);
-            const auto& KQ = md.slip[slip_class(u, h.b[T.s], rd.rev)][c];
-            double cum = S;
-            const int mxd = KD;
-            int maxm = std::min(n - i, (cp + mxd) * u + rem);
-            double tail_ok = 0;
-            for (int x = 1; x <= maxm; ++x) {
-                int qb = s[i + x - 1];
-                double e = ER[z[i + x - 1]];
-                int hb = h.b[c0 + (x - 1) % u];
-                double p = (qb > 3 || q[i + x - 1] < 3) ? 0.25 : (qb == hb ? 1 - e : e / 3);
-                cum *= p;
-                if (cum < S * 1e-30) {
-                    cum = 0;
-                    break;
-                }
-                int y = x - rem;
-                if (y > 0 && y % u == 0) {
-                    int d = y / u - cp;
-                    if (d != 0 && d >= -KD && d <= KD) B.pend[t][i + x] += cum * KQ[md.qbin((B.pe[i + x] - B.pe[i]) / x)][d + KD];
-                }
-            }
-            // read ends inside an expanded tract
-            if (!sl.ar && cum > 0 && maxm == n - i) {
-                int over = (n - i) - (T.e - T.s);
-                if (over > 0) {
-                    double tl = 0;
-                    const auto& K = KQ[md.qbin((B.pe[n] - B.pe[i]) / std::max(1, n - i))];
-                    for (int d = (over + u - 1) / u; d <= KD; ++d) tl += K[d + KD];
-                    tail_ok = cum * tl;
-                }
-            }
-            fin += tail_ok;
-        }
-        // next row
-        int qb = s[i];
-        double e = ER[z[i]];
-        bool un = (qb > 3 || q[i] < 3);
-        double pm = un ? 0.25 : 1 - e, px = un ? 0.25 : e / 3;
-        int lo1 = std::max(0, i + 1 + dmin), hi1 = std::min(m, i + 1 + dmax);
-        if (lo1 > hi1) return fin > 0 ? std::log(fin) - std::log(INIT) : -1e9;
-        std::fill(M1.begin() + std::max(0, lo1 - 1), M1.begin() + std::min(m + 1, hi1 + 2), 0.0);
-        std::fill(I1.begin() + std::max(0, lo1 - 1), I1.begin() + std::min(m + 1, hi1 + 2), 0.0);
-        std::fill(D1.begin() + std::max(0, lo1 - 1), D1.begin() + std::min(m + 1, hi1 + 2), 0.0);
-        for (int j = lo1; j <= hi1; ++j) {
-            if (j > 0) {
-                double pr = (h.b[j - 1] == qb) ? pm : px;
-                if (un) pr = 0.25;
-                M1[j] = pr * (M0[j - 1] * stay + (I0[j - 1] + D0[j - 1]) * gx) * B.leave[j];
-            }
-            I1[j] = 0.25 * (M0[j] * go + I0[j] * ge);
-        }
-        std::swap(M0, M1);
-        std::swap(I0, I1);
-        std::swap(D0, D1);
-    }
-    if (sl.ar) {
-        int c = std::clamp(h.r2h[sl.rr - rs] + 1, 0, m);
-        fin += M0[c] + (I0[c] + D0[c]) * gx;
-    }
-    // only what this row reached: older rows are still written beside the band
-    else
-        for (int j = std::max(0, n + dmin); j <= std::min(m, n + dmax); ++j) fin += M0[j] + I0[j] * gx;
-    if (!(fin > 0)) return -1e9;
-    return std::log(fin) - std::log(INIT);
-}
 }  // namespace hap
