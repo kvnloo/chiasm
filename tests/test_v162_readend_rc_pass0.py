@@ -196,7 +196,6 @@ def test_v162_opengate_readend_snp_and_del_bq_depth_invariant(tmp_path: pathlib.
     assert sum(1 for p in trap_dels if any(abs(p - c) <= 3 for c in called_p0)) == 0
 
 
-@pytest.mark.xfail(reason="1 of 10 traps is called: it lies in a run of G, and length changes of repeats are judged without regard to read ends")
 def test_v162_unpaired_longread_traps_and_paired_amplicon_dels(tmp_path: pathlib.Path):
     """Unpaired 2-kb long-read DEL traps at d = 50 bp (well past the 17-bp realignment flank) are
     rejected 0/10 by the STEP 1C read-end model, while paired-end 100x 250-bp amplicon true het

@@ -26,7 +26,7 @@ try:
     from importlib.metadata import version as _pkg_version
     __version__ = _pkg_version("chiasm")
 except Exception:
-    __version__ = "2.2.0"
+    __version__ = "2.3.0"
 
 __all__ = [
     "__version__",

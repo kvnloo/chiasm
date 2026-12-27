@@ -508,6 +508,15 @@ struct TR {
         const double x = t[(a + TG) * TS + b + TG], y = t[(b + TG) * TS + a + TG];
         return a == b ? x : lse(x, y);
     }
+    // an artefact, too, can explain what the reads show although neither copy has changed: x: its log-odds against the genotype of the answer
+    void doubt(double x) {
+        double& none = t[TG * TS + TG];
+        const double tot = none - l0, more = lse(0, x + std::log(post));
+        none = lse(none, tot + x + std::log(post));
+        l0 = none - tot - more;
+        post *= std::exp(-more);
+        pv = 1 - std::exp(l0);
+    }
     // chance that one of the copies has changed by d, for d from -TG on
     std::array<double, TS> each() const {
         std::array<double, TS> c{};
@@ -899,29 +908,38 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
         }
     }
     // the reads of strand z under the changes at i and j of the two copies
-    auto strand = [&](int z, int i, int j, Draw how, const double* share, int R, double* m, bool bound = false) {
+    auto strand = [&](int z, int i, int j, Draw how, const double* share, int R, double* m, bool bound = false, double* aux = nullptr, double* scale = nullptr) {
         const int r = (z ? ns[0] : 0) + nu[z], k = ns[z] - nu[z];
         double t[2] = {0, 0};
-        if (how >= FEW) {
-            static thread_local std::vector<double> x, y;
-            x.resize(k);
-            y.resize(k);
-            for (int l = 0; l < k; ++l) x[l] = lk[(r + l) * step + i * Q + qc], y[l] = lk[(r + l) * step + j * Q + qc];
-            t[0] = K.blend(x.data(), y.data(), k, share, m);
-        } else if (how == PHASED) K.product(lk.data() + r * step + i * Q, lk.data() + r * step + j * Q, step, ph_.data() + r, k, R, m, nullptr, t);
-        else {
-            static const std::vector<double> half(4096, 0.5);
-            std::fill_n(m, R, 1.0);
-            for (int l = 0; l < k; l += 4096) {
-                double y[LQ], v[2];
-                K.product(lk.data() + (r + l) * step + i * Q, lk.data() + (r + l) * step + j * Q, step, half.data(), std::min(4096, k - l), R, y, nullptr, v);
-                t[0] += v[0];
-                for (int q = 0; q < R; ++q) m[q] *= y[q];
+        auto start = [&](Draw how, double* m, double* t) {
+            if (how >= FEW) {
+                static thread_local std::vector<double> x, y;
+                x.resize(k);
+                y.resize(k);
+                for (int l = 0; l < k; ++l) x[l] = lk[(r + l) * step + i * Q + qc], y[l] = lk[(r + l) * step + j * Q + qc];
+                t[0] = K.blend(x.data(), y.data(), k, share, m);
+            } else if (how == PHASED) K.product(lk.data() + r * step + i * Q, lk.data() + r * step + j * Q, step, ph_.data() + r, k, R, m, nullptr, t);
+            else {
+                static const std::vector<double> half(4096, 0.5);
+                std::fill_n(m, R, 1.0);
+                for (int l = 0; l < k; l += 4096) {
+                    double y[LQ], v[2];
+                    K.product(lk.data() + (r + l) * step + i * Q, lk.data() + (r + l) * step + j * Q, step, half.data(), std::min(4096, k - l), R, y, nullptr, v);
+                    t[0] += v[0];
+                    for (int q = 0; q < R; ++q) m[q] *= y[q];
+                }
             }
-        }
+        };
+        start(how,m,t);
+        double even[2]{};
+        if(aux)start(EVEN,aux,even);
         const Heap* h = heaps.data() + (z ? nh[0] : 0);
         const int by = can[j] - can[i];
-        return t[0] + (bound ? K.bound(h, nh[z], i, j, by, tau, Q, how, share, qc, m) : K.urn(h, nh[z], i, j, by, tau, Q, step, how, share, qc, m));
+        if(bound)return t[0]+K.bound(h,nh[z],i,j,by,tau,Q,how,share,qc,m);
+        double extra=0;
+        const double s=K.urn(h,nh[z],i,j,by,tau,Q,step,how,share,qc,m,aux,&extra);
+        if(aux)*scale=even[0]+extra;
+        return t[0]+s;
     };
     const double hl0 = std::log1p(-md.phi_hom), hl1 = std::log(md.phi_hom);
     // chance of a change by k units on every branch, and the prior of the pair (sa on copy A, sb on copy B): all ways to split the two changes
@@ -970,7 +988,8 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
             if (i == j) {
                 double* X = &LS[((size_t)i * nc + j) * 2 * Q];
                 for (int z = 0; z < 2; ++z) x.top += SC[(size_t)i * nc + j][z] = strand(z, i, j, EVEN, nullptr, Q, X + z * Q);
-                x.top = joint(X, x.top) + x.pr;
+                double ll = joint(X, x.top);
+                x.top = ll + x.pr;
                 top = std::max(top, x.top);
             } else {
                 double s = 0;
@@ -997,16 +1016,14 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
         }
         double *X = &LS[((size_t)x.i * nc + x.j) * 2 * Q], s = 0;
         auto& sc = SC[(size_t)x.i * nc + x.j];
-        for (int z = 0; z < 2; ++z) s += sc[z] = strand(z, x.i, x.j, phased ? PHASED : EVEN, nullptr, Q, X + z * Q);
-        l = joint(X, s) + x.pr;
-        // phase can be wrong: the unphased explanation stays in the mixture
+        const bool both = phased && x.even > top - FAR;
+        double alt[2]{};
+        for (int z=0;z<2;++z) s += sc[z] = strand(z,x.i,x.j,phased ? PHASED : EVEN,
+                                           nullptr,Q,X+z*Q,false,both ? U+z*Q : nullptr,alt+z);
+        l = joint(X,s) + x.pr;
         if (phased) {
             l += std::log1p(-lost);
-            if (x.even > top - FAR) {
-                s = 0;
-                for (int z = 0; z < 2; ++z) s += strand(z, x.i, x.j, EVEN, nullptr, Q, U + z * Q);
-                l = lse(l, joint(U, s) + std::log(lost) + x.pr);
-            }
+            if(both)l=lse(l,joint(U,alt[0]+alt[1])+std::log(lost)+x.pr);
         }
         top = std::max(top, l);
     }
@@ -1795,17 +1812,28 @@ inline void m_step(const EMAcc& A, Model& md, GPrior& gp, bool update_alike = tr
 // Odds that a repeat of c units of u bases has changed on one of two human genomes since they parted, 6.7e-4 substitutions per base ago: 1/900 for four
 // bases, and one half for long repeats, less than they really show, so that slips are not taken for changes from the start
 inline double changed(int u, int c) { return 1 / (std::exp(-0.85 * (c - 12 * std::pow(u, -0.3))) + 2); }
+inline double usual_slips(const Model& md, int s, int c) {
+    return (6 * std::pow(md.go_base, 0.7) + 0.004) * std::exp(0.2 * (std::max(4, c) - 4) / std::sqrt(unit_of(s)));
+}
 // runs of C or G change like repeats of two bases
 inline int pace(int cls) { return cls == 1 || cls == 2 ? 2 : unit_of(cls); }
-// A machine that shows long repeats too short makes nearly all of them seem to have changed, and in the same way. Learning that starts from a machine
-// without a bias would never leave this reading. But as long as fewer than half of the repeats of a length have changed, the typical one has not, and
-// what its reads show is the bias of the machine: the smallest one within two standard errors of the median, for in a small sample more than half of the
-// repeats may have changed by chance. For longer repeats the bias goes on as it began; the number that is shown does not fall.
+// A machine that shows long repeats too short makes nearly all of them seem to have changed. Learning that starts from a machine without a bias would
+// never leave this reading. But the bias is the same at all places, a function of the true number of copies alone, while changes differ from place to
+// place. This function is found for all lengths of a class at once, as the most likely path. What the middle read of a strand shows is what the machine
+// makes of the length that the reference has, or of another one: how many repeats of a length have changed is taken as it fits best, and so is how many
+// of these by any number of copies rather than by the starting law. From length to length the bias stays, falls by one or rises by one. A change of its
+// pace is as rare as such changes are found to be in all classes together, and where nothing is seen it goes on as before.
 // In the same way the reads of a strand scatter in the typical repeat as the machine makes them. Learning that starts from a machine that hardly errs
 // lays the scatter on the sites, and with it the changes that both copies have
-inline void find_bias(const std::vector<TLoc>& L, Model& md) {
+inline void find_bias(const std::vector<TLoc>& L, Model& md, const GPrior& gp) {
     static const double wt[3] = {1, 0.5, 0.2};
-    std::array<std::array<Weighted, KC>, NCL> at, off;  // medians of the reads of every place and strand, and the share of them that differs from it
+    struct Seen {
+        std::map<int, double> n;  // strands by what the middle read shows, in copies more than the reference has; between two numbers: half for either
+        double w = 0, w2 = 0;
+        const std::array<double, TS>* step = nullptr;
+    };
+    std::array<std::array<Seen, KC>, NCL> at;
+    std::array<std::array<Weighted, KC>, NCL> off;  // share of the reads of a place and strand that differ from the middle one
     for (auto& x : L)
         for (int z : {0, 1}) {
             std::vector<int> v;
@@ -1813,35 +1841,88 @@ inline void find_bias(const std::vector<TLoc>& L, Model& md) {
                 if (r.st == z && !r.cens && r.w > 0.5) v.push_back(r.d);
             if (v.size() < 3) continue;
             std::sort(v.begin(), v.end());
-            const double m = 0.5 * (v[(v.size() - 1) / 2] + v[v.size() / 2]), e = 1 - std::count(v.begin(), v.end(), v[v.size() / 2]) / double(v.size());
-            const int s = slip_class(x.u, x.base, z);
+            const int s = slip_class(x.u, x.base, z), a = v[(v.size() - 1) / 2], b = v[v.size() / 2];
+            const double w = x.w * x.many, e = 1 - std::count(v.begin(), v.end(), b) / double(v.size());
+            Seen& y = at[s][x.cp];
+            y.n[a] += w / 2;
+            y.n[b] += w / 2;
+            y.w += w;
+            y.w2 += w * w;
+            y.step = &gp.step[pair_class(x.u, x.base)][x.cp];
             for (int d = -2; d <= 2; ++d)
-                if (x.cp + d >= 1 && x.cp + d < KC) {
-                    const double w = x.w * x.many * wt[std::abs(d)];
-                    at[s][x.cp + d].push_back({m, w});
-                    off[s][x.cp + d].push_back({e, w});
-                }
+                if (x.cp + d >= 1 && x.cp + d < KC) off[s][x.cp + d].push_back({e, w * wt[std::abs(d)]});
         }
-    for (int s = 0; s < NCL; ++s) {
-        auto& b = md.bias[s];
-        b.fill(0);
-        double slope = 0;
-        for (int c = 1, last = 0; c < KC; ++c) {
-            // a change of either copy alone, and of both, which is half as frequent as one of a certain copy
-            if (2.5 * changed(pace(s), c) < 1) {
-                b[c] = b[c - 1];
-                if (at[s][c].size() >= 5) {
-                    double n = 0, n2 = 0;
-                    for (auto& x : at[s][c]) n += x.second, n2 += x.second * x.second;
-                    const double e = std::sqrt(n2) / n, lo = weighted_median(at[s][c], 0.5 - e), hi = weighted_median(at[s][c], 0.5 + e);
-                    b[c] = (int)(hi < 0 ? std::ceil(hi) : lo > 0 ? std::floor(lo) : 0.0);
-                }
-                last = c;
-                slope = std::clamp((b[c] - b[std::max(0, c - 4)]) / 4.0, -1.0, 0.0);
-            } else b[c] = (int)std::lround(b[last] + slope * (c - last));
-            b[c] = std::max(b[c], -c);
+    constexpr int NB = KL + KD + 1, NP = 3;  // bias from -KL to KD; pace -1, 0, 1
+    typedef std::array<std::array<double, NP>, NB> Score;
+    std::vector<std::vector<Score>> G(NCL, std::vector<Score>(KC));
+    const double r = 0.3;
+#pragma omp parallel for schedule(dynamic) collapse(2)
+    for (int s = 0; s < NCL; ++s)
+        for (int c = 1; c < KC; ++c) {
             md.scatter[s][c] = off[s][c].size() < 5 ? 0 : weighted_median(off[s][c]);
+            const Seen& y = at[s][c];
+            for (auto& x : G[s][c]) x.fill(0);
+            if (!(y.w > 0)) continue;
+            const double o = usual_slips(md, s, c), e = std::max(o / (1 + o), std::min(md.scatter[s][c], 0.9));
+            auto near = [&](int k) { return (k ? e / 2 * (1 - r) * std::pow(r, std::abs(k) - 1) : 1 - e) + 1e-6; };
+            const double once = y.w / y.w2 / 2;  // a place counts once, although both strands show its change
+            for (int b = std::max(0, KL - c); b < NB; ++b)
+                for (int p = 0; p < NP; ++p) {
+                    std::vector<std::array<double, 3>> t;
+                    for (auto& [d, w] : y.n) {
+                        double f = 0;
+                        for (int k = -TG; k <= TG; ++k)
+                            if (k && (*y.step)[TG + k] > 0) f += (*y.step)[TG + k] * near(d - (b - KL) - k * p);
+                        t.push_back({w * once, near(d - (b - KL)), f});
+                    }
+                    double best = NEG;
+                    for (double any : {0.02, 0.15, 0.5, 0.9})
+                        for (double same : {0.03, 0.1, 0.25, 0.45, 0.65, 0.8, 0.9, 0.97}) {
+                            double l = 0;
+                            for (auto& x : t) l += x[0] * std::log(same * x[1] + (1 - same) * ((1 - any) * x[2] + any / (c + KD + 1)));
+                            best = std::max(best, l);
+                        }
+                    G[s][c][b][p] = best;
+                }
         }
+    // the most likely path of every class, for a given price of a change of pace; returns how many there are
+    auto path = [&](double price) {
+        int bends = 0;
+        for (int s = 0; s < NCL; ++s) {
+            Score S, N;
+            for (auto& x : S) x.fill(NEG);
+            S[KL][1] = 0;
+            std::vector<std::array<std::array<uint8_t, NP>, NB>> from(KC);
+            for (int c = 1; c < KC; ++c) {
+                for (int b = 0; b < NB; ++b)
+                    for (int p = 0; p < NP; ++p) {
+                        N[b][p] = NEG;
+                        const int a = b - (p - 1);
+                        if (a < 0 || a >= NB || b < KL - c) continue;
+                        for (int q = 0; q < NP; ++q)
+                            if (const double t = S[a][q] - price * std::abs(p - q) + G[s][c][b][p]; t > N[b][p]) N[b][p] = t, from[c][b][p] = (uint8_t)q;
+                    }
+                S = N;
+            }
+            int b = KL, p = 1;
+            for (int i = 0; i < NB; ++i)
+                for (int q = 0; q < NP; ++q)
+                    if (S[i][q] > S[b][p]) b = i, p = q;
+            for (int c = KC - 1; c > 0; --c) {
+                md.bias[s][c] = b - KL;
+                const int q = from[c][b][p];
+                bends += std::abs(p - q);
+                b -= p - 1;
+                p = q;
+            }
+            md.bias[s][0] = 0;
+        }
+        return bends;
+    };
+    for (int n = 0;;) {
+        const int m = path(std::log((2.0 * NCL * (KC - 1) + 1) / (n + 1)));
+        if (m <= n) break;
+        n = m;
     }
 }
 // Starting laws of the EM, which also hold where a sample shows nothing; they follow what whole human genomes show on all kinds of machines. A slip
@@ -1853,8 +1934,7 @@ inline void init_slip(Model& md, GPrior& gp) {
     const SitePairs p0 = site_pairs(s0);
     for (int s = 0; s < NCL; ++s)
         for (int c = 0; c < KC; ++c) {
-            const int u = unit_of(s);
-            const double o = (6 * std::pow(md.go_base, 0.7) + 0.004) * std::exp(0.2 * (std::max(4, c) - 4) / std::sqrt(u)), e0 = o / (1 + o), r = 0.3;
+            const double o = usual_slips(md, s, c), e0 = o / (1 + o), r = 0.3;
             const double e = std::max(e0, std::min(md.scatter[s][c], 0.9));
             const int m = std::clamp(md.bias[s][c], -c, KD), up = KD - m, dn = c + m;
             for (int b = 0; b < NQB; ++b) {

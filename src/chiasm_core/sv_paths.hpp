@@ -22,7 +22,12 @@
 #include <vector>
 
 #include "channel.hpp"
+#include "words.hpp"
 #include "sv_exposure.hpp"
+#include "sv_storage.hpp"
+#include <span>
+#include <atomic>
+
 #include "stats.hpp"
 
 namespace chiasm::junction {
@@ -59,9 +64,7 @@ inline double substitution(const ChannelModel& cm) {
     return 0.5 * (cm.e_sub_mean[0] + cm.e_sub_mean[1]);
 }
 
-inline std::string bases_of(const bam1_t* b) {
-    const auto* q = bam_get_seq(b);
-    std::string bases(b->core.l_qseq, 'N');
+inline void decode_letters(const std::uint8_t* q,std::span<char> bases) {
     // One byte holds two bases; non-ACGT codes always decode to N.
     static const auto decode=[] {
         std::array<std::array<char,2>,256> table{};
@@ -72,10 +75,26 @@ inline std::string bases_of(const bam1_t* b) {
     for (size_t i=0;i<bases.size()/2;++i)
         std::memcpy(bases.data()+2*i,decode[q[i]].data(),2);
     if(bases.size()&1) bases.back()=decode[q[bases.size()/2]][0];
+
+}
+inline void decode_letters(const bam1_t* b,char* out){
+    decode_letters(bam_get_seq(b),{out,size_t(b->core.l_qseq)});
+}
+
+// Keep literal paired nibbles, including noncanonical BAM characters.
+// Expand only after template identity, conflicts and orientation are known.
+inline const std::uint8_t* save_letters(const bam1_t* b,storage::Bytes& bytes){
+    auto n=(size_t(b->core.l_qseq)+1)/2;
+    auto* dest=bytes.append(n);std::memcpy(dest,bam_get_seq(b),n);return dest;
+}
+
+inline std::string bases_of(const bam1_t* b){
+    std::string bases(b->core.l_qseq,'N');
+    decode_letters(b,bases.data());
     return bases;
 }
 
-inline void reverse_complement(std::string& s) {
+template<class Sequence> inline void reverse_complement(Sequence& s) {
     std::reverse(s.begin(), s.end());
     for (char& c : s) {
         int base = base2idx(c);
@@ -158,7 +177,7 @@ inline bool project(const std::string& ref, int64_t origin, int64_t begin, int64
 struct Read {
     int64_t begin, end;
     size_t molecule;
-    std::string bases;
+    storage::Letters bases;
     bool exact;
     bool unplaced=false;
     std::uint8_t quality=0;
@@ -173,7 +192,9 @@ struct Seed {
 struct Library {
     std::vector<Read> reads;
     std::array<std::vector<Seed>, 2> seeds;
-    std::unordered_map<std::string, size_t> names;
+    storage::Directory directory;
+    storage::Sequenced letters;
+    storage::Array<storage::Directory::Key> live;
     std::vector<size_t> returns;
 
     std::set<Edit> edits;
@@ -191,7 +212,7 @@ struct Library {
 
     template<class Stream>
     void observe(const bam1_t* b, const std::string& ref, int64_t origin,
-                 int64_t lo, int64_t hi,Stream& stream) {
+                 int64_t lo, int64_t hi,Stream& stream,storage::Directory::Key* recorded=nullptr) {
         const auto& x = b->core;
         if (x.flag & (BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FQCFAIL | BAM_FDUP)) return;
         if (x.l_qseq <= k || x.pos < 0) return;
@@ -205,9 +226,18 @@ struct Library {
             if (!reads.empty()) advance(ref,origin,a,stream);
             next = a + pad;
         }
-        size_t id = names.try_emplace(bam_get_qname(b), names.size()).first->second;
-        size_t rid = reads.size();
-        Read r{a, z, id, bases_of(b), false, unplaced, x.qual};
+        const auto key=directory.intern(bam_get_qname(b));
+        if(recorded)*recorded=key;
+        auto& slot=directory[key].active;
+        if(slot==storage::Directory::absent){
+            slot=std::uint32_t(live.size());
+            live.push_back(key);
+        }
+        const size_t id=slot;
+        size_t rid=reads.size();
+        auto bases=letters.get(x.l_qseq);
+        decode_letters(b,bases.data());
+        Read r{a,z,id,std::move(bases),false,unplaced,x.qual};
         if (unplaced) {
             // A mate with no alignment has no strand information. Neither
             // orientation ever contributes an extra vote to the genotype.
@@ -226,7 +256,7 @@ struct Library {
         if (x.qual && z - a == x.l_qseq && a >= origin &&
             std::all_of(cigar,cigar+x.n_cigar,aligned) &&
             z <= origin + static_cast<int64_t>(ref.size()) && ref.compare(a - origin, x.l_qseq, r.bases) == 0 &&
-            r.bases.find('N') == std::string::npos) {
+            std::string_view(r.bases).find('N') == std::string_view::npos) {
             r.exact = true;
             returns.push_back(rid);
         }
@@ -291,129 +321,191 @@ struct Context {
 // unambiguous reference stretches linear without giving up repeat context.
 template<class Index>
 class WalkIndex {
-    struct Hit { Index read, end; int length; };
     static constexpr Index nil = std::numeric_limits<Index>::max();
     const std::vector<Read>& reads;
     const int k;
     const int64_t pad;
-    // Sparse seed index. Every k-mer ending at p contains exactly one
-    // subword whose end is a sample boundary at or before p, no farther
-    // than period-1 bases back. Query every residue and check the entire
-    // word before counting a template. Cache only verified hot occurrences.
-    size_t width0=0, period=0;
+    // End is the cut after an anchor in the oriented spelling.
     struct Locus { Index read, end; };
-    std::unordered_map<std::string_view, std::vector<Index>> returns;
-
-    // Divide the sample matrix into a square grid: only one open page
-    // per bucket is written at a time. Each page carries a vector of
-    // short tags to screen the positions without dereferencing the read.
-    // Tags are not evidence. Every hit still needs the entire word and
-    // the same continuation, molecule and interval checks as before.
-    struct Buckets {
-        using Tag=std::uint16_t;
-        static constexpr unsigned block=16; // one 32-byte tag vector
-        struct Chain { Index last=nil,fill=block; };
-        struct alignas(32) Tags {
-            Tag value[block]{};
-            unsigned locate(Tag word) const {
-#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
-                auto q=_mm_set1_epi16(std::bit_cast<std::int16_t>(word));
-                auto a=_mm_load_si128(reinterpret_cast<const __m128i*>(value));
-                auto b=_mm_load_si128(reinterpret_cast<const __m128i*>(value+8));
-                return _mm_movemask_epi8(_mm_packs_epi16(_mm_cmpeq_epi16(a,q),_mm_cmpeq_epi16(b,q)));
-#else
-                unsigned r=0;
-                for(unsigned i=0;i<block;++i)r|=unsigned(value[i]==word)<<i;
-                return r;
-#endif
-            }
-        };
+    std::unordered_map<std::string_view,std::vector<Index>> returns;
+    // The paired representation is exact even for a mix of very long
+    // and very short reads whose indices do not fit together in one word.
+    struct Bank {
         unsigned shift=0;
         Index mask=0;
-        size_t count=0;
-        std::vector<Chain> first;
-        std::vector<Index> prev;
-        std::vector<Tags> pages;
-        std::unique_ptr<Index[]> compact;
-        std::unique_ptr<Locus[]> full;
-        size_t size() const {return count;}
-        static std::uint64_t hash(std::string_view x) {
-            using Word=std::uint64_t;
-            if(x.size()<sizeof(Word) || x.size()>2*sizeof(Word))return std::hash<std::string_view>{}(x);
-            Word a,b;
-            std::memcpy(&a,x.data(),sizeof(a));
-            std::memcpy(&b,x.data()+x.size()-sizeof(b),sizeof(b));
-            constexpr Word golden=0x9e3779b97f4a7c15ULL;
-            auto m=a*golden^std::rotl(b*golden,29);
-            return m^(m>>32);
-        }
-        size_t slot(std::uint64_t h) const {return (h>>16)&(first.size()-1);}
-        Locus at(size_t i) const {
-            if(!compact)return full[i];
-            const auto v=compact[i];
-            return {Index(v>>shift),Index(v&mask)};
-        }
-        struct Iterator {
-            const Buckets& table;
-            Index page;
-            Tag word;
-            unsigned hits;
-            explicit operator bool() const {return hits;}
-            size_t operator*() const {return size_t(page)*block+std::bit_width(hits)-1;}
-            void skip(){
-                while(!hits && page!=nil) {
-                    page=table.prev[page];
-                    if(page!=nil)hits=table.pages[page].locate(word);
-                }
-            }
-            void operator++() {hits^=std::bit_floor(hits);skip();}
-        };
-        Iterator find(std::string_view key) const {
-            auto x=hash(key);
-            auto [page,used]=first[slot(x)];
-            unsigned hits=page==nil?0:pages[page].locate(Tag(x))&((1u<<used)-1);
-            Iterator r{*this,page,Tag(x),hits};r.skip();return r;
-        }
-        void build(const std::vector<Read>& reads,const std::vector<Index>& members,
-                   size_t width,size_t step,size_t bound) {
-            first.resize(size_t(1)<<(std::bit_width(bound)/2));
-            Index last=0,maximum=0;
-            for(auto i:members) {
-                auto n=reads[i].bases.size();
-                if(n<width)continue;
-                last=std::max(last,i);
-                maximum=std::max(maximum,static_cast<Index>(n));
-                count+=1+(n-width)/step;
-            }
-            shift=std::bit_width(maximum);
-            const size_t capacity=count/block+first.size();
-            if(capacity>std::numeric_limits<size_t>::max()/block)throw std::length_error("Oversized posting table");
-            prev.reserve(capacity);pages.reserve(capacity);
-            auto scan=[&](auto place) {
-                for(auto i:members) {
-                    std::string_view s=reads[i].bases;
-                    for(size_t end=width;end<=s.size();end+=step) {
-                        auto key=hash(s.substr(end-width,width));auto& x=first[slot(key)];
-                        if(x.fill==block) {
-                            prev.push_back(x.last);pages.emplace_back();x.last=static_cast<Index>(pages.size()-1);x.fill=0;
-                        }
-                        pages[x.last].value[x.fill]=Tag(key);
-                        place(size_t(x.last)*block+x.fill++,i,static_cast<Index>(end));
-                    }
-                }
-            };
-            if(shift<std::numeric_limits<Index>::digits && last<=(nil>>shift)) {
+        storage::Array<Index> compact;
+        storage::Array<Locus> full;
+        void init(size_t count,Index last,Index length){
+            shift=std::bit_width(length);
+            if(shift<std::numeric_limits<Index>::digits && last<=(nil>>shift)){
                 mask=(Index{1}<<shift)-1;
-                compact.reset(new Index[capacity*block]);
-                scan([&](size_t at,Index i,Index end){compact[at]=(i<<shift)|end;});
-            } else {
-                full.reset(new Locus[capacity*block]);
-                scan([&](size_t at,Index i,Index end){full[at]={i,end};});
+                compact.resize(count);
+            }else full.resize(count);
+        }
+        Locus operator[](Index i)const{
+            if(compact.empty())return full[i];
+            const Index x=compact[i];return {Index(x>>shift),Index(x&mask)};
+        }
+        void put(Index i,Locus x){
+            if(compact.empty())full[i]=x;
+            else compact[i]=Index((x.read<<shift)|x.end);
+        }
+        void exchange(Index i,Index j){
+            if(compact.empty())std::swap(full[i],full[j]);
+            else std::swap(compact[i],compact[j]);
+        }
+    } bank;
+    using Contexts=std::array<Context,4>;
+    storage::Array<Index> start;
+    // Split a k-letter context and its next base into w+s letters.
+    // The last possible endpoint of the w-letter anchor and the first
+    // possible one are s-1 positions apart. Exactly one is on our grid,
+    // also when the grid has been reflected in the other direction.
+    unsigned width=0,stride=0;
+    using Mask=std::uint64_t;
+    static constexpr unsigned bits=std::numeric_limits<Mask>::digits;
+    struct Plane { Mask base[4]{}; };
+    storage::Array<Plane> planes;
+    storage::Array<std::uint8_t> classes;
+    std::vector<std::uint8_t> orientation;
+    bool reflected=false;
+    size_t bucket(std::string_view key)const{
+        return std::hash<std::string_view>{}(key)&(start.size()-2);
+    }
+    void build(){
+        size_t total=0;Index largest=0,last=0;
+        for(auto i:members){
+            size_t n=reads[i].bases.size();
+            total+=n;largest=std::max(largest,Index(n));last=std::max(last,i);
+        }
+        width=(k+1)/2;stride=k+1-width;
+        size_t count=1;
+        while(total/stride/count>bits && int(std::bit_width(count))<=2*width)count*=2;
+        start.assign(count+1,0);orientation.assign(count,0);
+        auto visit=[&](auto emit){
+            for(auto i:members){
+                std::string_view s=reads[i].bases;
+                for(size_t end=width;end<=s.size();end+=stride){
+                    auto anchor=s.substr(end-width,width);
+                    if(anchor.find('N')==std::string_view::npos)emit(bucket(anchor),i,Index(end));
+                }
+            }
+        };
+        visit([&](size_t key,Index,Index){++start[key];});
+        for(size_t i=1;i<count;++i)start[i]+=start[i-1];
+        start[count]=start[count-1];
+        bank.init(start[count],last,largest);
+        visit([&](size_t key,Index i,Index end){bank.put(--start[key],{i,end});});
+        const size_t words=(size_t(start[count])+bits-1)/bits;
+        if(words>planes.max_size()/stride)throw std::length_error("Assembly rank directory overflow");
+        planes.resize(words*stride);
+    }
+    std::string_view prefix(Index i)const{
+        auto h=bank[i];return {reads[h.read].bases.data(),h.end};
+    }
+    static unsigned code(std::string_view s,size_t d){
+        return s.size()==d?0u:unsigned(2+base2idx(s[s.size()-1-d]));
+    }
+    // Order the left contexts, skipping unary paths and recursing only
+    // into smaller siblings; the largest child uses the current frame.
+    void arrange(Index a,Index b,size_t depth){
+        while(b-a>1){
+            auto p=prefix(a);
+            size_t d=p.size();
+            for(Index i=a+1;i<b && d>depth;++i)
+                d=std::min(d,common(p,prefix(i),depth));
+            std::array<Index,7> edge{};
+            classes.resize(b-a);
+            for(Index i=a;i<b;++i){
+                auto c=code(prefix(i),d);
+                classes[i-a]=std::uint8_t(c);++edge[c+1];
+            }
+            if(edge[1]==b-a)return;
+            for(int i=1;i<=6;++i)edge[i]+=edge[i-1];
+            auto next=edge;
+            unsigned main=1;
+            for(unsigned c=0;c<6;++c){
+                if(c && edge[c+1]-edge[c]>edge[main+1]-edge[main])main=c;
+                auto& j=next[c];
+                while(j<edge[c+1]){
+                    auto x=classes[j];
+                    if(x==c){++j;continue;}
+                    auto to=next[x]++;
+                    std::swap(classes[j],classes[to]);bank.exchange(a+j,a+to);
+                }
+            }
+            depth=d+1;
+            for(unsigned c=1;c<6;++c)
+                if(c!=main && edge[c+1]-edge[c]>1)arrange(a+edge[c],a+edge[c+1],depth);
+            b=a+edge[main+1];a+=edge[main];
+        }
+    }
+    static Mask below(unsigned n){return n==bits?~Mask{}:(Mask{1}<<n)-1;}
+    // Bits are addressed by colexicographic rank. Ranges from adjacent
+    // buckets can share a machine word, but never the same bits.
+    size_t prepare(std::string_view key){
+        size_t id;
+        if(!reflected)id=bucket(key);
+        else{
+            std::string reverse(key.rbegin(),key.rend());
+            id=bucket(reverse);
+        }
+        auto& tag=orientation[id];
+        const std::uint8_t current=reflected?2:1;
+        if(tag==current)return id;
+        Index a=start[id],b=start[id+1];
+        if((tag==2)!=reflected){
+            for(Index j=a;j<b;++j){
+                auto h=bank[j];
+                h.end=Index(reads[h.read].bases.size()-h.end+width);
+                bank.put(j,h);
             }
         }
-    };
-    Buckets samples,blocks;
-    bool reflected=false;
+        arrange(a,b,0);
+        for(Index j=a;j<b;){
+            unsigned offset=j%bits;
+            auto head=planes.data()+size_t(j/bits)*stride;
+            const auto n=unsigned(std::min<Index>(b-j,bits-offset));
+            if(tag){
+                const auto keep=~(below(n)<<offset);
+                for(unsigned i=0;i<stride;++i)for(auto& mask:head[i].base)mask&=keep;
+            }
+            for(unsigned t=0;t<n;++t){
+                const auto h=bank[j+t];
+                const auto& s=reads[h.read].bases;
+                const auto stop=std::min<size_t>(stride,s.size()-h.end);
+                for(size_t i=0;i<stop;++i){
+                    auto c=base2idx(s[h.end+i]);if(c<0)break;
+                    head[i].base[c]|=Mask{1}<<(offset+t);
+                }
+            }
+            j+=n;
+        }
+        tag=current;return id;
+    }
+    Index bound(Index a,Index b,std::string_view key,bool after)const{
+        size_t low=0,high=0;
+        while(a<b){
+            Index mid=a+(b-a)/2;
+            auto p=prefix(mid);
+            auto d=common(p,key,std::min(low,high));
+            if(d==key.size()?after:code(p,d)<code(key,d)){
+                a=mid+1;low=d;
+            }else{b=mid;high=d;}
+        }
+        return a;
+    }
+    // The fixed right context (not the proposed letter) is shared by
+    // all four tests. Stop at a read end or an unknown base.
+    Mask matching(const Plane* p,Mask valid,std::string_view tail)const{
+        for(char c:tail){
+            auto x=base2idx(c);if(x<0)return 0;
+            valid&=(p++)->base[x];
+            if(!valid)break;
+        }
+        return valid;
+    }
+
     int64_t target(std::string_view walk, const Seed& seed, bool left) const {
         const auto found = returns.find(walk.substr(walk.size() - k));
         if (found == returns.end()) return -1;
@@ -429,132 +521,87 @@ class WalkIndex {
         return result;
     }
     static size_t common(std::string_view walk, std::string_view prefix, size_t len) {
-        const size_t bound = std::min(walk.size(), prefix.size());
-        constexpr size_t block = 64;
-        while (len + block <= bound &&
-               !std::memcmp(walk.data() + walk.size() - len - block,
-                            prefix.data() + prefix.size() - len - block, block)) len += block;
-        while (len < bound && walk[walk.size()-len-1] == prefix[prefix.size()-len-1]) ++len;
-        return len;
+        return letters::shared(walk, prefix, len);
     }
 
-    using Contexts = std::array<Context, 4>;
-    // A hot word may occur at many loci. Search its reversed prefixes
-    // by next letter. Each node is a Patricia interval, built only if
-    // reached. Its aggregate depth is the longest suffix shared by all
-    // occurrences in that interval, never an estimate of read support.
-    struct Node {
-        Index begin, end, depth;
-        std::array<Index,5> child{};
-    };
-    struct Cache {
-        std::vector<Locus> id;
-        std::vector<Node> nodes;
-        std::array<Index,4> edge{};
-    };
-    std::unordered_map<std::string_view,Cache> hot;
-    std::array<std::vector<Hit>,4> pending;
-    std::vector<Locus> staging;
-    std::vector<std::uint16_t> branches;
-
-    auto prefix(Locus h) const {
-        return std::string_view(reads[h.read].bases.data(),h.end);
-    }
-    static size_t letter(char c) { return static_cast<size_t>(1+base2idx(c)); }
-    // A periodic suffix can peel off just one occurrence per level.
-    // Instead of repartitioning a huge interval for every letter, form
-    // a whole path through the trie in two streaming passes. Classify
-    // each hit by the first place it differs from a pivot and the next
-    // symbol there (zero marks the beginning of a read). All longer
-    // matches stay in the contiguous tail, exactly the pivot's child.
-    void split_node(Cache& x, Index at, Index shared) {
-        constexpr size_t line=64; // at most one line of pivot bytes
-        constexpr size_t letters=6; // end, unknown, A, C, G, T
-        const Index begin=x.nodes[at].begin,end=x.nodes[at].end;
-        const auto pivot=prefix(x.id[begin]);
-        Index d=static_cast<Index>(pivot.size());
-        for(Index j=begin+1;j<end && d>shared;++j)
-            d=std::min(d,static_cast<Index>(common(pivot,prefix(x.id[j]),shared)));
-        // Include the pivot's own terminator if within this slice.
-        const auto width=std::min<size_t>({line,pivot.size()-d+1,(end-begin)/letters});
-        const size_t last=width*letters;
-        std::array<Index,letters*line+1> offset;
-        std::fill_n(offset.begin(),last+1,0);
-        branches.resize(end-begin);
-        const auto key=pivot.substr(pivot.size()-std::min(pivot.size(),width+d));
-        for(Index j=begin;j<end;++j){
-            auto s=prefix(x.id[j]);
-            size_t len=common(key,s,d);
-            size_t c=len==d+width?last:(len-d)*letters+(len==s.size()?0:1+letter(s[s.size()-len-1]));
-            ++offset[c];branches[j-begin]=c;
+    struct Frontier {
+        using Mask=std::uint64_t;
+        struct Word {Index first,lag;Mask live;};
+        std::vector<Word> words;
+        Index step=0;
+        bool empty()const{return words.empty();}
+        void clear(){words.clear();step=0;}
+        void insert(Index j,Index lag){
+            if(words.empty() || words.back().lag!=lag || j<words.back().first ||
+               j-words.back().first>=std::numeric_limits<Mask>::digits)
+                words.push_back({j,lag,1});
+            else words.back().live|=Mask(1)<<(j-words.back().first);
         }
-        Index pos=0;
-        for(size_t i=0;i<=last;++i){
-            auto n=offset[i];offset[i]=pos;pos+=n;
-        }
-        for(size_t r=0;r<width;++r){
-            auto h=r*letters;
-            if(offset[h]==offset[h+letters])continue;
-            x.nodes[at].depth=Index(d+r);
-            for(size_t c=1;c<letters;++c) {
-                if(offset[h+c]==offset[h+c+1])continue;
-                x.nodes[at].child[c-1]=static_cast<Index>(x.nodes.size());
-                x.nodes.push_back({Index(begin+offset[h+c]),Index(begin+offset[h+c+1]),nil});
+        template<class F> bool visit(const Bank& bank,F fn)const{
+            for(auto w:words)while(w.live){
+                auto h=bank[w.first+std::countr_zero(w.live)];
+                h.end+=step+w.lag;
+                if(!fn(h))return false;
+                w.live&=w.live-1;
             }
-            if(d+r==pivot.size()) break;
-            auto next=static_cast<Index>(x.nodes.size());
-            x.nodes[at].child[letter(pivot[pivot.size()-d-r-1])]=next;
-            x.nodes.push_back({Index(begin+offset[h+letters]),end,nil});
-            at=next;
+            return true;
         }
-        staging.resize(end-begin);
-        for(Index j=begin;j<end;++j)staging[offset[branches[j-begin]]++]=x.id[j];
-        std::copy(staging.begin(),staging.end(),x.id.begin()+begin);
-    }
-    void look_up(Cache& x, std::string_view walk, int64_t lo, int64_t hi,
-                 Contexts& support, std::vector<Hit>& frontier) {
-        std::vector<std::pair<Index,Index>> parents;
-        for (size_t c=0;c<4;++c) {
-            auto u=x.edge[c];
-            const size_t start=frontier.size();
-            Index shared=k;
-            parents.clear();
-            while (u) {
-                const auto a=x.nodes[u].begin, b=x.nodes[u].end;
-                if (size_t(b-a)*sizeof(Index) <= sizeof(Node)) {
-                    // Scanning the leaf moves less data than another node.
-                    for (Index j=a;j<b;++j) {
-                        const auto& h=x.id[j];
-                        if (eligible(h.read,lo,hi)) {
-                            const int d=static_cast<int>(common(walk,prefix(x.id[j]),shared));
-                            add(support[c],h.read,d);
-                            frontier.push_back({h.read,h.end,d});
-                        }
-                    }
-                    break;
+        template<class F> void advance(const Bank& bank,Index count,F keep){
+            size_t n=0;
+            for(auto w:words){
+                for(Mask bits=w.live;bits;bits&=bits-1){
+                    auto h=bank[w.first+std::countr_zero(bits)];
+                    h.end+=step+w.lag;
+                    if(!keep(h))w.live&=~(bits&-bits);
                 }
-                if (x.nodes[u].depth==nil) split_node(x,u,shared);
-                const auto& node=x.nodes[u];
-                const auto d=std::min(node.depth,static_cast<Index>(common(walk,prefix(x.id[a]),shared)));
-                parents.emplace_back(u,d);
-                if (d<node.depth || d==walk.size()) break;
-                u=node.child[letter(walk[walk.size()-d-1])];
-                shared=d+1;
+                if(w.live) words[n++]=w;
             }
-            // On return all other children match exactly to the parent's
-            // depth. The first interval with sufficient distinct in-range
-            // templates decides the order statistic. No depth cutoff.
-            for (auto it=parents.rbegin();it!=parents.rend() && !support[c].support();++it) {
-                frontier.resize(start);
-                const auto& node=x.nodes[it->first];
-                for (Index j=node.begin;j<node.end;++j) {
-                    if (eligible(x.id[j].read,lo,hi)) {
-                        add(support[c],x.id[j].read,it->second);
-                        const auto& h=x.id[j];
-                        frontier.push_back({h.read,h.end,static_cast<int>(it->second)});
+            words.resize(n);step+=count;
+        }
+    };
+    // To either side of the insertion rank, common suffix lengths
+    // decrease monotonically. A tie can still change the outcome at the
+    // current best length, but no strictly shorter word can do so.
+    void search(Index a,Index b,bool descending,std::string_view context,
+                std::string_view tail,int64_t lo,int64_t hi,Contexts& support,int& best){
+        while(a<b){
+            const Index from=descending?b-1:a;
+            const Index first=(from/bits)*bits;
+            const unsigned i=unsigned(std::max(first,a)-first);
+            const unsigned j=unsigned(std::min<Index>(bits,b-first));
+            auto ceiling=int(common(context,prefix(from),0)+tail.size());
+            if(ceiling<best)break;
+            const auto* p=planes.data()+size_t(first/bits)*stride;
+            const Mask possible=matching(p,below(j)^below(i),tail);
+            if(possible)for(int c=0;c<4;++c){
+                if(support[c].support()>=ceiling)continue;
+                for(Mask x=possible&p[tail.size()].base[c];x;){
+                    const unsigned bit=descending?bits-1-std::countl_zero(x):std::countr_zero(x);
+                    x^=Mask{1}<<bit;
+                    const auto id=first+bit;
+                    int d=id==from?ceiling:int(common(context,prefix(id),0)+tail.size());
+                    if(d<best || d<=support[c].support())break;
+                    auto row=bank[id].read;
+                    if(eligible(row,lo,hi)){
+                        add(support[c],row,d);
+                        best=std::max(best,support[c].support());
                     }
                 }
             }
+            if(descending)b=first+i;
+            else a=first+j;
+        }
+    }
+    void look_up(std::string_view walk,int64_t lo,int64_t hi,Contexts& support){
+        int best=k;
+        for(unsigned r=0;r<stride;++r){
+            auto context=walk.substr(0,walk.size()-r);
+            auto tail=walk.substr(context.size());
+            auto id=prepare(context.substr(context.size()-width));
+            const auto a=start[id],b=start[id+1];
+            const auto pivot=bound(a,b,context,false);
+            search(a,pivot,true,context,tail,lo,hi,support,best);
+            search(pivot,b,false,context,tail,lo,hi,support,best);
         }
     }
 
@@ -563,29 +610,43 @@ class WalkIndex {
     // and distinct physical template IDs at the current seed coordinate.
     // If three IDs are present, any three suffice: at each length the
     // only predicate needed on their union is cardinality >= 3.
+    // Return exactly the old overlap test. Record its first possible
+    // change in increasing cut order, even on a negative observation.
+    static constexpr int64_t forever=std::numeric_limits<int64_t>::max();
+    int64_t until=forever;
+    bool observe(const Read& r,int64_t lo,int64_t hi,int64_t& limit) const {
+        if(r.end<=lo)return false;
+        if(r.begin>=hi){
+            limit=std::min(limit,r.begin-pad+1);return false;
+        }
+        if(r.end<=forever-pad)limit=std::min(limit,r.end+pad);
+        return true;
+    }
     struct Group {
         std::vector<Index> rows;
         std::array<size_t,min_molecules> witnesses;
         int n=0;
+        int64_t after=forever;
         int64_t low=std::numeric_limits<int64_t>::min();
     };
     std::vector<Group> groups;
     std::vector<Index> group;
     std::vector<Index> members;
     bool eligible(Index row, int64_t low, int64_t high) {
-        if(group[row]==nil)return reads[row].begin<high && reads[row].end>low;
+        if(group[row]==nil)return observe(reads[row],low,high,until);
         auto& g=groups[group[row]];
         if(g.low!=low) {
-            g.low=low;g.n=0;
+            g.low=low;g.n=0;g.after=forever;
             for(auto i:g.rows) {
                 const auto& r=reads[i];
-                if(r.begin>=high || r.end<=low)continue;
+                if(!observe(r,low,high,g.after))continue;
                 auto end=g.witnesses.begin()+g.n;
                 if(std::find(g.witnesses.begin(),end,r.molecule)!=end)continue;
                 g.witnesses[g.n++]=r.molecule;
                 if(g.n==min_molecules) break;
             }
         }
+        until=std::min(until,g.after);
         return g.n;
     }
     void add(Context& c,Index row,int length) const {
@@ -596,54 +657,6 @@ class WalkIndex {
         }
     }
 
-    // A long matching suffix contains a complete block ending at one
-    // of the last stride positions in either string. Store blocks on
-    // a regular grid in each read and query every offset in the walk.
-    // This is a search index only; a miss never rules out a shorter
-    // supported match, and hits undergo the same literal comparisons.
-    size_t visits = 0, stride = 0, width = 0;
-    void build_blocks(size_t previous) {
-        // A geometric midpoint between unit stride and the longest
-        // stride supported by this context balances space and coverage.
-        stride = static_cast<size_t>(std::sqrt(previous / double(k+1)));
-        width = k * stride;
-        size_t entries = 0;
-        for (auto i : members) entries += reads[i].bases.size() / stride;
-        blocks.build(reads,members,width,stride,entries);
-    }
-    bool find_blocks(std::string_view walk, int64_t lo, int64_t hi, Contexts& support,
-                     std::vector<Hit>& frontier, size_t previous) {
-        // Switch indexing strategy once the accumulated bucket visits
-        // cover the input. At short context the word table is cheaper.
-        if (!stride && visits >= samples.size() && previous >= size_t(k+1)*k)
-            build_blocks(previous);
-        if (!stride || walk.size() < width + stride - 1) return false;
-        const size_t needed = width + stride - 1;
-        for (size_t tail = 0; tail < stride; ++tail) {
-            auto word = walk.substr(walk.size()-tail-width,width);
-            for(auto i=blocks.find(word);i;++i) {
-                auto h=blocks.at(*i);
-                const auto& r = reads[h.read];
-                if (!eligible(h.read,lo,hi)) continue;
-                const size_t p = h.end + tail;
-                if (p < needed || p >= r.bases.size()) continue;
-                int c = base2idx(r.bases[p]);
-                if (c < 0 || p < static_cast<size_t>(support[c].support())) continue;
-                auto text = std::string_view(r.bases).substr(0,p);
-                if (!text.ends_with(walk.substr(walk.size()-needed))) continue;
-                int n = static_cast<int>(common(walk,text,needed));
-                if (n >= support[c].support()) {
-                    add(support[c],h.read,n);
-                    frontier.push_back({h.read,static_cast<Index>(p),n});
-                }
-            }
-        }
-        for (const auto& edge : support) if (edge.support()) return true;
-        frontier.clear();
-        support = {};
-        return false;
-    }
-
     // At a supported length L the winner is uniquely determined by
     // the L-letter suffix alone. Every occurrence of that suffix with
     // the winning next letter is in the frontier: at a continuation,
@@ -652,7 +665,7 @@ class WalkIndex {
     // seed, even if the suffix was reached from a different prefix. A
     // witness and L recover the literal string; this is an exact ID.
     using Witness=std::pair<Index,Index>;
-    static void include(Witness& best,const Hit& h,int length) {
+    static void include(Witness& best,const Locus& h,int length) {
         best=std::min(best,Witness(h.read,Index(h.end-length)));
     }
     // Keep a range for each uninterrupted sequence of increasing lengths
@@ -681,124 +694,80 @@ class WalkIndex {
             return false;
         }
     };
-    int next(std::string_view walk, int64_t cut, std::vector<Hit>& frontier, int& length, Witness& witness) {
-        const auto previous = length;
+    static int choose(const Contexts& support,int& length){
+        int winner=-1;length=0;
+        for(int c=0;c<4;++c){
+            int candidate=support[c].support();
+            if(candidate>length){winner=c;length=candidate;}
+            else if(candidate==length)winner=-1;
+        }
+        return winner;
+    }
+    // A positive length with no winner denotes a tie. Zero support ends
+    // this run but may permit a different, shorter suffix to restart.
+    int advance(Frontier& frontier,int& length,Witness& witness) const {
         Contexts support;
-        auto choose = [&]() {
-            int best = -1;
-            length = 0;
-            for (int c = 0; c < 4; ++c) {
-                int len = support[c].support();
-                if (len > length) { best = c; length = len; }
-                else if (len == length) best = -1;
-            }
-            return best;
-        };
-        int winner = -1;
-        if (!frontier.empty()) {
-            for (auto& hit : frontier) {
-                const auto& r = reads[hit.read];
-                hit.length = length + 1;
-                const int code = base2idx(r.bases[hit.end]);
-                if (code >= 0) add(support[code],hit.read,hit.length);
-            }
-            winner = choose();
-        }
-        if (frontier.empty() || !length) {
-            support = {};
-            const auto lo = cut - pad, hi = cut + pad;
-            frontier.clear();
-            if (!find_blocks(walk,lo,hi,support,frontier,previous)) {
-                auto word = walk.substr(walk.size() - k);
-                auto cached=hot.find(word);
-                if (cached!=hot.end()) {
-                    look_up(cached->second,walk,lo,hi,support,frontier);
-                } else {
-                    for (auto& v:pending) v.clear();
-                    std::string_view stable;
-                    size_t n=0;
-                    char rev_stack[128];
-                    std::string rev_heap;
-                    std::string_view rev_view;
-                    if(reflected) {
-                        if(word.size() <= sizeof(rev_stack)) {
-                            for(size_t ri=0; ri<word.size(); ++ri) rev_stack[ri] = word[word.size()-1-ri];
-                            rev_view = std::string_view(rev_stack, word.size());
-                        } else {
-                            rev_heap.assign(word.rbegin(), word.rend());
-                            rev_view = rev_heap;
-                        }
-                    }
-                    for(size_t lag=0;lag<period;++lag) {
-                        auto target=reflected ? rev_view.substr(lag,width0)
-                                              : word.substr(period-1-lag,width0);
-                        for(auto p=samples.find(target);p;++p) {
-                            ++visits;
-                            auto h=samples.at(*p);
-                            const auto& r=reads[h.read];
-                            const size_t end=reflected ? r.bases.size()-h.end+width0+lag : h.end+lag;
-                            if(end<size_t(k) || end>=r.bases.size()) continue;
-                            auto text=std::string_view(r.bases.data(),end);
-                            if (!text.ends_with(word)) continue;
-                            int c=base2idx(r.bases[end]);
-                            if (c<0) continue;
-                            if (!n++) stable=text.substr(end-k);
-                            pending[c].push_back({h.read,static_cast<Index>(end),0});
-                            if (int(end)<support[c].support() || !eligible(h.read,lo,hi)) continue;
-                            int d=static_cast<int>(common(walk,text,k));
-                            if (d>=support[c].support()) {
-                                add(support[c],h.read,d);
-                                frontier.push_back({h.read,static_cast<Index>(end),d});
-                            }
-                        }
-                    }
-                    if (n*sizeof(Index)>sizeof(Cache)) {
-                        auto& x=hot[stable];
-                        x.id.reserve(n);
-                        x.nodes.push_back({}); // null child
-                        for (size_t c=0;c<4;++c) {
-                            auto& v=pending[c];
-                            if (v.empty()) continue;
-                            x.edge[c]=static_cast<Index>(x.nodes.size());
-                            auto a=static_cast<Index>(x.id.size());
-                            for (auto h:v) {
-                                x.id.push_back({h.read,h.end});
-                            }
-                            x.nodes.push_back({a,static_cast<Index>(x.id.size()),nil});
-                        }
-                    }
-                }
-            }
-            winner = choose();
-        }
-        if (winner < 0) return -1;
-        size_t count = 0;
+        frontier.visit(bank,[&](Locus h){
+            const int c=base2idx(reads[h.read].bases[h.end]);
+            if(c>=0)add(support[c],h.read,length+1);
+            return true;
+        });
+        const int winner=choose(support,length);
+        if(winner<0)return -1;
         witness={nil,nil};
-        for (auto hit : frontier) {
-            const auto& s = reads[hit.read].bases;
-            if (hit.length >= length && base2idx(s[hit.end]) == winner) {
-                include(witness,hit,length);
-                if(hit.end+1==s.size())continue;
-                ++hit.end;
-                frontier[count++] = hit;
+        frontier.advance(bank,1,[&](Locus h){
+            const auto& s=reads[h.read].bases;
+            if(base2idx(s[h.end])!=winner)return false;
+            include(witness,h,length);
+            return h.end+1<s.size();
+        });
+        return winner;
+    }
+    int restart(std::string_view walk,int64_t cut,Frontier& frontier,int& length,Witness& witness) {
+        until=forever;
+        Contexts support;
+        const auto lo=cut-pad,hi=cut+pad;
+        frontier.clear();
+        look_up(walk,lo,hi,support);
+        const int winner=choose(support,length);
+        if(winner<0)return -1;
+        witness={nil,nil};
+        for(unsigned r=0;r<stride;++r){
+            auto target=walk.substr(walk.size()-length,length-r);
+            auto tail=walk.substr(walk.size()-r);
+            auto id=prepare(target.substr(target.size()-width));
+            auto a=bound(start[id],start[id+1],target,false);
+            const auto b=bound(a,start[id+1],target,true);
+            while(a<b){
+                const Index first=(a/bits)*bits;
+                const auto* p=planes.data()+size_t(first/bits)*stride;
+                auto j=unsigned(std::min<Index>(bits,b-first));
+                auto mask=matching(p,(below(j)^below(a%bits))&p[r].base[winner],tail);
+                for(;mask;mask&=mask-1){
+                    auto t=Index(first+std::countr_zero(mask));
+                    auto h=bank[t];
+                    if(!eligible(h.read,lo,hi))continue;
+                    h.end+=r;
+                    include(witness,h,length);
+                    if(h.end+1<reads[h.read].bases.size())frontier.insert(t,r);
+                }
+                a=first+j;
             }
         }
-        frontier.resize(count);
+        frontier.step=1;
         return winner;
     }
 public:
     WalkIndex(const std::vector<Read>& r, const std::vector<size_t>& ids, size_t total, int k_, int64_t pad_)
         : reads(r), k(k_), pad(pad_), group(r.size(),nil) {
         std::unordered_map<std::string_view,Index> unique;
-        unique.reserve(ids.size());
-        total=0;
+        (void)total;
         for(auto i:ids) {
             std::string_view s=reads[i].bases;
             if(reads[i].exact)returns[s.substr(s.size()-k)].push_back(static_cast<Index>(i));
             auto [p,fresh]=unique.try_emplace(s,static_cast<Index>(i));
             if(fresh) {
                 members.push_back(p->second);
-                total+=s.size();
             } else {
                 auto& g=group[p->second];
                 if(g==nil) {
@@ -809,63 +778,111 @@ public:
             }
         }
 
-        // A word long enough for <1 expected random occurrence in the
-        // searchable text. The stride affects work, never eligibility.
-        width0=std::min<size_t>(k,1+(std::bit_width(total)-1)/2);
-        period=k-width0+1;
-        const size_t count=total/period+members.size();
-        samples.build(reads,members,width0,period,count);
+        build();
     }
 
-    // Use the very same sample grid in both orientations. In the
-    // reversed string, a matching k-mer starts at size - end, and
-    // contains a sample at offset lag from that start. Include a
-    // possible sample ending at size: it has a preceding character
-    // even though there is no following character on the forward side.
     void reflect(std::vector<Read>& storage,const std::vector<size_t>& ids) {
-        hot.clear();returns.clear();
-        blocks={};visits=stride=width=0;
-        reflected=true;
+        rules.clear();
+        returns.clear();
         for(auto i:ids) {
             auto& r=storage[i];
             std::reverse(r.bases.begin(),r.bases.end());
             if(r.exact) returns[std::string_view(r.bases).substr(r.bases.size()-k)].push_back(static_cast<Index>(i));
         }
+        reflected=!reflected;
     }
     // All active witnesses agree through the returned prefix. If at
     // least three molecules survive the entire prefix, there can be no
     // competing branch at ANY length + 1 in it: deleting the last base
     // would have made that branch visible in the previous frontier.
     // A target or cycle is still tested after every letter.
-    std::string_view unanimous(std::vector<Hit>& frontier,int length,Witness& witness) const {
-        if(frontier.empty())return {};
-        auto tail=[&](const Hit& x){return std::string_view(reads[x.read].bases).substr(x.end);};
-        auto path=tail(frontier.front());
+    std::string_view unanimous(Frontier& frontier,int length,Witness& witness) const {
+        std::string_view path;
         Context found;
-        for(const auto& h:frontier) {
-            auto s=tail(h);
-            if(s.front()!=path.front())return {};
+        if(!frontier.visit(bank,[&](Locus h){
+            auto s=std::string_view(reads[h.read].bases).substr(h.end);
+            if(path.empty())path=s;
+            if(s.front()!=path.front())return false;
             size_t n=std::min(s.size(),path.size()),i=0;
-            if(s.data()!=path.data()) {
+            if(s.data()!=path.data()){
                 while(i+16<=n && !std::memcmp(s.data()+i,path.data()+i,16))i+=16;
-                while(i<n && s[i]==path[i])++i;
+                while(i<n&&s[i]==path[i])++i;
                 n=i;
             }
             path=path.substr(0,n);
             if(!found.support())add(found,h.read,1);
-        }
-        if(!found.support())return {};
+            return true;
+        }) || !found.support())return {};
         path=path.substr(0,path.find('N'));
         if(path.empty())return {};
-        size_t n=0;
         witness={nil,nil};
-        for(auto h:frontier) {
+        frontier.advance(bank,Index(path.size()),[&](Locus h){
             include(witness,h,length+1);
-            h.end+=static_cast<Index>(path.size());
-            if(h.end<reads[h.read].bases.size())frontier[n++]=h;
-        }
-        frontier.resize(n);
+            return h.end+path.size()<reads[h.read].bases.size();
+        });
         return path;
+    }
+    // One restart and the complete interval of increasing context lengths
+    // that follows it. The least occurrence of the supported suffix gives
+    // its spelling, so no mutable rank or spelling buffer is retained.
+    struct Run {Witness where;int last;};
+    struct Program {
+        std::vector<Run> runs;
+        int64_t first=0,after=0;
+        int length=0;
+        bool exact=false,stop=true;
+        void add(Witness w,int n){
+            if(runs.empty() || w!=runs.back().where)runs.push_back({w,n});
+            else runs.back().last=n;
+        }
+    };
+    struct Colex {
+        using is_transparent=void;
+        bool operator()(std::string_view a,std::string_view b) const {
+            size_t n=common(a,b,0);
+            if(n==a.size())return n<b.size();
+            return n<b.size() && a[a.size()-1-n]<b[b.size()-1-n];
+        }
+    };
+    std::map<std::string,Program,Colex> rules;
+    const Program& compile(std::string_view walk,int64_t cut) {
+        // If no full match is required, the last L+1 letters establish
+        // both support at L and absence of any longer support. With no
+        // support at all, just k letters suffice. An unterminated key
+        // rules out every strictly longer key in its suffix class, so
+        // the predecessor in reversed lexical order is enough to test.
+        auto it=rules.upper_bound(walk);
+        while(it!=rules.begin()){
+            auto p=std::prev(it);
+            const auto& rule=p->second;
+            if(cut>=rule.after){rules.erase(p);continue;}
+            if(cut>=rule.first && (!rule.exact || walk.size()==p->first.size()) &&
+               walk.ends_with(p->first))return rule;
+            break;
+        }
+        Program rule;
+        Frontier frontier;
+        Witness w;
+        int n=0;
+        auto winner=restart(walk,cut,frontier,n,w);
+        rule.first=cut;rule.after=until;rule.length=n;
+        size_t count=n?size_t(n)+1:size_t(k);
+        rule.exact=count>walk.size();
+        const auto key=walk.substr(walk.size()-std::min(count,walk.size()));
+        // At length L+1 every supporter had to be in the previous
+        // winning frontier. Hence the extensions depend on the same
+        // eligibility observations as the restart, not the walk prefix.
+        while(winner>=0){
+            rule.add(w,n);
+            const auto extra=unanimous(frontier,n,w);
+            if(!extra.empty()){
+                n+=int(extra.size());
+                rule.add(w,n);
+            }
+            winner=advance(frontier,n,w);
+            rule.stop=n>0;
+        }
+        return rules.insert_or_assign(std::string(key),std::move(rule)).first->second;
     }
     void grow(const Seed& seed, bool left, const std::string& reference, int64_t origin,
               double error, std::set<Edit>& edits) {
@@ -874,9 +891,8 @@ public:
                                            seed.aligned + std::min(k, seed.clip));
         if (walk.size() < static_cast<size_t>(k) || walk.find('N', walk.size() - k) != std::string::npos) return;
         History history;
-        Witness current,following;
-        std::string_view follow;
-        std::vector<Hit> frontier;
+        const Program* rule=nullptr;
+        size_t run=0;
         int len = 0;
         for (;;) {
             auto target = this->target(walk, seed, left);
@@ -888,19 +904,17 @@ public:
                 if (project(reference, origin, a, b, walk, error, edit)) edits.insert(std::move(edit));
                 return;
             }
-            int best;
-            if(follow.empty()) {
-                best=next(walk,seed.cut,frontier,len,current);
-                if(best<0 || !len)return;
-                follow=unanimous(frontier,len,following);
-            } else {
-                current=following;
-                best=base2idx(follow.front());
-                follow.remove_prefix(1);
-                ++len;
+            if(!rule || run==rule->runs.size()){
+                if(rule && rule->stop)return;
+                rule=&compile(walk,seed.cut);
+                if(rule->runs.empty())return;
+                len=rule->length;run=0;
             }
-            if(history.seen(current,len))return;
-            walk.push_back(idx2base(best));
+            const auto& step=rule->runs[run];
+            if(history.seen(step.where,len))return;
+            walk.push_back(reads[step.where.first].bases[step.where.second+len]);
+            if(len==step.last)++run;
+            ++len;
         }
     }
 };
@@ -963,7 +977,8 @@ inline void Library::advance(const std::string& ref, int64_t origin, int64_t bef
     for (const auto& v:seeds) if (!v.empty()) left=std::min(left,v.front().cut);
     left=std::min(left-pad,first_needed);
     constexpr size_t absent = std::numeric_limits<size_t>::max();
-    std::vector<size_t> id(names.size(),absent),at(reads.size(),absent);
+    storage::Array<size_t> id(live.size(),absent);
+    std::vector<size_t> at(reads.size(),absent);
     size_t n=0,m=0;
     returns.clear();
     for (size_t i=0;i<reads.size();++i) {
@@ -981,11 +996,16 @@ inline void Library::advance(const std::string& ref, int64_t origin, int64_t bef
         s.read=at[s.read];
         if (s.read == absent) throw std::logic_error("Missing seed observation");
     }
-    for (auto it=names.begin();it!=names.end();) {
-        const auto j=id[it->second];
-        if (j==absent) it=names.erase(it);
-        else { it->second=j; ++it; }
+    storage::Array<storage::Directory::Key> keep(m);
+    for(size_t i=0;i<live.size();++i){
+        auto& row=directory[live[i]];
+        if(id[i]==absent)row.active=storage::Directory::absent;
+        else {
+            keep[id[i]]=live[i];
+            row.active=std::uint32_t(id[i]);
+        }
     }
+    live.swap(keep);
 }
 
 template<class Stream>

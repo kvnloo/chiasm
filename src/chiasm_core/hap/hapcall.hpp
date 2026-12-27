@@ -1,5 +1,7 @@
 #pragma once
 #include "hapcore.hpp"
+#include <bit>
+#include <numeric>
 namespace hap {
 
 // read evidence of one call. wa, wa2, wr: reads (weighted by mapping confidence) with the first and the second alternative and with the reference;
@@ -50,195 +52,214 @@ inline std::vector<int> phred(const std::vector<double>& v) {
 }
 
 // ---------------------------------------------------------------- local de Bruijn assembly
-struct Asm {
-    struct Edge {
-        int to;
-        int w;
-        bool ref;
+// A word and the next letter determine its successor. Reuse the actual
+// transition on subsequent reads; only a new arc or the start of a walk
+// needs a word lookup. Arc lists stay in discovery order, also on ties.
+class Assembly {
+    struct Node {
+        const char* word;
+        int first=-1, in=-1, count=0;
+        bool from=false, to=false;
     };
-    std::vector<std::string_view> km;
-    std::vector<std::vector<Edge>> out;
-    std::unordered_map<std::string_view, int> id;
-    int node(std::string_view v) {
-        auto it = id.find(v);
-        if (it != id.end()) return it->second;
-        int k = (int)km.size();
-        id.emplace(v, k);
-        km.push_back(v);
-        out.emplace_back();
-        return k;
+    struct Edge {
+        int source, dest, weight, previous, next=-1;
+        bool ref=false, keep=false;
+    };
+    const int k;
+    std::vector<Node> nodes;
+    std::vector<Edge> edges;
+    std::vector<int> table;
+    int sink=-1;
+
+    int& slot(std::string_view key) {
+        size_t mask=table.size()-1;
+        size_t i=std::hash<std::string_view>{}(key)&mask;
+        while(table[i]>=0 && std::string_view(nodes[table[i]].word,k)!=key) i=(i+1)&mask;
+        return table[i];
     }
-    void edge(int a, int b, bool ref) {
-        for (auto& e : out[a])
-            if (e.to == b) {
-                if (ref) e.ref = true;
-                else e.w++;
-                return;
+    int node(const char* s) {
+        if(nodes.size()*2>=table.size()) {
+            table.assign(table.size()*2,-1);
+            for(size_t j=0;j<nodes.size();++j) slot({nodes[j].word,size_t(k)})=int(j);
+        }
+        auto& x=slot({s,size_t(k)});
+        if(x<0) {
+            x=int(nodes.size());
+            nodes.push_back({s});
+        }
+        return x;
+    }
+    void connect(int a,int b,int previous,bool ref) {
+        const int id=int(edges.size());
+        if(previous<0) nodes[a].first=id;
+        else edges[previous].next=id;
+        edges.push_back({a,b,ref?0:1,nodes[b].in,-1,ref,ref});
+        nodes[b].in=id;
+        ++nodes[b].count;
+    }
+    void observe(const std::string& f) {
+        if(int(f.size())<=k) return;
+        int p=node(f.data());
+        for(size_t i=k;i<f.size();++i) {
+            int e=nodes[p].first,last=-1;
+            while(e>=0 && nodes[edges[e].dest].word[k-1]!=f[i]) {
+                last=e;
+                e=edges[e].next;
             }
-        out[a].push_back({b, ref ? 0 : 1, ref});
+            if(e>=0) {
+                ++edges[e].weight;
+                p=edges[e].dest;
+            } else {
+                const int q=node(f.data()+i+1-k);
+                connect(p,q,last,false);
+                p=q;
+            }
+        }
+    }
+    // Every maximal chain leaving a non-unit vertex is unique: a
+    // second way in would itself end the chain. On isolated cycles
+    // only the original reference arcs remain.
+    void prune(int minimum) {
+        auto unit=[&](int v) {
+            int x=nodes[v].first;
+            return x>=0 && edges[x].next<0 && nodes[v].count==1;
+        };
+        for(int i=0;i<int(nodes.size());++i) if(!unit(i)) {
+            for(int a=nodes[i].first;a>=0;a=edges[a].next) {
+                bool keep=false;
+                for(int k=a;;) {
+                    auto& x=edges[k];
+                    keep|=x.ref || x.weight>=minimum;
+                    if(!unit(x.dest)) break;
+                    k=nodes[x.dest].first;
+                }
+                if(keep) for(int k=a;;) {
+                    auto& x=edges[k];
+                    x.keep=true;
+                    if(!unit(x.dest)) break;
+                    k=nodes[x.dest].first;
+                }
+            }
+        }
+    }
+    // Keep only paths from the first reference word to the last.
+    void mark() {
+        std::vector<int> stack{0};
+        nodes[0].from=true;
+        while(!stack.empty()) {
+            int i=stack.back(); stack.pop_back();
+            for(int a=nodes[i].first;a>=0;a=edges[a].next) {
+                auto& e=edges[a];
+                if(!e.keep || nodes[e.dest].from) continue;
+                nodes[e.dest].from=true;
+                stack.push_back(e.dest);
+            }
+        }
+        stack.push_back(sink);
+        nodes[sink].to=true;
+        while(!stack.empty()) {
+            int i=stack.back(); stack.pop_back();
+            for(int a=nodes[i].in;a>=0;a=edges[a].previous) {
+                auto& e=edges[a];
+                if(!e.keep || nodes[e.source].to) continue;
+                nodes[e.source].to=true;
+                stack.push_back(e.source);
+            }
+        }
+        for(auto& v:nodes) v.count=0;
+        for(auto& e:edges) {
+            e.keep &= nodes[e.source].from && nodes[e.dest].to;
+            if(e.keep) ++nodes[e.dest].count;
+        }
+    }
+public:
+    explicit Assembly(int width):k(width) {}
+    bool build(const std::string& ref,const std::vector<std::string>& fragments,int minw) {
+        if(int(ref.size())<k+2) return false;
+        sink=int(ref.size())-k;
+        table.assign(std::bit_ceil(2*ref.size()),-1);
+        nodes.reserve(ref.size()); edges.reserve(ref.size());
+        for(int i=0;i<=sink;++i) {
+            if(node(ref.data()+i)!=i) return false;
+            if(i) connect(i-1,i,-1,true);
+        }
+        for(const auto& f:fragments) observe(f);
+        prune(minw);
+        mark();
+        return true;
+    }
+    bool paths(int limit,std::vector<std::string>& out) const {
+        std::vector<int> stack,order,in;
+        size_t active=0;
+        for(int i=0;i<int(nodes.size());++i) {
+            auto& v=nodes[i];
+            in.push_back(v.count);
+            if(v.from && v.to) {
+                ++active;
+                if(!v.count) stack.push_back(i);
+            }
+        }
+        while(!stack.empty()) {
+            int i=stack.back(); stack.pop_back();
+            order.push_back(i);
+            for(int a=nodes[i].first;a>=0;a=edges[a].next)
+                if(auto& e=edges[a];e.keep && --in[e.dest]==0) stack.push_back(e.dest);
+        }
+        if(order.size()!=active) return false;
+        struct Path { double score; int prev, index; };
+        std::vector<std::vector<Path>> best(nodes.size());
+        std::vector<int> base(nodes.size()),parent(nodes.size(),-1);
+        std::iota(base.begin(),base.end(),0);
+        best[0].push_back({0,-1,-1});
+        for(int i:order) {
+            auto& v=best[base[i]];
+            if(i==base[i] && v.size()>1) {
+                std::stable_sort(v.begin(),v.end(),[](const Path& a,const Path& b){return a.score>b.score;});
+                if(int(v.size())>limit) v.resize(limit);
+            }
+            double total=0; int n=0;
+            for(int a=nodes[i].first;a>=0;a=edges[a].next)
+                if(auto& e=edges[a];e.keep) {total+=e.weight+0.1; ++n;}
+            for(int a=nodes[i].first;a>=0;a=edges[a].next) {
+                auto& e=edges[a];
+                if(!e.keep) continue;
+                if(n==1 && nodes[e.dest].count==1) {
+                    // log(1) is exactly zero: same scores and same tie order.
+                    base[e.dest]=base[i];
+                    parent[e.dest]=i;
+                } else {
+                    const double change=std::log((e.weight+0.1)/total);
+                    for(int j=0;j<int(v.size());++j)
+                        best[e.dest].push_back({v[j].score+change,i,j});
+                }
+            }
+        }
+        for(int j=0;j<int(best[base[sink]].size());++j) {
+            std::string tail;
+            for(int i=sink,rank=j;i!=0;) {
+                tail.push_back(nodes[i].word[k-1]);
+                if(parent[i]>=0) i=parent[i];
+                else {
+                    const auto& path=best[i][rank];
+                    i=path.prev;rank=path.index;
+                }
+            }
+            std::reverse(tail.begin(),tail.end());
+            out.emplace_back(std::string(nodes[0].word,k)+tail);
+        }
+        return true;
     }
 };
+inline bool assemble_dir(const std::string& ref, const std::vector<std::string>& frags, int k, int minw, int maxpaths,
+                         std::vector<std::string>& haps) {
+    Assembly graph(k);
+    return graph.build(ref,frags,minw) && graph.paths(maxpaths,haps);
+}
 inline std::string revc(const std::string& s) {
     std::string r(s.rbegin(), s.rend());
     for (auto& c : r) c = c == 'A' ? 'T' : c == 'C' ? 'G' : c == 'G' ? 'C' : c == 'T' ? 'A' : c;
     return r;
 }
-inline bool assemble_dir(const std::string& ref, const std::vector<std::string>& frags, int k, int minw, int maxpaths,
-                         std::vector<std::string>& haps) {
-    const int L = (int)ref.size();
-    if (L < k + 2) return false;
-    {
-        std::unordered_map<std::string_view, int> seen;
-        for (int i = 0; i + k <= L; ++i)
-            if (!seen.emplace(std::string_view(ref.data() + i, k), i).second) return false;
-    }
-    Asm g;
-    g.km.reserve(4096);
-    int prev = -1, src = -1, snk = -1;
-    for (int i = 0; i + k <= L; ++i) {
-        int a = g.node(std::string_view(ref.data() + i, k));
-        if (i == 0) src = a;
-        if (prev >= 0) g.edge(prev, a, true);
-        prev = a;
-        snk = a;
-    }
-    for (const auto& f : frags) {
-        if ((int)f.size() < k + 1) continue;
-        int p = -1;
-        for (int i = 0; i + k <= (int)f.size(); ++i) {
-            int a = g.node(std::string_view(f.data() + i, k));
-            if (p >= 0) g.edge(p, a, false);
-            p = a;
-        }
-    }
-    int V = (int)g.km.size();
-    // prune light chains
-    std::vector<int> indeg(V, 0);
-    for (int v = 0; v < V; ++v)
-        for (auto& e : g.out[v]) indeg[e.to]++;
-    std::vector<std::vector<Asm::Edge>> o2(V);
-    std::vector<std::vector<int>> in(V);
-    for (int v = 0; v < V; ++v)
-        for (auto& e : g.out[v]) in[e.to].push_back(v);
-    {  // chain = maximal unbranched path of non-ref edges; keep if max weight >= minw
-        std::vector<std::vector<char>> keep(V), seen(V);
-        for (int v = 0; v < V; ++v) {
-            keep[v].assign(g.out[v].size(), 0);
-            seen[v].assign(g.out[v].size(), 0);
-        }
-        for (int v = 0; v < V; ++v)
-            for (size_t x = 0; x < g.out[v].size(); ++x) {
-                if (seen[v][x]) continue;
-                bool start = (indeg[v] != 1 || g.out[v].size() != 1);
-                if (!start) continue;
-                std::vector<std::pair<int, int>> ch;
-                int a = v;
-                int b = (int)x;
-                int mx = 0;
-                bool rf = false;
-                while (true) {
-                    seen[a][b] = 1;
-                    ch.push_back({a, b});
-                    auto& e = g.out[a][b];
-                    mx = std::max(mx, e.w);
-                    rf |= e.ref;
-                    int c = e.to;
-                    if (indeg[c] != 1 || g.out[c].size() != 1) break;
-                    if (seen[c][0]) break;
-                    a = c;
-                    b = 0;
-                }
-                if (mx >= minw || rf)
-                    for (auto& pr : ch) keep[pr.first][pr.second] = 1;
-            }
-        for (int v = 0; v < V; ++v)
-            for (size_t x = 0; x < g.out[v].size(); ++x)
-                if (keep[v][x] || g.out[v][x].ref) o2[v].push_back(g.out[v][x]);
-    }
-    // reachability
-    std::vector<char> f(V, 0), r(V, 0);
-    std::vector<int> st{src};
-    f[src] = 1;
-    while (!st.empty()) {
-        int v = st.back();
-        st.pop_back();
-        for (auto& e : o2[v])
-            if (!f[e.to]) {
-                f[e.to] = 1;
-                st.push_back(e.to);
-            }
-    }
-    std::vector<std::vector<int>> in2(V);
-    for (int v = 0; v < V; ++v)
-        for (auto& e : o2[v]) in2[e.to].push_back(v);
-    st = {snk};
-    r[snk] = 1;
-    while (!st.empty()) {
-        int v = st.back();
-        st.pop_back();
-        for (int u : in2[v])
-            if (!r[u]) {
-                r[u] = 1;
-                st.push_back(u);
-            }
-    }
-    std::vector<int> deg(V, 0);
-    int nk = 0;
-    for (int v = 0; v < V; ++v)
-        if (f[v] && r[v]) {
-            ++nk;
-            for (auto& e : o2[v])
-                if (f[e.to] && r[e.to]) deg[e.to]++;
-        }
-    std::vector<int> topo;
-    st.clear();
-    for (int v = 0; v < V; ++v)
-        if (f[v] && r[v] && deg[v] == 0) st.push_back(v);
-    while (!st.empty()) {
-        int v = st.back();
-        st.pop_back();
-        topo.push_back(v);
-        for (auto& e : o2[v])
-            if (f[e.to] && r[e.to] && --deg[e.to] == 0) st.push_back(e.to);
-    }
-    if ((int)topo.size() != nk) return false;  // cycle
-    struct P {
-        double s;
-        int v, k;
-    };
-    std::vector<std::vector<P>> best(V);
-    best[src].push_back({0, -1, -1});
-    for (int v : topo) {
-        auto& bv = best[v];
-        if (bv.empty()) continue;
-        std::stable_sort(bv.begin(), bv.end(), [](const P& a, const P& b) { return a.s > b.s; });
-        if ((int)bv.size() > maxpaths) bv.resize(maxpaths);
-        double tot = 0;
-        for (auto& e : o2[v])
-            if (f[e.to] && r[e.to]) tot += e.w + 0.1;
-        for (auto& e : o2[v])
-            if (f[e.to] && r[e.to]) {
-                double c = std::log((e.w + 0.1) / tot);
-                for (int i = 0; i < (int)bv.size(); ++i) best[e.to].push_back({bv[i].s + c, v, i});
-            }
-    }
-    for (int i = 0; i < (int)best[snk].size(); ++i) {
-        std::string s;
-        int v = snk, kk = i;
-        std::string tail;
-        while (v != src) {
-            tail.push_back(g.km[v].back());
-            auto& p = best[v][kk];
-            v = p.v;
-            kk = p.k;
-        }
-        std::reverse(tail.begin(), tail.end());
-        s = std::string(g.km[src]) + tail;
-        haps.push_back(std::move(s));
-    }
-    return true;
-}
-
 // always assembled in the orientation whose reference sequence sorts first, so both strands of a genome give the same haplotypes
 inline bool assemble(const std::string& ref, const std::vector<std::string>& frags, int k, int minw, int maxpaths, std::vector<std::string>& haps) {
     const std::string rc = revc(ref);

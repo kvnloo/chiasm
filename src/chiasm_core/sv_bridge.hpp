@@ -247,8 +247,14 @@ public:
 class Evidence {
     struct Template { int quality=0;std::int64_t bases=0; };
     std::vector<Template> templates;
+    storage::Sequenced pages;
     std::vector<Read> reads;
     std::vector<size_t> ids;
+    storage::Letters keep(std::string_view v) {
+        auto s = pages.get(v.size());
+        if (!v.empty()) std::memcpy(s.data(), v.data(), v.size());
+        return s;
+    }
 public:
     void add(std::string bases,size_t name,int quality,bool missing) {
         if(name>=templates.size())templates.resize(name+1);
@@ -256,10 +262,10 @@ public:
         t.bases+=std::int64_t(bases.size());
         if(!missing)t.quality=std::max(t.quality,quality);
         if(missing) {
-            reads.push_back({0,std::int64_t(bases.size()),name,bases,false,true});
+            reads.push_back({0,std::int64_t(bases.size()),name,keep(bases),false,true});
             reverse_complement(bases);
         }
-        reads.push_back({0,std::int64_t(bases.size()),name,std::move(bases),false,missing});
+        reads.push_back({0,std::int64_t(bases.size()),name,keep(bases),false,missing});
     }
     double exposure(double prior) const {
         double out=0.;

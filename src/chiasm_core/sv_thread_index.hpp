@@ -2,6 +2,7 @@
 #include <unordered_set>
 #include <span>
 #include "sv_registration.hpp"
+#include "sv_storage.hpp"
 
 namespace chiasm::junction::fragment {
 
@@ -33,13 +34,13 @@ class Contexts {
         }
     };
     struct Scratch {
-        std::vector<int> counts, order;
+        storage::Array<int> counts, order;
     };
     static Scratch& scratch() {
         thread_local Scratch s;
         return s;
     }
-    std::vector<Node> states;
+    storage::Array<Node> states;
     size_t longest=0;
     int split(int v,int c,int u) {
         if(states[u].length==states[v].length+1) return u;

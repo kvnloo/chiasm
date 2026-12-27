@@ -181,3 +181,110 @@ def test_retained_island_spelled_by_reported_alleles(tmp_path, insertion, width)
                 pos = r.start + len(r.ref)
         bases.append(ref[pos:])
         assert ''.join(bases) == sample
+
+
+@pytest.mark.parametrize('insertion', (False, True))
+@pytest.mark.parametrize('dose', (1, 2))
+def test_supplementary_arm_spells_one_molecule(tmp_path, insertion, dose):
+    """A reported supplementary position recovers the far flank, not a new read."""
+    for reverse in (False, True):
+        stem = tmp_path / ('reverse' if reverse else 'forward')
+        fixture = _fixture(stem, insertion, dose, split=False, reverse=reverse)
+        fa, bam, ref, sample = fixture
+        complete = _records(stem, fixture, 1)
+        assert len(complete) == 1 and complete[0][2] == dose
+        clipped = stem / 'split.bam'
+        rows = []
+        with pysam.AlignmentFile(bam, 'rb') as src:
+            for read in src:
+                if read.query_name.startswith('observation'):
+                    (_, left), (op, gap), (_, right) = read.cigartuples
+                    assert op == (1 if insertion else 2)
+                    n = read.query_length
+                    a = read.reference_start
+                    b = a + left + (0 if insertion else gap)
+                    # The supplementary CIGAR can be hard clipped even
+                    # when the primary record carries the entire read.
+                    first = f'{left}M{n-left}S'
+                    last = f'{n-right}S{right}M'
+                    side = '-' if read.is_reverse else '+'
+                    if read.is_reverse != reverse:
+                        read.cigarstring = first
+                        cut, extra = b, last.replace('S', 'H')
+                    else:
+                        read.reference_start, read.cigarstring = b, last
+                        cut, extra = a, first
+                    read.set_tag('NM', 0)
+                    read.set_tag('SA', f'primary,{cut+1},{side},{extra},60,0;')
+                rows.append(read)
+            with pysam.AlignmentFile(clipped, 'wb', template=src) as out:
+                for read in sorted(rows, key=lambda x: x.reference_start):
+                    out.write(read)
+        pysam.index(str(clipped))
+        calls = _records(stem, (fa, clipped, ref, sample), 3)
+        assert len(calls) == 1
+        assert calls[0][:4] == complete[0][:4]
+
+
+def test_spell_rejects_unplaced_boundary_endpoints(tmp_path):
+    """Alignment::spell must reject any interval whose start or end lands on an
+    unplaced supplementary gap boundary ([a, b+20), [a-20, b], [a, b]), while
+    accepting strictly enclosing ([a-10, b+10)) and strictly disjoint slices."""
+    import os, pathlib, shutil, subprocess, sys
+
+    core = pathlib.Path(__file__).resolve().parent.parent / "src" / "chiasm_core"
+    cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
+    if not core.exists() or not cxx:
+        pytest.skip("no source code or compiler")
+    hts_inc = None
+    for cand in (
+        os.environ.get("CHIASM_HTSLIB_DIR", ""),
+        os.environ.get("CONDA_PREFIX", ""),
+        sys.prefix,
+        "/usr",
+        "/usr/local",
+        "/opt/homebrew",
+    ):
+        if cand and (pathlib.Path(cand) / "include" / "htslib" / "sam.h").exists():
+            hts_inc = str(pathlib.Path(cand) / "include")
+            break
+    if not hts_inc:
+        pytest.skip("htslib headers not found")
+
+    cpp = r"""
+#include "sv_survey.hpp"
+#include <array>
+#include <iostream>
+#include <string>
+int main() {
+    using namespace chiasm::junction::homolog;
+    std::string seq(100, 'A');
+    std::array<std::uint32_t, 3> cig = {
+        bam_cigar_gen(40, BAM_CMATCH),
+        bam_cigar_gen(20, BAM_CDEL),
+        bam_cigar_gen(60, BAM_CMATCH),
+    };
+    std::array<Interval, 1> unp = {Interval{40, 60}};
+    Alignment aln; aln.first = 0; aln.last = 120; aln.bases = seq; aln.cigar = cig; aln.unplaced = unp;
+    std::string out;
+    int errs = 0;
+    // Endpoints landing on a=40 or b=60 MUST be rejected!
+    if (aln.spell({40, 80}, out)) ++errs;   // [a, b+20)
+    if (aln.spell({20, 60}, out)) ++errs;   // [a-20, b]
+    if (aln.spell({40, 60}, out)) ++errs;   // [a, b]
+    if (aln.spell({50, 80}, out)) ++errs;   // interior start
+    if (aln.spell({20, 50}, out)) ++errs;   // interior end
+    // Strictly enclosing and strictly disjoint slices MUST succeed!
+    if (!aln.spell({30, 70}, out) || out.size() != 20) ++errs;
+    if (!aln.spell({0, 39}, out) || out.size() != 39) ++errs;
+    if (!aln.spell({61, 100}, out) || out.size() != 39) ++errs;
+    std::cout << "SPELL_BOUNDARY_ERRS=" << errs << "\n";
+    return errs ? 1 : 0;
+}
+"""
+    src = tmp_path / "spell_bnd.cpp"
+    exe = tmp_path / "spell_bnd"
+    src.write_text(cpp)
+    subprocess.check_call([cxx, "-std=c++20", "-O1", f"-I{core}", f"-I{hts_inc}", str(src), "-o", str(exe)])
+    out = subprocess.check_output([str(exe)], text=True)
+    assert "SPELL_BOUNDARY_ERRS=0" in out, out

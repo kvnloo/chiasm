@@ -109,5 +109,3 @@ def measure(tmp_path, reverse):
 
 def test_mirror_molecules_and_slices(tmp_path):
     assert measure(tmp_path, True) == measure(tmp_path, False)
-
-

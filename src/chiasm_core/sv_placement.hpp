@@ -1,4 +1,5 @@
 #pragma once
+#include "words.hpp"
 #if defined(__x86_64__)
 #include <immintrin.h>
 #endif
@@ -115,7 +116,12 @@ public:
             const auto n=(size+shift+bits-1)/bits;
             auto& phase=phases[shift];
             phase.resize(n*3);
-            if(shift && std::endian::native==std::endian::little) {
+            if(!shift && std::endian::native==std::endian::little) {
+                for(size_t i=0;i<n;++i){
+                    const auto p=letters::Plane::at(text,i*bits);
+                    phase[i]=p.low;phase[n+i]=p.high;phase[n+n+i]=p.known;known+=std::popcount(p.known);
+                }
+            } else if(shift && std::endian::native==std::endian::little) {
                 const auto stride=phases[0].size()/3;
                 for(size_t plane=0;plane<3;++plane) {
                     Word carry=0;
@@ -196,20 +202,23 @@ public:
     size_t size;
     explicit Packed(std::string_view text)
         : low((text.size()+7)/8 + Probe::padding), high(low.size()), size(text.size()) {
-        size_t start = 0;
-        for (size_t i = 0; i < size; ++i) {
-            int x = base2idx(text[i]);
-            if (x < 0) {
-                if (i > start) runs.emplace_back(start,i);
-                start = i + 1;
-                continue;
+        size_t start=0;
+        for(size_t i=0;i<size;i+=letters::bits){
+            const auto p=letters::Plane::at(text,i);
+            auto put=[&](auto& v,letters::Word x){
+                if constexpr(std::endian::native==std::endian::little)std::memcpy(v.data()+i/8,&x,sizeof(x));
+                else for(size_t j=0;j<sizeof(x);++j)v[i/8+j]=static_cast<unsigned char>(x>>(8*j));
+            };
+            put(low,p.low);put(high,p.high);known+=std::popcount(p.known);
+            auto missing=~p.known;
+            while(missing){
+                const auto j=i+std::countr_zero(missing);
+                if(j>=size)break;
+                if(start<j)runs.emplace_back(start,j);
+                start=j+1;missing&=missing-1;
             }
-            ++known;
-            auto bit = static_cast<unsigned char>(1u << (i%8));
-            if (x & 1) low[i/8] |= bit;
-            if (x & 2) high[i/8] |= bit;
         }
-        if (size > start) runs.emplace_back(start,size);
+        if(start<size)runs.emplace_back(start,size);
     }
     // The first and last queried base can lie in partial bytes. The
     // existing zero padding also covers the last two full prefix words.

@@ -1,5 +1,9 @@
+#include <cstdlib>
 #include <iostream>
 #include <string>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include "caller.hpp"
 
 void print_usage() {
@@ -8,6 +12,10 @@ void print_usage() {
 }
 
 int main(int argc, char** argv) {
+#if defined(__GLIBC__)
+    mallopt(M_MMAP_THRESHOLD, 4 * 1024 * 1024);
+    mallopt(M_TRIM_THRESHOLD, 4 * 1024 * 1024);
+#endif
     chiasm::CallConfig cfg;
     int arg_start = 1;
     if (argc > 1) {

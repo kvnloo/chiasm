@@ -39,6 +39,9 @@ static inline int omp_get_thread_num() { return 0; }
 #include "rle_align.hpp"
 #include "cavity_phase.hpp"
 #include "sv_flow.hpp"
+#include "sv_storage.hpp"
+#include "ordinal.hpp"
+#include "hap/hapwork.hpp"
 #include "sv_molecule.hpp"
 #include "sv_survey.hpp"
 #include "sv_paired_profile.hpp"
@@ -145,14 +148,20 @@ struct AllelePileup {
 struct SitePileup {
     static constexpr uint32_t maximum = 2000000000u;
     uint32_t mq_sum_ref = 0, cnt_d_ref = 0;
-    size_t alternate = 0;
     uint16_t ref_d_bin[8]{};
 };
 struct StrandPile {
-    std::vector<float> ref_weight;
-    std::vector<uint32_t> ref_count,span;
-    std::vector<double> wspan;
+    storage::Array<float> ref_weight;
+    storage::Array<uint32_t> ref_count,span;
+    storage::Array<double> wspan;
+    StrandPile() = default;
     explicit StrandPile(size_t n):ref_weight(n),ref_count(n),span(n),wspan(n) {}
+    void reset(size_t n) {
+        ref_weight.assign(n, 0.0f);
+        ref_count.assign(n, 0u);
+        span.assign(n, 0u);
+        wspan.assign(n, 0.0);
+    }
     void observe(size_t first,size_t last,double weight) {
         for(size_t j=first;j<last;++j)wspan[j]+=weight;
         for(size_t j=first;j<last;++j)if(span[j]<SitePileup::maximum)span[j]+=2;
@@ -233,11 +242,25 @@ struct ChunkResult {
     int64_t covered_bases = 0;
 };
 
+struct ReadMeta {
+    int64_t pos = -1, end = -1;
+    int64_t pos2 = -1, end2 = -1;
+    uint8_t strand = 0, strand2 = 0;
+    uint8_t mapq = 0, mapq2 = 0;
+    float nm_rate = 0.0f;
+    bool is_spliced = false;
+    bool additional = false;
+};
 struct WorkerHandles {
     junction::DepthGrid depth;
     SamFilePtr fp;
     HtsIdxPtr idx;
     FaidxPtr fai;
+    storage::Array<SitePileup> pile;
+    storage::Array<uint32_t> alternate;
+    std::array<StrandPile, 2> strands;
+    std::vector<uint32_t> total_dp;
+    storage::Ordinal<ReadMeta> reads_meta;
 };
 
 
@@ -697,6 +720,12 @@ struct Observed {
     // observation domain from the acquisition geometry, *before* looking
     // at any fitted alleles, likelihoods or report decisions. A registration
     // can rotate through a repeat; both cuts must lie inside a single span.
+    bool measured(std::int64_t a,std::int64_t b,std::int64_t add) const {
+        auto it=std::lower_bound(spans.begin(),spans.end(),b,
+                               [](auto x,auto y){return x.last<=y;});
+        return it!=spans.end() && it->first<a && b<it->last &&
+               it->read_length>=it->last-it->first+add;
+    }
     bool measures(const Edit& e) const {
         auto a=std::lower_bound(spans.begin(),spans.end(),e.start+e.removed,
                                [](auto x,std::int64_t y){return x.last<=y;});
@@ -714,6 +743,10 @@ inline HomologFit fit_interval(homolog::Active active,const std::string& ref,
     const auto x=active.region;
     HomologFit out;
     ContinuousSpan exposure(x,active.ends);
+    // A captured end cannot separate the two dosages if the intact
+    // sequence could not have reached both anchors. Estimate those
+    // intervals from the censored acquisition instead.
+    if(exposure.read_length<x.last-x.first)return out;
     homolog::Sample data(std::move(active.ends),haploid);
     if(data.molecules()<min_molecules) return out;
     out.measured=exposure;
@@ -812,7 +845,7 @@ inline Observed reconstruct(const CallConfig& cfg,const std::vector<ChunkSpec>& 
                 const auto& v=queries[id];
                 homolog::Interval fetch{std::max<std::int64_t>(0,c.beg-pad),std::min(c.clen,c.end+pad)};
                 auto chart=get_reference(io.fai.get(),c,fetch.first,fetch.last);
-                auto active=homolog::measure(shards[j].registry,v,io.fp.get(),io.idx.get(),region.tid,fetch,chart,c.axis);
+                auto active=homolog::measure(shards[j].registry,v,io.fp.get(),io.idx.get(),region.tid,fetch,chart,c.axis,pad,word_size(cm),c.chrom);
                 shards[j].registry={};
                 const auto lo=std::max<std::int64_t>(0,v.front().first-pad);
                 const auto hi=std::min(c.clen,v.back().last+pad);
@@ -1816,6 +1849,12 @@ inline Panel resolve(const CallConfig& cfg, const std::vector<ChunkSpec>& chunks
                 // linked ends test the implied sequence even if it is
                 // the only nomination. A span that already measures the
                 // complete tract is not censored.
+                // If both the full reference and proposed alternative
+                // can be read through the same anchored span, the full
+                // sequence fit owns that observation. A symbolic proxy
+                // would duplicate or contradict this measurement.
+                if((r.svtype=="INV" || r.svtype=="DUP") && r.end0>r.pos0 &&
+                   complete.measured(r.pos0+1,r.end0+1,r.svtype=="DUP"?r.end0-r.pos0:0))continue;
                 if(r.svtype=="DUP" && r.pos0>=0 && r.svlen>0 && r.end0<region.clen &&
                    r.end0-r.pos0==r.svlen && r.svlen<=2*halo(cm)) {
                     auto s=get_reference(fa.get(),region,r.pos0+1,r.end0+1);
@@ -1985,10 +2024,16 @@ inline ChunkResult process_chunk(
     size_t W = ref.size();
     win_end = win_beg + static_cast<int64_t>(W);
 
-    std::vector<SitePileup> pile(W);
-    std::array<StrandPile,2> strands{StrandPile(W),StrandPile(W)};
+    auto& pile = wh->pile;
+    auto& alternate_idx = wh->alternate;
+    auto& strands = wh->strands;
+    auto& total_dp = wh->total_dp;
+    if (cm.is_paired) pile.assign(W, SitePileup{}); else pile.clear();
+    alternate_idx.assign(W, 0u);
+    strands[0].reset(W);
+    strands[1].reset(W);
     std::deque<AllelePileup> alleles;
-    std::vector<uint32_t> total_dp(W, 0);
+    total_dp.assign(W, 0u);
     if (use_flow) {
         wh->depth.attach(fp_raw, idx_raw, fai_raw, chrom, tid, chrom_len, cm.depth_bin_size, axis);
         wh->depth.open(win_beg, ref);
@@ -1999,16 +2044,8 @@ inline ChunkResult process_chunk(
 
     static constexpr uint8_t STEP1C_MIN_MAPQ = 10;
     // Store BOTH mate intervals for paired-end templates so Cavity BP phases across the insert gap!
-    struct ReadMeta {
-        int64_t pos = -1, end = -1;
-        int64_t pos2 = -1, end2 = -1;
-        uint8_t strand = 0, strand2 = 0;
-        uint8_t mapq = 0, mapq2 = 0;
-        float nm_rate = 0.0f;
-        bool is_spliced = false;
-        bool additional = false;
-    };
-    std::vector<ReadMeta> reads_meta;
+    auto& reads_meta = wh->reads_meta;
+    reads_meta.reset();
     std::unordered_map<std::string, uint32_t> qname_to_id;
     struct ReadMismatch {
         uint32_t read_id;
@@ -2060,7 +2097,6 @@ inline ChunkResult process_chunk(
     };
     auto emit_pile_base = [&](uint32_t rid_e, size_t wi, int qb, int bq, int st_e, uint8_t mq_e,
                               uint32_t d_raw_e, bool in_span_e, bool is_half, bool record_mm_and_dp) {
-        auto& sp = pile[wi];
         double scale = is_half ? 0.5 : 1.0;
         uint32_t h_inc = is_half ? 1u : 2u;
         if (record_mm_and_dp && total_dp[wi]<SitePileup::maximum) ++total_dp[wi];
@@ -2075,7 +2111,8 @@ inline ChunkResult process_chunk(
         if (qb == rb) {
             if (side.ref_count[wi] < 2000000000u) side.ref_count[wi] += h_inc;
             side.ref_weight[wi] += w_obs;
-            if (record_mm_and_dp) {
+            if (record_mm_and_dp && cm.is_paired) {
+                auto& sp = pile[wi];
                 sp.mq_sum_ref += mq_e;
                 sp.cnt_d_ref++;
                 if (d_raw_e < 5000) {
@@ -2084,8 +2121,8 @@ inline ChunkResult process_chunk(
                 }
             }
         } else {
-            if (!sp.alternate) { alleles.emplace_back(); sp.alternate=alleles.size(); }
-            auto& alt=alleles[sp.alternate-1];
+            if (!alternate_idx[wi]) { alleles.emplace_back(); alternate_idx[wi]=static_cast<uint32_t>(alleles.size()); }
+            auto& alt=alleles[alternate_idx[wi]-1];
             auto& count=st_e ? alt.cnt_s1[qb] : alt.cnt_s0[qb];
             if (count < 2000000000u) count += h_inc;
             (st_e ? alt.wcnt_s1[qb] : alt.wcnt_s0[qb]) += w_obs;
@@ -2229,7 +2266,7 @@ inline ChunkResult process_chunk(
 
         if (use_decon && junction::homolog::Survey::eligible(b.get())) {
             const auto* measurement = qlen>library.k ? &library.reads.back() : nullptr;
-            survey.observe(b.get(),measurement,rid,context,{core_beg,core_end},library.k,cm.total_err_rate,
+            survey.observe(b.get(),measurement,rid,context,{core_beg,core_end},library.k,cm.total_err_rate,pad,chrom,axis,
                            [&](int64_t a,int64_t z){return read_ref(fai_raw,chrom,a,z,axis);});
         }
         if (use_flow) wh->depth.observe(b.get(), win_beg, ref);
@@ -2337,10 +2374,12 @@ inline ChunkResult process_chunk(
             for(int j=0;j<count;++j)side.ref_weight[a+j]+=row[qualities[j]][0].w;
             for(size_t j=a;j<stop;++j)if(side.ref_count[j]<SitePileup::maximum)side.ref_count[j]+=2;
             for(size_t j=a;j<stop;++j)if(total_dp[j]<SitePileup::maximum)++total_dp[j];
-            for(size_t j=a;j<stop;++j){pile[j].mq_sum_ref+=mapq;++pile[j].cnt_d_ref;}
             const auto left=std::max(first,aln_pos+smarg),right=std::min(first+count,aln_end-smarg);
             if(left<right)side.observe(left-win_beg,right-win_beg,full);
-            end_bins(pile.data()+a,raw_l_hclip+qp,count,raw_qlen);
+            if (cm.is_paired) {
+                for(size_t j=a;j<stop;++j){pile[j].mq_sum_ref+=mapq;++pile[j].cnt_d_ref;}
+                end_bins(pile.data()+a,raw_l_hclip+qp,count,raw_qlen);
+            }
         };
         int64_t rpos = aln_pos;
         int qpos = 0;
@@ -2490,10 +2529,9 @@ inline ChunkResult process_chunk(
 
     // 1A. Candidate SNPs
     for (size_t wi = 0; wi < W; ++wi) {
-        const auto& site = pile[wi];
-        if (total_dp[wi] < 2 || !site.alternate) continue;
+        if (total_dp[wi] < 2 || !alternate_idx[wi]) continue;
         const int rb = base2idx(ref[wi]);
-        auto& sp = alleles[site.alternate-1];
+        auto& sp = alleles[alternate_idx[wi]-1];
         sp.cnt_s0[rb] = strands[0].ref_count[wi];
         sp.cnt_s1[rb] = strands[1].ref_count[wi];
         sp.wcnt_s0[rb] = strands[0].ref_weight[wi];
@@ -2546,7 +2584,7 @@ inline ChunkResult process_chunk(
         // Trust Pass-0 PAVA-calibrated per-BQ error e0/e1 (already floored at 1e-4/3 in ChannelModel::e_sub_bq)!
 
         double mq_alt = (sp.mq_cnt_alt > 0) ? static_cast<double>(sp.mq_sum_alt) / sp.mq_cnt_alt : 60.0;
-        double mq_ref = (site.cnt_d_ref > 0) ? static_cast<double>(site.mq_sum_ref) / site.cnt_d_ref : 60.0;
+        double mq_ref = (cm.is_paired && pile[wi].cnt_d_ref > 0) ? static_cast<double>(pile[wi].mq_sum_ref) / pile[wi].cnt_d_ref : 60.0;
         double mq_pen = 0.0;
         bool mos_mq_ok = true;
 
@@ -2758,7 +2796,7 @@ inline ChunkResult process_chunk(
                 cc, cm.e_hom_sub_emp, cl.allow_mosaic, 0.0,
                 false, cm.k_het_emp, cm.k_hom_emp, 7.0, site_pl, cl.log_end_bf
             );
-            if (!cl.alt_d_raw.empty() && cl.pos0 >= win_beg && cl.pos0 < win_end) {
+            if (cm.is_paired && !cl.alt_d_raw.empty() && cl.pos0 >= win_beg && cl.pos0 < win_end) {
                 size_t wi_e = static_cast<size_t>(cl.pos0 - win_beg);
                 int m_ref_e = static_cast<int>(pile[wi_e].cnt_d_ref);
                 if (m_ref_e >= 1) {
@@ -3063,7 +3101,16 @@ inline void collect_sv_calls_only(
             contigs_out.push_back({hdr->target_name[t], std::min<int64_t>(hdr->target_len[t], rlen)});
         }
     }
-    auto schedule = junction::tile_schedule(chunks, fp.get(), idx.get(), cfg.threads);
+    std::vector<hap::Charge> tile_charges(chunks.size(), 1);
+    const int64_t pad_sv = cm_out.is_paired ? 2000 : 10000;
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        const auto& c = chunks[i];
+        const int64_t lo = std::max<int64_t>(0, c.beg - pad_sv);
+        const int64_t hi = std::min<int64_t>(c.clen, c.end + pad_sv);
+        const int64_t nlo = c.axis.flip ? std::max<int64_t>(0, c.axis.length - hi) : lo;
+        const int64_t nhi = c.axis.flip ? std::min<int64_t>(c.axis.length, c.axis.length - lo) : hi;
+        tile_charges[i] = hap::volume(fp.get(), idx.get(), c.tid, nlo, nhi);
+    }
     fai.reset(); idx.reset(); hdr.reset(); fp.reset();
     if (chunks.empty()) return;
 
@@ -3076,9 +3123,6 @@ inline void collect_sv_calls_only(
         ranges.push_back({i, j});
         i = j;
     }
-    std::stable_sort(schedule.begin(), schedule.end(), [&](size_t a, size_t b) {
-        return chunks[a].tid < chunks[b].tid;
-    });
     const int nt_call = std::max(1, cfg.threads);
     std::vector<WorkerHandles> handles(nt_call);
     for (const auto& range : ranges) {
@@ -3090,6 +3134,7 @@ inline void collect_sv_calls_only(
         std::vector<int64_t> chunk_cov(n, 0);
         std::exception_ptr worker_exc = nullptr;
         std::atomic<bool> worker_failed{false};
+        hap::Dispatch sv_dispatch({tile_charges.begin() + first, tile_charges.begin() + last}, nt_call);
 
         #pragma omp parallel num_threads(nt_call)
         {
@@ -3103,13 +3148,13 @@ inline void collect_sv_calls_only(
             } catch (...) {
                 #pragma omp critical(chiasm_sv_err)
                 {
-                    if (!worker_exc) { worker_exc = std::current_exception(); worker_failed.store(true, std::memory_order_relaxed); }
+                    if (!worker_exc) { worker_exc = std::current_exception(); worker_failed.store(true, std::memory_order_relaxed); sv_dispatch.abort(); }
                 }
             }
-            #pragma omp for schedule(dynamic, 1)
-            for (size_t tile = first; tile < last; ++tile) {
-                const size_t ci = schedule[tile], local = ci - first;
-                if (worker_failed.load(std::memory_order_relaxed)) continue;
+            while (!worker_failed.load(std::memory_order_relaxed)) {
+                auto ticket = sv_dispatch.take();
+                if (!ticket) break;
+                const size_t local = ticket.index, ci = first + local;
                 try {
                     ChunkResult cr = process_chunk(
                         cfg.bam_path, cfg.ref_path,
@@ -3122,7 +3167,7 @@ inline void collect_sv_calls_only(
                 } catch (...) {
                     #pragma omp critical(chiasm_sv_err)
                     {
-                        if (!worker_exc) { worker_exc = std::current_exception(); worker_failed.store(true, std::memory_order_relaxed); }
+                        if (!worker_exc) { worker_exc = std::current_exception(); worker_failed.store(true, std::memory_order_relaxed); sv_dispatch.abort(); }
                     }
                 }
             }
@@ -3166,12 +3211,14 @@ inline void collect_sv_calls_only(
         for (int64_t c : chunk_cov) cov_bases_out += c;
         auto part = junction::resolve(cfg, {chunks.begin() + first, chunks.begin() + last},
                                       std::move(structural), cm_out);
+        std::vector<junction::Shard>().swap(structural);
         sv_gate_open_out |= part.gate.gate_open;
         for (size_t k = 0; k < part.passed.size(); ++k) {
             for (auto& r : part.passed[k]) {
                 sv_out.push_back(std::move(r));
             }
         }
+        hap::release_unused_pages();
     }
     handles.clear();
 }

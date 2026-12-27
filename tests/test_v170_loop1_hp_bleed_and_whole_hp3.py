@@ -48,6 +48,11 @@ def test_v170_whole_3bp_hp_deletion_and_hom_hp_single_ref_bleed(tmp_path: pathli
         s[p] = "C"
         s[p + 1 : p + 15] = ["A"] * 14
         s[p + 15] = "G"
+    # runs of the same length that have not changed: if all runs of a length looked shorter, the machine would be to blame
+    for p in [2450 + i * 900 for i in range(20)] + [22500 + i * 1000 for i in range(10)]:
+        s[p] = "C"
+        s[p + 1 : p + 15] = ["A"] * 14
+        s[p + 15] = "G"
     seq = "".join(s)
     fa = tmp_path / "r.fa"
     fa.write_text(f">chr1\n{seq}\n")

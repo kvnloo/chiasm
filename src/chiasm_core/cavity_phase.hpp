@@ -7,6 +7,7 @@
 #include <map>
 #include <numeric>
 #include <vector>
+#include "sv_storage.hpp"
 #include "stats.hpp"
 
 namespace chiasm {
@@ -33,7 +34,7 @@ struct CavityResult {
         int64_t ps_id = -1;  // phase block anchor position (1-based)
 
     };
-    std::vector<LocusCavity> loci;
+    storage::Array<LocusCavity> loci;
     std::vector<float> read_p_h0;
     std::vector<int64_t> read_ps_id;
 };

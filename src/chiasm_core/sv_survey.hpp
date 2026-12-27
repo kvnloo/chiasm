@@ -3,6 +3,9 @@
 #include "aligned.hpp"
 #include <htslib/sam.h>
 #include <span>
+#include <charconv>
+#include <compare>
+#include <unordered_set>
 
 namespace chiasm::junction::homolog {
 
@@ -16,7 +19,8 @@ struct Interval {
 struct Event {
     Interval range, extent;
     size_t id;
-    std::int64_t cut;
+    std::int64_t cut,delta=0;
+    std::string changed;
 };
 
 // A long change admits many equivalent rotations. Score extensions in
@@ -78,7 +82,13 @@ inline Event positions(std::string_view ref,int k,double e,std::int64_t begin,st
     };
     auto l=std::max<std::int64_t>(0,begin-extend(-1)-k);
     auto r=std::min<std::int64_t>(ref.size(),end+extend(1)+k);
-    return {{l,r},{std::min(l,span.first),std::max(r,span.last)},name,begin};
+    // k-words not present as an unmodified exterior word in the new
+    // spelling. Every word of this string intersects the altered tract
+    // or the join left by a deletion.
+    auto start=std::max<std::int64_t>(0,begin+1-k);
+    std::string v(ref.substr(start,begin-start));
+    v.append(alt);v.append(ref.substr(end,k-1));
+    return {{l,r},{std::min(l,span.first),std::max(r,span.last)},name,begin,end-begin,std::move(v)};
 }
 
 // A direct change requires the same minimum number of independent
@@ -86,7 +96,7 @@ inline Event positions(std::string_view ref,int k,double e,std::int64_t begin,st
 // overlapping ends at the same cut; track its multiplicity explicitly.
 inline std::vector<Interval> coincident(const std::vector<Event>& v) {
     std::vector<std::tuple<std::int64_t,size_t,int>> edges; edges.reserve(2*v.size());
-    for(auto t:v) {
+    for(const auto& t:v) {
         edges.emplace_back(t.range.first,t.id,1);
         edges.emplace_back(t.range.last,t.id,-1);
     }
@@ -112,9 +122,10 @@ inline std::vector<Interval> coincident(const std::vector<Event>& v) {
 // as far as the observed molecules extend.
 class Neighbors {
     const int k;
+    std::string_view sequence;
     std::vector<std::int64_t> prev,next;
 public:
-    Neighbors(std::string_view s,int w):k(w),prev(s.size(),-1),next(s.size(),std::int64_t(s.size())) {
+    Neighbors(std::string_view s,int w):k(w),sequence(s),prev(s.size(),-1),next(s.size(),std::int64_t(s.size())) {
         // One position is sufficient for a key. At most half full; only
         // literal equality links occurrences, even if hashes collide.
         std::vector<std::int64_t> last(std::bit_ceil(s.size()*2),-1);
@@ -131,12 +142,18 @@ public:
             last[h]=i;
         }
     }
-    Interval expand(Interval changes,Interval extent) const {
+    Interval expand(Interval changes,Interval extent,const std::vector<std::string_view>& variants) const {
         auto [lo,hi]=extent;
         if(hi-lo<k) return extent;
         auto i=std::min(changes.first,hi-k),j=std::max(changes.last,lo+k);
-        while(i>lo && (prev[i]>=lo || next[i]<=hi-k)) --i;
-        while(j<hi && (prev[j-k]>=lo || next[j-k]<=hi-k)) ++j;
+        std::unordered_set<std::string_view> alternative;
+        for(auto s:variants) for(std::size_t x=0;x+k<=s.size();++x)
+            alternative.insert(s.substr(x,k));
+        auto overlaps=[&](std::int64_t x){
+            return prev[x]>=lo || next[x]<=hi-k || alternative.contains(sequence.substr(x,k));
+        };
+        while(i>lo&&overlaps(i))--i;
+        while(j<hi&&overlaps(j-k))++j;
         return {i,j};
     }
 };
@@ -148,6 +165,7 @@ struct Span {
 struct Neighborhood {
     Interval range,extent;
     std::int64_t owner=std::numeric_limits<std::int64_t>::max();
+    std::vector<std::string_view> variants;
 };
 // Form the shared cores before collecting their outer contexts. An
 // alignment that brings multiple events into a core still contributes
@@ -163,6 +181,7 @@ inline std::vector<Neighborhood> neighborhoods(const std::vector<Event>& events)
         for(;it!=core.end() && it->first<e.range.last;++it) {
             auto& q=out[it-core.begin()];
             q.range.include(e.range);q.extent.include(e.extent);
+            q.variants.push_back(e.changed);
             q.owner=std::min(q.owner,e.cut);
         }
     }
@@ -183,7 +202,7 @@ std::vector<Span> windows(const std::vector<Event>& events,int k,std::int64_t ti
         Neighbors index(ref,k);
         for(;i<j;++i) {
             auto& a=v[i];
-            auto s=index.expand(a.range.shifted(-cover.first),a.extent.shifted(-cover.first));
+            auto s=index.expand(a.range.shifted(-cover.first),a.extent.shifted(-cover.first),a.variants);
             a.range=s.shifted(cover.first);
         }
     }
@@ -205,6 +224,7 @@ struct Alignment {
     std::int64_t first,last;
     std::string_view bases;
     std::span<const std::uint32_t> cigar;
+    std::span<const Interval> unplaced;
     Alignment(const bam1_t* b,std::int64_t origin,std::string_view s):
         first(b->core.pos-origin),last(bam_endpos(b)-origin),bases(s),
         cigar(bam_get_cigar(b),b->core.n_cigar) {}
@@ -260,6 +280,12 @@ struct Alignment {
 
     bool spell(Interval r,std::string& out) const {
         if(r.first<first || r.last>last || r.first>=r.last) return false;
+        // A transition between exact supplementary landmarks does
+        // not localize a cut in its interior. A literal observation
+        // crossing the entire unsupported interval is still defined.
+        for(auto [a,b]:unplaced) {
+            if((a<=r.first && r.first<b)||(a<r.last && r.last<=b))return false;
+        }
         out.clear();
         std::int64_t p=first;
         int q=0;
@@ -327,7 +353,7 @@ struct Registry {
     void collect(std::vector<Event>& all,std::unordered_map<std::string_view,size_t>& index) const {
         std::vector<size_t> remap(names.size());
         for(const auto& [name,id]:names) remap[id]=index.try_emplace(name,index.size()).first->second;
-        for(auto c:events) { c.id=remap[c.id]; all.push_back(c); }
+        for(const auto& c:events) { all.push_back(c); all.back().id=remap[c.id]; }
     }
 };
 // Minimal containing intervals of surveyed SV events: a read that does not
@@ -354,7 +380,159 @@ public:
         return q != ranges.end() && q->last <= end;
     }
 };
+// A supplementary alignment recovers coordinates of a clipped arm of
+// this primary observation. Match its full physical length and orientation
+// before checking any letter. Reversing the input also reverses the SA
+// path; hard-clipped letters participate in coordinates, never inference.
+class Arms {
+    using I=std::int64_t;
+    using S=std::string_view;
+    struct Run {
+        I r; int q,size;
+        auto operator<=>(const Run&) const=default;
+    };
+    std::vector<std::uint32_t> ops;
+    std::vector<Interval> unknown;
+    struct Chain {
+        std::vector<Run> zero;
+        I length=0;
+        void offer(Chain& x) {
+            if(length<x.length || (length==x.length && x.zero<zero))std::swap(*this,x);
+        }
+        void add(I a,I b,int n,int k){
+            if(n>=k){zero.push_back({a,int(b),n});length+=n;}
+        }
+    };
+    static bool integer(S s,I& n){
+        auto end=s.data()+s.size();
+        auto [q,ec]=std::from_chars(s.data(),end,n);
+        return ec==std::errc{}&&q==end;
+    }
+    struct Op { int n; char type; };
+    static void segment(S rec,const bam1_t* b,const Alignment& m,int left,int right,
+                        S ref,I off,I pad,int k,S name,const Axis& axis,Chain& before,Chain& after){
+        std::array<S,5> fields;
+        for(auto& x:fields){
+            auto end=rec.find(',');if(!end||end==S::npos)return;
+            x=rec.substr(0,end);rec.remove_prefix(end+1);
+        }
+        I r=0,mq=0,nm=0;
+        if(fields[0]!=name||!integer(fields[1],r)||r<1||r>axis.length||
+           !integer(fields[4],mq)||mq<=0||mq>255||!integer(rec,nm)||nm<0||
+           (fields[2]!="+"&&fields[2]!="-"))return;
+        if(bool(fields[2]=="-")!=bool(bool(b->core.flag&BAM_FREVERSE)!=axis.flip))return;
+        --r;
+        const I h0=bam_cigar_op(m.cigar.front())==BAM_CHARD_CLIP?bam_cigar_oplen(m.cigar.front()):0;
+        const I h1=bam_cigar_op(m.cigar.back())==BAM_CHARD_CLIP?bam_cigar_oplen(m.cigar.back()):0;
+        const I full=h0+I(m.bases.size())+h1;
+        auto c=fields[3];I length=0,query=0;
+        std::vector<Op> path;
+        while(!c.empty()){
+            int n=0;
+            auto [q,ec]=std::from_chars(c.data(),c.data()+c.size(),n);
+            if(ec!=std::errc{}||n<=0||q==c.data()+c.size())return;
+            char op=*q;
+            if(op=='M'||op=='='||op=='X'){query+=n;length+=n;}
+            else if(op=='D')length+=n;
+            else if(op=='I'||op=='H'||op=='S')query+=n;
+            else return; // in particular never bridge a reference skip
+            if(length>axis.length-r||query>full)return;
+            path.push_back({n,op});c.remove_prefix(q-c.data()+1);
+        }
+        if(query!=full||!length)return;
+        // The only legal clips are terminal soft clips, optionally
+        // surrounded by terminal hard clips. Never interpolate one.
+        for(size_t i=0;i<path.size();++i) {
+            if(path[i].type=='H' && i && i+1<path.size())return;
+            if(path[i].type=='S' && i && i+1<path.size() &&
+               !(i==1 && path.front().type=='H') &&
+               !(i+2==path.size() && path.back().type=='H'))return;
+        }
+        if(axis.flip){std::reverse(path.begin(),path.end());r=axis.length-r-length;}
+        if(r>=m.last+pad||r+length<=m.first-pad)return;
+        Chain front,back;
+        I q=-h0;
+        for(auto [n,op]:path){
+            if(op=='M'||op=='='||op=='X'){
+                I lo=std::max({I(0),-q,off-r,m.first-pad-r});
+                I hi=std::min({I(n),I(m.bases.size())-q,off+I(ref.size())-r,m.last+pad-r});
+                auto add=[&](I i,I end,Chain& chain){
+                    int run=0;
+                    for(;i<end;++i){
+                        const char u=ref[r+i-off],v=m.bases[q+i];
+                        if(u==v&&u!='N')++run;
+                        else if(run){chain.add(r+i-run,q+i-run,run,k);run=0;}
+                    }
+                    if(run)chain.add(r+i-run,q+i-run,run,k);
+                };
+                add(lo,std::min({hi,m.first-r,I(left)-q}),front);
+                add(std::max({lo,m.last-r,I(right)-q}),hi,back);
+                r+=n;q+=n;
+            }else if(op=='D')r+=n;
+            else q+=n;
+        }
+        before.offer(front);after.offer(back);
+    }
+    void emit(I n,int op) {
+        constexpr I high=std::numeric_limits<std::uint32_t>::max()>>BAM_CIGAR_SHIFT;
+        while(n>0){auto s=std::min(n,high);ops.push_back(bam_cigar_gen(std::uint32_t(s),op));n-=s;}
+    }
+    void through(Run& at,I r,int q) {
+        if(q<at.q || r<at.r)throw std::logic_error("Noncollinear read landmarks");
+        if(r-at.r!=q-at.q && r>at.r)unknown.push_back({at.r,r});
+        if(r-at.r==q-at.q)emit(q-at.q,BAM_CMATCH);
+        else {emit(q-at.q,BAM_CINS);emit(r-at.r,BAM_CDEL);}
+        at={r,q,0};
+    }
+    void advance(Run& at,std::vector<Run>& v){
+        for(auto x:v){
+            through(at,x.r,x.q);
+            emit(x.size,BAM_CMATCH);
+            at={x.r+x.size,x.q+x.size,0};
+        }
+    }
+public:
+    static int clip(std::span<const std::uint32_t> ops,bool right) {
+        for(int j=0;j<int(ops.size());++j) {
+            auto op=ops[right?ops.size()-j-1:j];
+            if(bam_cigar_op(op)==BAM_CHARD_CLIP)continue;
+            return bam_cigar_op(op)==BAM_CSOFT_CLIP?int(bam_cigar_oplen(op)):0;
+        }
+        return 0;
+    }
+    void extend(Alignment& m,S ref,I off,I pad,int k,const bam1_t* b,S name,const Axis& view){
+        int n=int(m.bases.size()),l=clip(m.cigar,false),t=clip(m.cigar,true);
+        if(std::max(l,t)<k||n<2*k||I(l)+t>=n)return;
+        auto* tag=bam_aux_get(b,"SA");if(!tag||*tag!='Z')return;
+        const char* text=bam_aux2Z(tag);if(!text)return;
+        const char* endtag=reinterpret_cast<const char*>(b->data+b->l_data);
+        const char* stop=std::find(text,endtag,'\0');
+        if(stop==endtag)return;
+        Chain a,z;
+        for(S records(text,stop-text);!records.empty();){
+            auto end=records.find(';');
+            segment(records.substr(0,end),b,m,l,n-t,ref,off,pad,k,name,view,a,z);
+            if(end==records.npos)break;
+            records.remove_prefix(end+1);
+        }
+        auto& left=a.zero;auto& right=z.zero;
+        if(left.empty()&&right.empty())return;
+        ops.clear();unknown.clear();
+        if(left.empty())emit(l,BAM_CSOFT_CLIP);
+        else {
+            Run p=left.front();emit(p.q,BAM_CSOFT_CLIP);
+            advance(p,left);through(p,m.first,l);m.first=left.front().r;
+        }
+        for(auto c:m.cigar)if(bam_cigar_op(c)!=BAM_CSOFT_CLIP&&bam_cigar_op(c)!=BAM_CHARD_CLIP)ops.push_back(c);
+        Run p{m.last,n-t,0};
+        advance(p,right);
+        emit(n-p.q,BAM_CSOFT_CLIP);m.last=p.r;
+        m.cigar=ops;m.unplaced=unknown;
+    }
+};
+
 class Survey {
+    Arms arms;
     Registry data;
     std::vector<std::uint32_t> physical;
 public:
@@ -364,24 +542,35 @@ public:
     }
     template<class Fetch>
     void observe(const bam1_t* b,const Read* observed,std::uint32_t row,Context& buffer,
-                 Interval core,int k,double e,Fetch fetch) {
+                 Interval core,int k,double e,std::int64_t pad,const std::string& chrom,const Axis& axis,Fetch fetch) {
         if(!eligible(b)) return;
         physical.push_back(row);
         // A complete registration needs two disjoint exact flanks.
         if(!observed || observed->exact || b->core.l_qseq<2*k) return;
-        const std::int64_t a=b->core.pos,z=bam_endpos(b);
-        if(a+k>=core.last || z-k<core.first || std::max<std::int64_t>(z-a,b->core.l_qseq)<2*k+min_size) return;
-        auto [origin,ref]=buffer.region(a-k,z+k,fetch);
-        Alignment m(b,origin,observed->bases);
+        Alignment m(b,0,observed->bases);
+        arms.extend(m,buffer.reference,buffer.origin,pad,k,b,chrom,axis);
+        if(m.first+k>=core.last || m.last-k<core.first || std::max<std::int64_t>(m.last-m.first,b->core.l_qseq)<2*k+min_size) return;
+        auto [origin,ref]=buffer.region(m.first-k,m.last+k,fetch);
+        m.first-=origin;m.last-=origin;
         size_t before=data.events.size();
         m.changes(ref,k,e,0,data.events);
         size_t valid=before;
         for(size_t i=before;i<data.events.size();++i) {
-            auto q=data.events[i];q.cut+=origin;
+            auto q=std::move(data.events[i]);q.cut+=origin;
+            // A second genomic segment may confirm flanks of a
+            // primary junction, but is not a second primary chart.
+            if(q.cut+q.delta<b->core.pos || q.cut>bam_endpos(b))continue;
             if(!core.contains(q.cut)) continue;
             q.range=q.range.shifted(origin);
             q.extent=q.extent.shifted(origin);
-            data.events[valid++]=q;
+            // Discovery and localization do not borrow one another's
+            // address. Include a fresh word on the outside of the
+            // complete support interval when the earlier word was used
+            // for nomination. Use the resulting interval throughout.
+            q.range.first=std::max<std::int64_t>(0,q.range.first-k);
+            q.range.last=std::min<std::int64_t>(buffer.cap,q.range.last+k);
+            q.extent.include(q.range);
+            data.events[valid++]=std::move(q);
         }
         data.events.resize(valid);
         if(valid==before) return;
@@ -407,7 +596,8 @@ public:
 // retrieve bases and update phase by ordinal instead of retaining all reads.
 inline std::vector<Active> measure(const Registry& registry,const std::vector<Interval>& queries,
                                    samFile* fp,hts_idx_t* index,int tid,Interval fetch,
-                                   std::string_view chart, Axis view) {
+                                   std::string_view chart, Axis view,std::int64_t pad,int k,const std::string& chrom) {
+    Arms arms;
     std::vector<Active> out;
     for(auto r:queries) out.push_back({r,{}});
     if(out.empty()) return out;
@@ -425,12 +615,18 @@ inline std::vector<Active> measure(const Registry& registry,const std::vector<In
             block=registry.marks[mark].block;phase=registry.marks[mark++].phase;
         }
         ++row;
-        auto first=std::lower_bound(out.begin(),out.end(),b->core.pos,
+        const std::span<const std::uint32_t> raw(bam_get_cigar(b.get()),b->core.n_cigar);
+        auto start=b->core.pos-(Arms::clip(raw,false)>=k?pad:0);
+        auto end=bam_endpos(b.get())+(Arms::clip(raw,true)>=k?pad:0);
+        auto first=std::lower_bound(out.begin(),out.end(),start,
                        [](const auto& a,std::int64_t x){return a.region.first<x;});
-        if(first==out.end() || first->region.last>bam_endpos(b.get())) continue;
+        if(first==out.end() || first->region.last>end) continue;
         equivalent::reduce(b.get(),chart,fetch.first);
         auto bases=bases_of(b.get());
         Alignment m(b.get(),0,bases);
+        arms.extend(m,chart,fetch.first,pad,k,b.get(),chrom,view);
+        while(first!=out.end() && first->region.first<m.first) ++first;
+        if(first==out.end() || first->region.last>m.last)continue;
         size_t name=names.try_emplace(bam_get_qname(b.get()),names.size()).first->second;
         const int strand=bool(b->core.flag&BAM_FREVERSE);
         for(;first!=out.end() && first->region.last<=m.last;++first) {

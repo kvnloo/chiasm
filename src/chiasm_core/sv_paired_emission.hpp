@@ -1,5 +1,6 @@
 #pragma once
 #include "sv_placement.hpp"
+#include <unordered_set>
 
 namespace chiasm::junction::fragment {
 
@@ -77,52 +78,63 @@ public:
 // all distinct starts with two words of each bit plane before the full
 // Packed comparison. This changes only throughput, never the distance.
 struct Prefixes {
-    struct Bits { std::uint64_t lo=0,hi=0; };
-    struct Block { Bits bits; std::uint64_t mask=0; };
-    struct Word { Bits a,b; };
-    std::vector<Word> prefix;
+    using Bits=letters::Plane;
+    using Word=letters::Word;
+    static constexpr size_t width=512/letters::bits;
+    struct alignas(64) Row {Word a[width]{},b[width]{},c[width]{},d[width]{};};
+    std::vector<Row> bank;
+    size_t count=0;
     std::vector<int> hits;
-    static Block encode(std::string_view s,size_t start) {
-        Block q;
-        for(size_t i=start;i<std::min(s.size(),start+64);++i) {
-            const int c=base2idx(s[i]);
-            if(c<0) continue;
-            const auto bit=std::uint64_t(1)<<(i-start);
-            q.mask|=bit;
-            if(c&1) q.bits.lo|=bit;
-            if(c&2) q.bits.hi|=bit;
-        }
-        return q;
+    void add(const Packed& text,size_t start){
+        auto [a,b]=text.planes(start);auto [c,d]=text.planes(start+letters::bits);
+        const size_t i=count%width;
+        if(!i)bank.emplace_back();
+        auto& w=bank.back();w.a[i]=a;w.b[i]=b;w.c[i]=c;w.d[i]=d;++count;
     }
-    void add(const Packed& text,size_t start) {
-        auto [a,b]=text.planes(start);
-        auto [c,d]=text.planes(start+64);
-        // The query's masks ignore all letters outside its own length.
-        prefix.push_back({{a,b},{c,d}});
-    }
-#if defined(__GNUC__) || defined(__clang__)
-    __attribute__((always_inline))
-#endif
-    static inline void scan(const Word* w,size_t n,Block a,Block b,int bound,std::vector<int>& out) {
-        for(size_t i=0;i<n;++i) {
-            auto x=((w[i].a.lo^a.bits.lo)|(w[i].a.hi^a.bits.hi))&a.mask;
-            auto y=((w[i].b.lo^b.bits.lo)|(w[i].b.hi^b.bits.hi))&b.mask;
-            if(std::popcount(x)+std::popcount(y)<=bound) out.push_back(int(i));
+    void direct(Bits x,Bits y,int bound){
+        for(size_t j=0;j<count;++j){
+            const auto& w=bank[j/width];const size_t i=j%width;
+            const auto a=((w.a[i]^x.low)|(w.b[i]^x.high))&x.known;
+            const auto b=((w.c[i]^y.low)|(w.d[i]^y.high))&y.known;
+            if(std::popcount(a)+std::popcount(b)<=bound)hits.push_back(int(j));
         }
     }
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    __attribute__((target("popcnt")))
-    static void fast(const Word* w,size_t n,Block a,Block b,int bound,std::vector<int>& out) {
-        scan(w,n,a,b,bound,out);
+    __attribute__((target("popcnt"))) void hardware(Bits x,Bits y,int bound){direct(x,y,bound);}
+#if defined(__AVX512VPOPCNTDQINTRIN_H_INCLUDED) || defined(__AVX512VPOPCNTDQINTRIN_H)
+    __attribute__((target("avx512f,avx512vpopcntdq"))) void packets(Bits x,Bits y,int bound){
+        const auto xa=_mm512_set1_epi64(x.low),xb=_mm512_set1_epi64(x.high),xm=_mm512_set1_epi64(x.known);
+        const auto yc=_mm512_set1_epi64(y.low),yd=_mm512_set1_epi64(y.high),ym=_mm512_set1_epi64(y.known);
+        const auto limit=_mm512_set1_epi64(bound);
+        size_t base=0;
+        for(const auto& p:bank){
+            auto a=_mm512_xor_si512(xa,_mm512_load_si512(p.a));
+            auto b=_mm512_xor_si512(xb,_mm512_load_si512(p.b));
+            auto c=_mm512_xor_si512(yc,_mm512_load_si512(p.c));
+            auto d=_mm512_xor_si512(yd,_mm512_load_si512(p.d));
+            auto low=_mm512_popcnt_epi64(_mm512_and_si512(xm,_mm512_or_si512(a,b)));
+            auto high=_mm512_popcnt_epi64(_mm512_and_si512(ym,_mm512_or_si512(c,d)));
+            auto total=_mm512_add_epi64(low,high);
+            unsigned take=_mm512_cmp_epi64_mask(total,limit,_MM_CMPINT_LE);
+            while(take){
+                const size_t j=base+std::countr_zero(take);
+                if(j>=count)return;
+                hits.push_back(int(j));take&=take-1;
+            }
+            base+=width;
+        }
     }
 #endif
-    void select(std::string_view s,int bound) {
-        hits.clear();
-        const auto a=encode(s,0),b=encode(s,64);
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        if(__builtin_cpu_supports("popcnt")) return fast(prefix.data(),prefix.size(),a,b,bound,hits);
 #endif
-        scan(prefix.data(),prefix.size(),a,b,bound,hits);
+    void select(std::string_view s,int bound){
+        hits.clear();auto a=Bits::at(s,0),b=Bits::at(s,letters::bits);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__AVX512VPOPCNTDQINTRIN_H_INCLUDED) || defined(__AVX512VPOPCNTDQINTRIN_H)
+        if(__builtin_cpu_supports("avx512f")&&__builtin_cpu_supports("avx512vpopcntdq"))return packets(a,b,bound);
+#endif
+        if(__builtin_cpu_supports("popcnt"))return hardware(a,b,bound);
+#endif
+        direct(a,b,bound);
     }
 };
 // Probability that an observed mismatch count was generated by the

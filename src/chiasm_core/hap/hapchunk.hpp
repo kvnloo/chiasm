@@ -5,6 +5,10 @@
 #include "../aligned.hpp"
 #include <bit>
 #include <functional>
+#include <atomic>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 namespace hap {
 
 // Number of other places of the reference that a read fits as well as the one where it lies, from the tag XA (contig, position, CIGAR and number of
@@ -213,7 +217,6 @@ inline bool load_chunk(Files& F, int tid, int beg, int end, int pad, ChunkData& 
         std::copy(m.begin(), m.end(), r.m.begin());
         r.s = C.store.take<uint8_t>(nq);
         r.q = C.store.take<uint8_t>(nq);
-        r.z = C.store.take<uint8_t>(nq);
         for (int i = 0; i < nq / 2; ++i) std::memcpy(&r.s[2 * i], &TWO[sq[i]], 2);
         if (nq & 1) r.s[nq - 1] = TWO[sq[nq / 2]][0];
         for (int i = 0; i < nq; ++i) r.q[i] = bq[i] == 255 ? 25 : std::min<uint8_t>(93, bq[i]);
@@ -403,6 +406,7 @@ struct Engine {
     std::vector<int16_t> fw, rv;
     Fitter fitter;
     std::vector<Call> calls;
+    Store zstore;
     Mers* mers = nullptr;
     Engine(const Model& m, const GPrior& g) : md(m), gp(g), fitter(m) {}
     static double stay(const Model& md, int cls, int c) {
@@ -470,8 +474,8 @@ struct Engine {
     // the lengths of variants fall with the power 1.6, those of errors as gaps do in the reads. Which bases are inserted tells nothing: whatever put
     // them there, the first read that shows them had to show some
     // 2.286: sum of the powers
-    double gap_law(const Ev& e, bool err) const {
-        const int L = e.rl ? e.rl : (int)e.alt.size();
+    double gap_law(const Ev& e, bool err) const { return gap_law(e.rl ? e.rl : (int)e.alt.size(), err); }
+    double gap_law(int L, bool err) const {
         return std::log(0.5) + (err ? std::log1p(-md.ge) + (L - 1) * std::log(md.ge) : -1.6 * std::log((double)L) - std::log(2.286));
     }
     double ev_lp(const ChunkData& C, const Ev& e) const {
@@ -485,9 +489,152 @@ struct Engine {
             const Tract& T = C.tr[t];
             int cp = std::min(KC - 1, (T.e - T.s) / T.u), d = L / T.u;
             const int k = e.rl ? -d : d, pc = pair_class(T.u, C.rb[T.s]);
-            if (d <= TG && cp + k >= 0) best = std::max(best, std::log(gp.one(pc, cp) * gp.step[pc][cp][TG + k] + 1e-12));
+            best = std::max(best, unit_lp(pc, cp, k));
         }
         return best;
+    }
+    // log-odds of one change of a repeat of c copies by k copies on one copy of the genome
+    double unit_lp(int pc, int c, int k) const {
+        return std::abs(k) <= TG && c + k >= 0 ? std::log(gp.one(pc, c) * gp.step[pc][c][TG + k] + 1e-12) : NEG;
+    }
+    // log-odds that one change, on one copy of the genome, has turned the sequence x into y: a substitution, or bases that are lost or gained, as units
+    // of a repeat or otherwise
+    double step_lp(const std::vector<uint8_t>& x, const std::vector<uint8_t>& y) const {
+        const int n = (int)x.size(), m = (int)y.size(), l = std::min(n, m);
+        int i = 0, j = 0;
+        while (i < l && x[i] == y[i]) ++i;
+        while (j < l - i && x[n - 1 - j] == y[m - 1 - j]) ++j;
+        const int lost = n - i - j, won = m - i - j, len = lost + won;
+        if (lost == 1 && won == 1) {
+            const int k = Model::mut_class(i > 0 ? x[i - 1] : 4, x[i], i + 1 < n ? x[i + 1] : 4, y[i]);
+            return std::log(md.pi_snp / 3 / (1 + md.r_hom) * (k < 0 ? 1.0 : md.mut[k]));
+        }
+        if ((lost && won) || !len) return NEG;
+        Tract R{0, 0, 0};
+        for (auto& T : find_tracts(x.data(), n, {{std::max(0, i - 1), std::min(n, i + 1)}})) {
+            if (len % T.u || i < T.s || i + lost > T.e || T.e - T.s < R.e - R.s || (T.e - T.s == R.e - R.s && T.u >= R.u)) continue;
+            bool pure = true;
+            for (int k = 0; k < won && pure; ++k) pure = y[i + k] == x[T.s + (i - T.s + k) % T.u];
+            if (pure) R = T;
+        }
+        const double any = std::log(md.pi_indel / (1 + md.r_hom)) + gap_law(len, false);
+        return R.u ? std::max(any, unit_lp(pair_class(R.u, x[R.s]), std::min(KC - 1, (R.e - R.s) / R.u), (won - lost) / R.u)) : any;
+    }
+    // A place of a window: changes that touch each other or the same repeat. at: what every haplotype has there, 0 for the reference; of n such
+    // alleles, pair: log-odds that the two copies have these two, by: that one change after the other has turned the first into the second
+    struct Locus {
+        int n = 1;
+        std::vector<int> at;
+        std::vector<double> pair, by;
+    };
+    // An allele can have come about in several ways: by the changes that it is written with; from the reference with one repeat changed, by one more
+    // change; from other alleles of the place, by one more change each. And two copies that both have changed, but not alike, may have shared what one of them
+    // has before one more change made the other. The likeliest way stands for all. `all`: the changes, in order; alp: log-odds of each on one copy; ev:
+    // which of them every haplotype has; once, both: what is to be added for a change on one copy, or on both
+    std::vector<Locus> loci(const ChunkData& C, int As, int Ae, const std::vector<Ev>& all, const std::vector<double>& alp, const std::vector<std::vector<int>>& ev,
+                            double once, double both) const {
+        std::vector<Locus> out;
+        const int nh = (int)ev.size();
+        auto span = [&](const Ev& e) {
+            const int a = e.pos, b = e.rl > 0 && !e.alt.empty() ? e.pos + e.rl : std::max(e.pos + e.rl, right_ext(C.ref, C.wb, e));
+            std::array<int, 2> x{a, b};
+            C.tracts_at(a - C.wb, b - C.wb, [&](int i) { x = {std::min(x[0], C.tr[i].s + C.wb), std::max(x[1], C.tr[i].e + C.wb)}; });
+            return x;
+        };
+        std::vector<int> next(nh, 0);  // the first change of every haplotype that is not yet dealt with
+        for (int i = 0, j; i < (int)all.size(); i = j) {
+            auto [from, to] = span(all[i]);
+            for (j = i + 1; j < (int)all.size(); ++j) {
+                const auto x = span(all[j]);
+                if (x[0] > to) break;
+                from = std::min(from, x[0]);
+                to = std::max(to, x[1]);
+            }
+            Locus l;
+            l.at.assign(nh, 0);
+            std::map<std::vector<int>, int> known{{{}, 0}};
+            std::vector<std::vector<int>> has{{}};
+            for (int h = 0; h < nh; ++h) {
+                std::vector<int> v;
+                for (int& k = next[h]; k < (int)ev[h].size() && ev[h][k] < j; ++k) v.push_back(ev[h][k]);
+                const auto [it, fresh] = known.insert({v, (int)has.size()});
+                if (fresh) has.push_back(v);
+                l.at[h] = it->second;
+            }
+            const int n = l.n = (int)has.size(), lo = std::max(As, from - 8), hi = std::min(Ae, to + 8);
+            // the sequences, with a few bases on either side
+            std::vector<std::vector<uint8_t>> seq(n);
+            for (int x = 0; x < n; ++x) {
+                int p = lo;
+                for (int k : has[x]) {
+                    const Ev& e = all[k];
+                    for (; p < e.pos; ++p) seq[x].push_back(C.rb[p - C.wb]);
+                    for (char c : e.alt) seq[x].push_back(b2i(c));
+                    p += e.rl;
+                }
+                for (; p < hi; ++p) seq[x].push_back(C.rb[p - C.wb]);
+            }
+            l.pair.assign(n * n, 0.0);
+            l.by.assign(n * n, 0.0);
+            for (int x = 1; x < n; ++x)
+                for (int y = 1; y < n; ++y)
+                    if (x != y) l.by[x * n + y] = step_lp(seq[x], seq[y]);
+            // log-odds of every allele, and in how many changes
+            std::vector<std::pair<double, int>> own(n, {0.0, 0});
+            for (int x = 1; x < n; ++x) {
+                for (int k : has[x]) own[x].first += alp[k];
+                own[x].second = (int)has[x].size();
+                if (has[x].size() == 1 && (all[has[x][0]].snp() || !all[has[x][0]].rl || all[has[x][0]].alt.empty())) continue;
+                C.tracts_at(from - C.wb, to - C.wb, [&](int i) {
+                    const Tract& T = C.tr[i];
+                    const int s = T.s + C.wb - lo, c = std::min(KC - 1, (T.e - T.s) / T.u);
+                    if (s < 0 || T.e + C.wb > hi) return;
+                    for (int k = -std::min(TG, (T.e - T.s) / T.u); k <= TG; ++k) {
+                        if (!k) continue;
+                        auto z = seq[0];
+                        if (k < 0) z.erase(z.begin() + s, z.begin() + s - k * T.u);
+                        else
+                            for (int q = 0; q < k; ++q) z.insert(z.begin() + s, C.rb.begin() + T.s, C.rb.begin() + T.s + T.u);
+                        own[x] = std::max(own[x], {unit_lp(pair_class(T.u, C.rb[T.s]), c, k) + step_lp(z, seq[x]), 2});
+                    }
+                });
+            }
+            for (bool better = true; better;) {
+                better = false;
+                for (int x = 1; x < n; ++x)
+                    for (int y = 1; y < n; ++y)
+                        if (const double v = own[y].first + std::min(0.0, l.by[y * n + x]); x != y && v > own[x].first) {
+                            own[x] = {v, own[y].second + 1};
+                            better = true;
+                        }
+            }
+            auto apart = [&](int x) { return own[x].first + own[x].second * once; };
+            auto shared = [&](int x) { return own[x].first + own[x].second * both; };
+            for (int x = 1; x < n; ++x) {
+                l.pair[x] = l.pair[x * n] = apart(x);
+                l.pair[x * n + x] = shared(x);
+                l.by[x] = own[x].first;
+                for (int y = 1; y < x; ++y) {
+                    double some = 0, xy = 0, yx = 0;
+                    for (int k : has[x]) {
+                        const bool c = std::binary_search(has[y].begin(), has[y].end(), k);
+                        some += alp[k] + (c ? both : once);
+                        if (!c) yx += alp[k];
+                    }
+                    for (int k : has[y])
+                        if (!std::binary_search(has[x].begin(), has[x].end(), k)) {
+                            some += alp[k] + once;
+                            xy += alp[k];
+                        }
+                    l.pair[x * n + y] = l.pair[y * n + x] =
+                        std::max({some, apart(x) + apart(y), shared(x) + l.by[x * n + y] + once, shared(y) + l.by[y * n + x] + once});
+                    l.by[x * n + y] = std::max(l.by[x * n + y], xy);
+                    l.by[y * n + x] = std::max(l.by[y * n + x], yx);
+                }
+            }
+            out.push_back(std::move(l));
+        }
+        return out;
     }
     bool build_hap(const ChunkData& C, int As, int Ae, const std::vector<Ev>& ev, Hap& h) const {
         h.ev = ev;
@@ -509,6 +656,13 @@ struct Engine {
             h.b.push_back(C.rb[p - C.wb]);
         }
         h.r2h[Ae - As] = (int)h.b.size();
+        h.lp = 0;
+        for (auto& e : ev) h.lp += ev_lp(C, e);
+        return true;
+    }
+
+    // Pricing depends on the final sequence, not on its discovery or rank.
+    void price_hap(Hap& h) const {
         h.tr = find_tracts(h.b.data(), (int)h.b.size(), {{0, (int)h.b.size()}});
         {
             std::vector<Tract> k;
@@ -521,9 +675,6 @@ struct Engine {
             h.tr.swap(k);
         }
         price(md, h.b, h.tr, h.g);
-        h.lp = 0;
-        for (auto& e : ev) h.lp += ev_lp(C, e);
-        return true;
     }
 
     double set_lp(const ChunkData& C, const std::vector<Ev>& v) const {
@@ -1247,8 +1398,16 @@ struct Engine {
     static constexpr int WMAX = 1500;  // longest stretch that is solved as a whole
     // PROBE: only report how far the candidate differences of this window reach (they decide which windows must be solved together). TOGETHER: judge
     // the changes `active` and nothing else, in every combination
+    // Discovery precedes region merging. Keep only ordered edits, never
+    // alignments or pricing tables. Widening or merging invalidates the
+    // whole plan, including its choice of molecules.
+    struct Plan {
+        struct Proposal { std::vector<Ev> edits; double support; };
+        std::vector<Proposal> paths;
+        bool ready = false;
+    };
     enum Way { SOLVE, PROBE, TOGETHER };
-    void window(const ChunkData& C, const std::vector<int>& cover0, int& ca, int& cb, const std::vector<Ev>& active, int ploidy, Way way = SOLVE) {
+    void window(const ChunkData& C, const std::vector<int>& cover0, int& ca, int& cb, const std::vector<Ev>& active, int ploidy, Way way = SOLVE, Plan* plan = nullptr) {
         if (cb - ca > WMAX) return;
         const int pad = 100, MARG = 10;
         int As = std::max(C.wb + 1, ca - pad), Ae = std::min(C.we - 1, cb + pad);
@@ -1302,9 +1461,6 @@ struct Engine {
         int n = (int)cover.size();
         int minw = n <= 12 ? 1 : (n <= 80 ? 2 : 2 + n / 80);
         std::string rs = C.ref.substr(As - C.wb, Ae - As);
-        // ---- candidate event sets
-        std::map<std::vector<Ev>, double> cand;
-        cand[{}] = 1e9;
         // one past the last position at which difference i of a haplotype could equally be written: along the reference, up to its next difference
         auto evend = [&](const std::vector<Ev>& v, size_t i) {
             const Ev& e = v[i];
@@ -1313,258 +1469,295 @@ struct Engine {
             if (i + 1 < v.size()) x = std::max(e.pos + e.rl, std::min(x, v[i + 1].pos));
             return x;
         };
-        // indels anywhere in the assembled region stay (the region then grows to cover them); substitutions only next to the resulting core; tracts
-        // already solved in closed form are left alone
-        auto add = [&](std::vector<Ev> v, double sup) {
-            std::vector<Ev> k;
-            int lo = ca, hi = cb;
-            for (size_t i = 0; i < v.size(); ++i) {
-                const Ev& e = v[i];
-                if (e.rl && !e.alt.empty()) continue;
-                int t = C.tract_of(e);
-                if ((t >= 0 && solved.count(t)) || of_long(e)) continue;
-                const int z = evend(v, i);
-                if (z < As + 30 || e.pos > Ae - 30) continue;
-                lo = std::min(lo, e.pos);
-                hi = std::max(hi, z);
-                k.push_back(e);
-            }
-            for (auto& e : v)
-                if (e.rl && !e.alt.empty() && e.pos + e.rl >= lo - MARG && e.pos <= hi + MARG) k.push_back(e);
-            std::sort(k.begin(), k.end());
-            cand[k] += sup;
-        };
-        // and with every change of length that a slip makes of a substitution, the substitution
-        std::map<Ev, std::vector<Ev>> behind;
-        std::map<Ev, Two> shows;  // reads of either strand that show a change of length
-        auto propose = [&](const std::vector<Ev>& v, double sup) {
-            add(v, sup);
-            std::vector<Ev> all = v;
-            int n = 0;
-            for (size_t i = 0; i < v.size(); ++i) {
-                if (v[i].rl && !v[i].alt.empty()) continue;
-                auto x = behind.try_emplace(v[i]);
-                if (x.second) {
-                    Ev e = v[i];
-                    left_norm(C.ref, C.wb, e, C.wb + 1);
-                    const auto k = shows.find(e);
-                    if (k != shows.end())
-                        for (auto& h : hidden(C.ref, C.wb, e))
-                            if (hides(C, e, h, k->second) > -6) x.first->second.push_back(h.sub);
-                }
-                for (auto& e : x.first->second) {
-                    auto w = v;
-                    w[i] = e;
-                    add(w, sup);
-                }
-                if (!x.first->second.empty()) {
-                    all[i] = x.first->second[0];
-                    ++n;
-                }
-            }
-            if (n > 1) add(all, sup);
-        };
         std::vector<Hap> H;
         const int P = 25;
         std::vector<Slice> S, twin;
-        if (way == TOGETHER) {
-            std::vector<std::vector<Ev>> sets;
-            for (size_t k = 1; k < (size_t)1 << active.size(); ++k) {
-                sets.emplace_back();
-                for (size_t i = 0; i < active.size(); ++i)
-                    if (k >> i & 1) sets.back().push_back(active[i]);
-                cand[sets.back()] = 2;
+        std::map<std::vector<uint8_t>, int> seen;
+        // far: how far losses reach that take, wherever they are written, bases at which the reads are tied: only a wider region can judge them
+        std::array<int, 2> far{ca, cb};
+        if (plan && plan->ready) {
+            for (const auto& p : plan->paths) {
+                Hap h;
+                if (!build_hap(C, As, Ae, p.edits, h)) throw std::logic_error("Invalid local assembly plan");
+                h.sup = p.support;
+                seen.emplace(h.b, (int)H.size());
+                H.push_back(std::move(h));
             }
-            // a length change that can be written on either side of another change may lie on its far side
-            for (auto& e : active)
-                if (!(e.rl && !e.alt.empty())) {
-                    const int z = evend({e}, 0), by = z - e.pos - e.rl;
-                    if (by <= 0 || std::none_of(active.begin(), active.end(), [&](const Ev& f) { return e < f && f.pos < z; })) continue;
-                    Ev far{e.pos + by, e.rl, e.alt};
-                    if (!e.alt.empty()) std::rotate(far.alt.begin(), far.alt.begin() + by % e.alt.size(), far.alt.end());
-                    for (auto v : sets)
-                        if (auto it = std::find(v.begin(), v.end(), e); it != v.end()) {
-                            *it = far;
-                            std::sort(v.begin(), v.end());
-                            Hap h;
-                            if (!build_hap(C, As, Ae, v, h)) continue;
-                            std::string q;
-                            for (auto b : h.b) q.push_back(i2b(b));
-                            cand.emplace(canon(C, As, Ae, q), 1);
-                        }
-                }
         } else {
-            std::vector<std::string> fr;
-            for (int i : cover) {
-                const Rd& r = C.rd[i];
-                if (r.w < 0.5) continue;
-                int rp, q0, q1;
-                if (r.pos <= As) {
-                    q0 = q_ge(r, As, rp);
-                } else q0 = r.qb;
-                if (r.end >= Ae) {
-                    q1 = q_le(r, Ae - 1, rp) + 1;
-                } else q1 = r.qe;
-                if (q0 < 0 || q1 <= q0) continue;
-                q0 = std::max(q0, r.qb);
-                q1 = std::min(q1, r.qe);
-                std::string cur;
-                for (int k = q0; k < q1; ++k) {
-                    if (r.s[k] > 3 || (r.q[k] < 8 && r.q[k] != 0)) {
-                        if (cur.size() > 20) fr.push_back(cur);
-                        cur.clear();
-                    } else cur.push_back(i2b(r.s[k]));
-                }
-                if (cur.size() > 20) fr.push_back(cur);
-            }
-            // differences of the reads. A length change is counted under its leftmost placement; the read's own sequence is built from its alignment as
-            // it stands, for a change may only be moved along the reference, not across another difference of the read
-            struct Own {
-                Ev at, key;
-            };
-            std::map<Ev, int> sup;
-            std::vector<std::vector<Own>> own;
-            for (int i : cover) {
-                const Rd& r = C.rd[i];
-                std::vector<Own> v;
-                if (r.pos > ca - 2 || r.end < cb + 2) continue;
-                const int lo = std::max(C.wb, ca - MARG), hi = std::min(C.we, cb + MARG);
-                for (size_t k = 0; k < r.m.size(); ++k) {
-                    const Blk& b = r.m[k];
-                    if (b.r + b.len > lo && b.r < hi)
-                        for (int x = std::max(0, lo - b.r); x < b.len && b.r + x < hi; ++x) {
-                            int c = r.s[b.q + x];
-                            if (c < 4 && r.q[b.q + x] >= 10 && c != C.rb[b.r + x - C.wb]) {
-                                Ev e{b.r + x, 1, std::string(1, i2b(c))};
-                                v.push_back({e, e});
-                            }
-                        }
-                    if (k + 1 < r.m.size()) {
-                        const Blk& d = r.m[k + 1];
-                        int dl = d.r - (b.r + b.len), il = d.q - (b.q + b.len);
-                        if (d.r < ca - MARG || b.r + b.len > cb + MARG || b.r + b.len <= C.wb || d.r >= C.we) continue;
-                        auto put = [&](const Ev& e) {
-                            Ev l = e;
-                            left_norm(C.ref, C.wb, l, C.wb + 1);
-                            v.push_back({e, l});
-                        };
-                        if (il > 0) {
-                            Ev e{b.r + b.len, 0, ""};
-                            for (int x = 0; x < il; ++x) e.alt.push_back(i2b(r.s[b.q + b.len + x]));
-                            if (e.alt.find('N') == std::string::npos) put(e);
-                        }
-                        if (dl > 0) put({b.r + b.len, dl, ""});
+            // ---- candidate event sets
+            std::map<std::vector<Ev>, double> cand;
+            cand[{}] = 1e9;
+            // indels anywhere in the assembled region stay (the region then grows to cover them); substitutions only next to the resulting core; tracts
+            // already solved in closed form are left alone
+            auto add = [&](std::vector<Ev> v, double sup) {
+                std::vector<Ev> k;
+                int lo = ca, hi = cb;
+                for (size_t i = 0; i < v.size(); ++i) {
+                    const Ev& e = v[i];
+                    if (e.rl && !e.alt.empty()) continue;
+                    int t = C.tract_of(e);
+                    if ((t >= 0 && solved.count(t)) || of_long(e)) continue;
+                    const int z = evend(v, i);
+                    if (z < As + 30 || e.pos > Ae - 30) continue;
+                    if (e.rl && (z - e.rl < As + 30 || e.pos + e.rl > Ae - 30)) {
+                        far = {std::min(far[0], z - e.rl), std::max(far[1], e.pos + e.rl)};
+                        continue;
                     }
+                    lo = std::min(lo, e.pos);
+                    hi = std::max(hi, z);
+                    k.push_back(e);
                 }
-                for (auto& e : v) {
-                    sup[e.key]++;
-                    if (!(e.key.rl && !e.key.alt.empty())) shows.try_emplace(e.key, Two{0, 0}).first->second[r.rev] += 1;
-                }
-                own.push_back(std::move(v));
-            }
-            for (int k = 21; k <= 91; k += 10) {
-                std::vector<std::string> hs;
-                if (!assemble(rs, fr, k, minw, 48, hs)) continue;
-                double sc = 5;
-                for (auto& h : hs) {
-                    propose(canon(C, As, Ae, h), sc);
-                    sc *= 0.95;
-                }
-                break;
-            }
-            std::map<Ev, bool> judged;
-            auto fits = [&](const Ev& e) {
-                auto x = judged.try_emplace(e, false);
-                if (x.second) x.first->second = plausible(C, e);
-                return x.first->second;
-            };
-            std::map<std::string, std::vector<Ev>> form;
-            for (auto& v : own) {
-                std::vector<Ev> at, key;
-                bool len = false;
                 for (auto& e : v)
-                    if (sup[e.key] >= minw && fits(e.key)) {
-                        at.push_back(e.at);
-                        key.push_back(e.key);
-                        len |= !(e.at.rl && !e.at.alt.empty());
+                    if (e.rl && !e.alt.empty() && e.pos + e.rl >= lo - MARG && e.pos <= hi + MARG) k.push_back(e);
+                std::sort(k.begin(), k.end());
+                cand[k] += sup;
+            };
+            // and with every change of length that a slip makes of a substitution, the substitution
+            std::map<Ev, std::vector<Ev>> behind;
+            std::map<Ev, Two> shows;  // reads of either strand that show a change of length
+            auto propose = [&](const std::vector<Ev>& v, double sup) {
+                add(v, sup);
+                std::vector<Ev> all = v;
+                int n = 0;
+                for (size_t i = 0; i < v.size(); ++i) {
+                    if (v[i].rl && !v[i].alt.empty()) continue;
+                    auto x = behind.try_emplace(v[i]);
+                    if (x.second) {
+                        Ev e = v[i];
+                        left_norm(C.ref, C.wb, e, C.wb + 1);
+                        const auto k = shows.find(e);
+                        if (k != shows.end())
+                            for (auto& h : hidden(C.ref, C.wb, e))
+                                if (hides(C, e, h, k->second) > -6) x.first->second.push_back(h.sub);
                     }
-                if (key.empty()) continue;
-                std::sort(key.begin(), key.end());
-                if (key.size() == 1 || !len) {
-                    propose(key, 1);
+                    for (auto& e : x.first->second) {
+                        auto w = v;
+                        w[i] = e;
+                        add(w, sup);
+                    }
+                    if (!x.first->second.empty()) {
+                        all[i] = x.first->second[0];
+                        ++n;
+                    }
+                }
+                if (n > 1) add(all, sup);
+            };
+            if (way == TOGETHER) {
+                std::vector<std::vector<Ev>> sets;
+                for (size_t k = 1; k < (size_t)1 << active.size(); ++k) {
+                    sets.emplace_back();
+                    for (size_t i = 0; i < active.size(); ++i)
+                        if (k >> i & 1) sets.back().push_back(active[i]);
+                    cand[sets.back()] = 2;
+                }
+                // a length change that can be written on either side of another change may lie on its far side
+                for (auto& e : active)
+                    if (!(e.rl && !e.alt.empty())) {
+                        const int z = evend({e}, 0), by = z - e.pos - e.rl;
+                        if (by <= 0 || std::none_of(active.begin(), active.end(), [&](const Ev& f) { return e < f && f.pos < z; })) continue;
+                        Ev far{e.pos + by, e.rl, e.alt};
+                        if (!e.alt.empty()) std::rotate(far.alt.begin(), far.alt.begin() + by % e.alt.size(), far.alt.end());
+                        for (auto v : sets)
+                            if (auto it = std::find(v.begin(), v.end(), e); it != v.end()) {
+                                *it = far;
+                                std::sort(v.begin(), v.end());
+                                Hap h;
+                                if (!build_hap(C, As, Ae, v, h)) continue;
+                                std::string q;
+                                for (auto b : h.b) q.push_back(i2b(b));
+                                cand.emplace(canon(C, As, Ae, q), 1);
+                            }
+                    }
+            } else {
+                std::vector<std::string> fr;
+                for (int i : cover) {
+                    const Rd& r = C.rd[i];
+                    if (r.w < 0.5) continue;
+                    int rp, q0, q1;
+                    if (r.pos <= As) {
+                        q0 = q_ge(r, As, rp);
+                    } else q0 = r.qb;
+                    if (r.end >= Ae) {
+                        q1 = q_le(r, Ae - 1, rp) + 1;
+                    } else q1 = r.qe;
+                    if (q0 < 0 || q1 <= q0) continue;
+                    q0 = std::max(q0, r.qb);
+                    q1 = std::min(q1, r.qe);
+                    std::string cur;
+                    for (int k = q0; k < q1; ++k) {
+                        if (r.s[k] > 3 || (r.q[k] < 8 && r.q[k] != 0)) {
+                            if (cur.size() > 20) fr.push_back(cur);
+                            cur.clear();
+                        } else cur.push_back(i2b(r.s[k]));
+                    }
+                    if (cur.size() > 20) fr.push_back(cur);
+                }
+                // differences of the reads. A length change is counted under its leftmost placement; the read's own sequence is built from its alignment as
+                // it stands, for a change may only be moved along the reference, not across another difference of the read
+                struct Own {
+                    Ev at, key;
+                };
+                std::map<Ev, int> sup;
+                std::vector<std::vector<Own>> own;
+                for (int i : cover) {
+                    const Rd& r = C.rd[i];
+                    std::vector<Own> v;
+                    if (r.pos > ca - 2 || r.end < cb + 2) continue;
+                    const int lo = std::max(C.wb, ca - MARG), hi = std::min(C.we, cb + MARG);
+                    for (size_t k = 0; k < r.m.size(); ++k) {
+                        const Blk& b = r.m[k];
+                        if (b.r + b.len > lo && b.r < hi)
+                            for (int x = std::max(0, lo - b.r); x < b.len && b.r + x < hi; ++x) {
+                                int c = r.s[b.q + x];
+                                if (c < 4 && r.q[b.q + x] >= 10 && c != C.rb[b.r + x - C.wb]) {
+                                    Ev e{b.r + x, 1, std::string(1, i2b(c))};
+                                    v.push_back({e, e});
+                                }
+                            }
+                        if (k + 1 < r.m.size()) {
+                            const Blk& d = r.m[k + 1];
+                            int dl = d.r - (b.r + b.len), il = d.q - (b.q + b.len);
+                            if (d.r < ca - MARG || b.r + b.len > cb + MARG || b.r + b.len <= C.wb || d.r >= C.we) continue;
+                            auto put = [&](const Ev& e) {
+                                Ev l = e;
+                                left_norm(C.ref, C.wb, l, C.wb + 1);
+                                v.push_back({e, l});
+                            };
+                            if (il > 0) {
+                                Ev e{b.r + b.len, 0, ""};
+                                for (int x = 0; x < il; ++x) e.alt.push_back(i2b(r.s[b.q + b.len + x]));
+                                if (e.alt.find('N') == std::string::npos) put(e);
+                            }
+                            if (dl > 0) put({b.r + b.len, dl, ""});
+                        }
+                    }
+                    for (auto& e : v) {
+                        sup[e.key]++;
+                        if (!(e.key.rl && !e.key.alt.empty())) shows.try_emplace(e.key, Two{0, 0}).first->second[r.rev] += 1;
+                    }
+                    own.push_back(std::move(v));
+                }
+                for (int k = 21; k <= 91; k += 10) {
+                    std::vector<std::string> hs;
+                    if (!assemble(rs, fr, k, minw, 48, hs)) continue;
+                    double sc = 5;
+                    for (auto& h : hs) {
+                        // A repeat that has not changed by its own law is not for an assembled haplotype to change, unless something else has changed there, too.
+                        // Gains of more than TG units are beyond that law
+                        const auto v = canon(C, As, Ae, h);
+                        std::vector<Ev> w;
+                        for (size_t i = 0; i < v.size(); ++i) {
+                            bool keep = v[i].rl && !v[i].alt.empty();
+                            if (!keep) {
+                                Ev e = v[i];
+                                left_norm(C.ref, C.wb, e, C.wb + 1);
+                                const auto j = alike.find(C.tract_of(e));
+                                keep = j == alike.end() || (int)e.alt.size() > TG * C.tr[j->first].u;
+                                for (size_t k = 0; k < v.size() && !keep; ++k) keep = k != i && v[k].pos <= j->second[1] + 3 && v[k].pos + v[k].rl >= j->second[0] - 3;
+                            }
+                            if (keep) w.push_back(v[i]);
+                        }
+                        propose(w, sc);
+                        sc *= 0.95;
+                    }
+                    break;
+                }
+                std::map<Ev, bool> judged;
+                auto fits = [&](const Ev& e) {
+                    auto x = judged.try_emplace(e, false);
+                    if (x.second) x.first->second = plausible(C, e);
+                    return x.first->second;
+                };
+                std::map<std::string, std::vector<Ev>> form;
+                for (auto& v : own) {
+                    std::vector<Ev> at, key;
+                    bool len = false;
+                    for (auto& e : v)
+                        if (sup[e.key] >= minw && fits(e.key)) {
+                            at.push_back(e.at);
+                            key.push_back(e.key);
+                            len |= !(e.at.rl && !e.at.alt.empty());
+                        }
+                    if (key.empty()) continue;
+                    std::sort(key.begin(), key.end());
+                    if (key.size() == 1 || !len) {
+                        propose(key, 1);
+                        continue;
+                    }
+                    std::string q;
+                    int p = As;
+                    bool ok = true;
+                    for (auto& e : at) {
+                        if (e.pos < p || e.pos + e.rl > Ae) {
+                            ok = false;
+                            break;
+                        }
+                        q.append(C.ref, p - C.wb, e.pos - p);
+                        q += e.alt;
+                        p = e.pos + e.rl;
+                    }
+                    if (!ok) continue;
+                    q.append(C.ref, p - C.wb, Ae - p);
+                    auto it = form.find(q);
+                    if (it == form.end()) it = form.emplace(q, canon(C, As, Ae, q)).first;
+                    propose(it->second, 1);
+                }
+                for (auto& kv : sup)
+                    if (kv.second >= minw && fits(kv.first)) propose({kv.first}, 0.5);
+                for (auto& e : active) add({e}, 0.5);
+            }
+            // ---- build haplotypes
+            std::vector<std::pair<double, const std::vector<Ev>*>> ord;
+            for (auto& kv : cand) ord.push_back({-kv.second, &kv.first});
+            std::vector<std::pair<double, uint64_t>> tie;
+            std::vector<int> ox(ord.size());
+            for (size_t x = 0; x < ord.size(); ++x) {
+                ox[x] = (int)x;
+                tie.push_back({-set_lp(C, *ord[x].second), sym_key(C, *ord[x].second)});
+            }
+            std::stable_sort(ox.begin(), ox.end(), [&](int a, int b) {
+                return ord[a].first != ord[b].first
+                           ? ord[a].first < ord[b].first
+                           : (std::fabs(tie[a].first - tie[b].first) > 1e-9 ? tie[a].first < tie[b].first : tie[a].second < tie[b].second);
+            });
+            {
+                auto t = ord;
+                for (size_t x = 0; x < ox.size(); ++x) ord[x] = t[ox[x]];
+            }
+            for (auto& o : ord) {
+                if (H.size() >= 40) break;
+                Hap h;
+                if (!build_hap(C, As, Ae, *o.second, h)) continue;
+                h.sup = -o.first;
+                if (way != TOGETHER && h.ev.size() > 1) {
+                    std::string q(h.b.size(), 'N');
+                    for (size_t k = 0; k < q.size(); ++k) q[k] = i2b(h.b[k]);
+                    auto c = canon(C, As, Ae, q);
+                    if (!(c == h.ev) && set_lp(C, c) >= h.lp - 1e-9) {
+                        Hap g;
+                        if (build_hap(C, As, Ae, c, g) && g.b == h.b) {
+                            g.sup = h.sup;
+                            h = std::move(g);
+                        }
+                    }
+                }
+                auto it = seen.find(h.b);
+                if (it != seen.end()) {
+                    if (it->second != 0 && h.lp > H[it->second].lp) {
+                        double s = H[it->second].sup;
+                        H[it->second] = h;
+                        H[it->second].sup = s;
+                    }
                     continue;
                 }
-                std::string q;
-                int p = As;
-                bool ok = true;
-                for (auto& e : at) {
-                    if (e.pos < p || e.pos + e.rl > Ae) {
-                        ok = false;
-                        break;
-                    }
-                    q.append(C.ref, p - C.wb, e.pos - p);
-                    q += e.alt;
-                    p = e.pos + e.rl;
-                }
-                if (!ok) continue;
-                q.append(C.ref, p - C.wb, Ae - p);
-                auto it = form.find(q);
-                if (it == form.end()) it = form.emplace(q, canon(C, As, Ae, q)).first;
-                propose(it->second, 1);
+                seen[h.b] = (int)H.size();
+                H.push_back(std::move(h));
             }
-            for (auto& kv : sup)
-                if (kv.second >= minw && fits(kv.first)) propose({kv.first}, 0.5);
-            for (auto& e : active) add({e}, 0.5);
-        }
-        // ---- build haplotypes
-        std::map<std::vector<uint8_t>, int> seen;
-        std::vector<std::pair<double, const std::vector<Ev>*>> ord;
-        for (auto& kv : cand) ord.push_back({-kv.second, &kv.first});
-        std::vector<std::pair<double, uint64_t>> tie;
-        std::vector<int> ox(ord.size());
-        for (size_t x = 0; x < ord.size(); ++x) {
-            ox[x] = (int)x;
-            tie.push_back({-set_lp(C, *ord[x].second), sym_key(C, *ord[x].second)});
-        }
-        std::stable_sort(ox.begin(), ox.end(), [&](int a, int b) {
-            return ord[a].first != ord[b].first
-                       ? ord[a].first < ord[b].first
-                       : (std::fabs(tie[a].first - tie[b].first) > 1e-9 ? tie[a].first < tie[b].first : tie[a].second < tie[b].second);
-        });
-        {
-            auto t = ord;
-            for (size_t x = 0; x < ox.size(); ++x) ord[x] = t[ox[x]];
-        }
-        for (auto& o : ord) {
-            if (H.size() >= 40) break;
-            Hap h;
-            if (!build_hap(C, As, Ae, *o.second, h)) continue;
-            h.sup = -o.first;
-            if (way != TOGETHER && h.ev.size() > 1) {
-                std::string q(h.b.size(), 'N');
-                for (size_t k = 0; k < q.size(); ++k) q[k] = i2b(h.b[k]);
-                auto c = canon(C, As, Ae, q);
-                if (!(c == h.ev) && set_lp(C, c) >= h.lp - 1e-9) {
-                    Hap g;
-                    if (build_hap(C, As, Ae, c, g) && g.b == h.b) {
-                        g.sup = h.sup;
-                        h = std::move(g);
-                    }
-                }
+            if (plan && way == PROBE) {
+                plan->ready = true;
+                for (const auto& h : H) plan->paths.push_back({h.ev, h.sup});
             }
-            auto it = seen.find(h.b);
-            if (it != seen.end()) {
-                if (it->second != 0 && h.lp > H[it->second].lp) {
-                    double s = H[it->second].sup;
-                    H[it->second] = h;
-                    H[it->second].sup = s;
-                }
-                continue;
-            }
-            seen[h.b] = (int)H.size();
-            H.push_back(std::move(h));
         }
-        if (H.size() < 2) return;
         auto reach_core = [&] {
             for (auto& h : H)
                 for (size_t i = 0; i < h.ev.size(); ++i) {
@@ -1573,7 +1766,15 @@ struct Engine {
                 }
         };
         reach_core();
-        if (way == PROBE) return;
+        if (way == PROBE) {
+            if (far[1] - far[0] <= WMAX) {
+                ca = std::min(ca, far[0]);
+                cb = std::max(cb, far[1]);
+            }
+            return;
+        }
+        if (H.size() < 2) return;
+        for (auto& h : H) price_hap(h);
         struct PR {
             int a, b;
             double ll, lp;
@@ -1790,6 +1991,10 @@ struct Engine {
                 int na = 0, nz = 0;
                 bool uneven = false;
             };
+            std::vector<std::vector<int>> which(nh);
+            for (int h = 0; h < nh; ++h)
+                for (auto& e : H[h].ev) which[h].push_back(id(e));
+            const auto places = loci(C, As, Ae, all, alp, which, nb[0], lrh + nb[1]);
             auto prior = [&](int a, int b) {
                 Prior p;
                 const uint64_t *x = &bits[a * nw], *y = &bits[b * nw];
@@ -1797,11 +2002,8 @@ struct Engine {
                     p.na += std::popcount(x[w] & ~y[w]);
                     p.nz += std::popcount(y[w] & ~x[w]);
                     p.uneven |= ((x[w] ^ y[w]) & longer_[w]) != 0;
-                    for (uint64_t u = x[w] | y[w]; u; u &= u - 1) {
-                        const int k = std::countr_zero(u);
-                        p.lp += alp[w * 64 + k] + (x[w] & y[w] & (u & -u) ? lrh + nb[1] : nb[0]);
-                    }
                 }
+                for (auto& l : places) p.lp += l.pair[l.at[a] * l.n + l.at[b]];
                 return p;
             };
             std::vector<Prior> pri((size_t)nh * nh);
@@ -1893,7 +2095,6 @@ struct Engine {
                     const Ev* gap = nullptr;
                     for (auto& e : H[h].ev)
                         if (!has(oth, e)) {
-                            pe += ev_lp(C, e);
                             longer |= !e.snp();
                             gone += std::max(0, e.rl - (int)e.alt.size());
                             fa = std::min(fa, e.pos);
@@ -1903,6 +2104,7 @@ struct Engine {
                         }
                     if (nd != 1) gap = nullptr;
                     if (fb < 0) continue;
+                    for (auto& l : places) pe += l.by[l.at[oth] * l.n + l.at[h]];
                     // The reads of this haplotype may be an artefact, on a genome that has the other one twice, or, where that one is not the reference,
                     // beside the reference
                     art[h] = NEG;
@@ -1972,6 +2174,7 @@ struct Engine {
                 }
             }
             if (best.a == 0 && best.b == 0) return;
+            if (best.a < nh0 && best.b < nh0) break;  // none of the new ones has won
             for (int h : {best.a, best.b})
                 if (const auto ev = H[h].ev; ev.size() > 1)
                     for (size_t i = 0; i < ev.size(); ++i) {
@@ -1979,6 +2182,7 @@ struct Engine {
                         v.erase(v.begin() + i);
                         Hap g;
                         if (!build_hap(C, As, Ae, v, g) || seen.count(g.b)) continue;
+                        price_hap(g);
                         g.sup = H[h].sup;
                         seen[g.b] = (int)H.size();
                         H.push_back(std::move(g));
@@ -2227,6 +2431,20 @@ struct Engine {
         tract_obs(C, md, &ph, T, cover, L.o);
         return L;
     }
+    // The law of a repeat knows errors of one strand and places that err more often than others. Changes that only show near the ends of reads, in copies
+    // of one molecule or in reads that align only in part are artefacts of a repeat as well as of any other place: their log-odds, len: bases of the
+    // change
+    static double confined_repeat(const Model& md, const std::vector<ObsR>& o, int len) {
+        const auto cf = confined(o, (int)md.span, md.b_stray, md.b_ghot, md.apart, md.lend, md.gside);
+        double v = NEG;
+        for (int c : {1, 2, 3}) v = lse(v, cf[c] + std::log(md.pi_gap[c]));
+        return v + std::log(0.5) - 1.6 * std::log((double)std::max(1, len)) - std::log(2.286);
+    }
+    // log-chance of the genotype r of a repeat before any read, relative to that of two unchanged copies
+    double chance_of(const ChunkData& C, const TR& r, const Tract& T, const std::array<double, 3>& br, int ploidy) const {
+        const Branches t(gp, pair_class(T.u, unit_code(C.rb.data(), T)), std::min((T.e - T.s) / T.u, KC - 1), br, ploidy);
+        return std::log((t.pair(r.s1, r.s2) + (r.s1 != r.s2 ? t.pair(r.s2, r.s1) : 0.0) + 1e-300) / t.pair(0, 0));
+    }
     // pure repeat-length evidence is genotyped in closed form; anything mixed stays with the haplotype engine
     void tract_stage(const ChunkData& C, std::vector<Item>& it, const std::vector<Ev>& el, int ploidy) {
         std::vector<char> used(it.size(), 0);
@@ -2261,11 +2479,14 @@ struct Engine {
             const auto& o = Q.o;
             if (o.empty()) continue;
             const int cp = (T.e - T.s) / T.u;
-            const TR r = score_loc(md, gp, Q, ploidy);
+            TR r = score_loc(md, gp, Q, ploidy);
             const double cm[2] = {md.context(T.u, C.rb[T.s], Q.cp, Q.cx.data(), false), md.context(T.u, C.rb[T.s], Q.cp, Q.cx.data(), true)};
             if ((!r.s1 && !r.s2) || r.pv < 0.5) continue;
             const auto a = changes(r);
             std::vector<int> v[3];
+            std::vector<ObsR> w;
+            const int g1 = r.s1 ? 1 + (r.s1 != a[0]) : 0, g2 = r.s2 ? 1 + (r.s2 != a[0]) : 0;
+            double same = 0;  // how much better the reads fit two unchanged copies than those of the answer, at a place without effects of its own
             for (auto& x : o)
                 if (!x.cens) {
                     double l[3];
@@ -2274,7 +2495,12 @@ struct Engine {
                         l[k] = kern(md, x.cls, cp + s, x.qb, x.d - s, false, std::exp(-cm[x.st]));
                     }
                     v[a[1] && l[2] > std::max(l[0], l[1]) ? 2 : l[1] > l[0]].push_back(x.ri);
+                    const double b = (1 - x.w) * 0.05, d = std::log((x.w * (a[1] ? std::max(l[1], l[2]) : l[1]) + b) / (x.w * l[0] + b));
+                    if (std::fabs(d) >= 1) w.push_back(witness(C.rd[x.ri], gs, ge, d, true, T.u * std::max({0, -a[0], -a[1]})));
+                    same += std::log((x.w * l[0] + b) / (x.w * 0.5 * (l[g1] + l[g2]) + b));
                 }
+            r.doubt(same + confined_repeat(md, w, T.u * std::abs(a[0])) - chance_of(C, r, T, Q.br, ploidy));
+            if (r.pv < 0.5) continue;
             write_repeat(C, T.s, T.e, T.u, r, v, (int)o.size(), ploidy);
         }
         std::vector<Item> k;
@@ -2495,7 +2721,7 @@ struct Engine {
         return hb == ab;
     }
     // what a base says at every error level, by the weight of its read
-    typedef std::array<std::array<double, 4>, NEL> Says;
+    struct Says : std::array<std::array<double, 4>, NEL> {std::array<double,NEL> ref,hom;};
     std::map<double, Says> says;
     const Says& of_weight(double w) {
         const auto x = says.try_emplace(w);
@@ -2503,6 +2729,7 @@ struct Engine {
             for (int z = 0; z < NEL; ++z) {
                 auto& t = x.first->second[z];
                 base_ll(w, err_table()[z], t[0], t[1], t[2], t[3]);
+                x.first->second.ref[z]=t[0];x.first->second.hom[z]=t[1];
             }
         return x.first->second;
     }
@@ -2530,8 +2757,42 @@ struct Engine {
                 });
             }
     }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    __attribute__((target("avx2")))
+    static void base_errors_avx2(uint8_t* dst, const uint8_t* sq, const uint8_t* qq, const int16_t* X,
+                                 int n, int strand_xor, const int* words, int pitch) {
+        const auto three = _mm256_set1_epi32(3), four = _mm256_set1_epi32(4), one = _mm256_set1_epi32(1);
+        const auto strand = _mm256_set1_epi32(strand_xor), vpitch = _mm256_set1_epi32(pitch);
+        const auto mask255 = _mm256_set1_epi32(255);
+        int j = 0;
+        for (; j + 8 <= n; j += 8) {
+            const auto c = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(sq + j)));
+            const auto q = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qq + j)));
+            const auto f = _mm256_cvtepi16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(X + j)));
+            const auto valid = _mm256_and_si256(_mm256_cmpgt_epi32(four, c), _mm256_cmpgt_epi32(f, _mm256_set1_epi32(-1)));
+            const auto g = _mm256_xor_si256(c, strand);
+            const auto key = _mm256_and_si256(valid, _mm256_add_epi32(one, _mm256_add_epi32(_mm256_slli_epi32(f, 2), g)));
+            const auto term = _mm256_add_epi32(_mm256_mullo_epi32(key, vpitch), _mm256_srli_epi32(q, 2));
+            auto lev = _mm256_i32gather_epi32(words, term, 4);
+            lev = _mm256_and_si256(_mm256_srlv_epi32(lev, _mm256_slli_epi32(_mm256_and_si256(q, three), 3)), mask255);
+            const auto old = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(dst + j)));
+            const auto out = _mm256_blendv_epi8(old, lev, valid);
+            const auto a = _mm_packus_epi32(_mm256_castsi256_si128(out), _mm256_extracti128_si256(out, 1));
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(dst + j), _mm_packus_epi16(a, a));
+        }
+        for (; j < n; ++j) {
+            const int k = X[j], c = sq[j];
+            if (k < 0 || c > 3) continue;
+            const int key = 1 + (k << 2) + (c ^ strand_xor);
+            const int q = qq[j];
+            const uint32_t w = std::bit_cast<uint32_t>(words[key * pitch + (q >> 2)]);
+            dst[j] = uint8_t((w >> (8 * (q & 3))) & 255u);
+        }
+    }
+#endif
     // error level of every base: calibrated quality times the factor of its sequence context
     void base_errors(ChunkData& C) {
+        static constexpr int PITCH = (94 + 3) / 4;
         uint8_t lv[94];
         float lq[94];
         auto level = [](double e) { return (float)(-40 * std::log10(e / 0.75)); };
@@ -2541,22 +2802,54 @@ struct Engine {
         }
         const bool cx = !md.cx5.empty();
         std::vector<float> lc;
+        std::vector<int> words;
         if (cx) {
             lc.resize(md.cx5.size());
             for (size_t k = 0; k < lc.size(); ++k) lc[k] = (float)(-40 * std::log10(std::max(1e-12, (double)md.cx5[k])));
             C.fives(fw, rv);
+            words.resize((md.cx5.size() + 1) * PITCH);
+            for (int t = 0; t < PITCH; ++t) {
+                uint32_t w = 0;
+                for (int q = 4 * t; q < std::min(94, 4 * t + 4); ++q) w |= uint32_t(lv[q]) << (8 * (q & 3));
+                words[t] = std::bit_cast<int>(w);
+            }
+            for (size_t i = 0; i < lc.size(); ++i) {
+                const float d = lc[i];
+                for (int t = 0; t < PITCH; ++t) {
+                    uint32_t w = 0;
+                    for (int q = 4 * t; q < std::min(94, 4 * t + 4); ++q)
+                        w |= uint32_t((uint8_t)std::clamp(lq[q] + d, 0.f, 255.f)) << (8 * (q & 3));
+                    words[(i + 1) * PITCH + t] = std::bit_cast<int>(w);
+                }
+            }
         }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        const bool use_avx2 = cx && __builtin_cpu_supports("avx2");
+#endif
+        zstore.clear();
         for (auto& r : C.rd) {
             const int n = (int)r.q.size();
+            r.z = zstore.take<uint8_t>(n);
             for (int i = 0; i < n; ++i) r.z[i] = lv[r.q[i]];
             if (!cx) continue;
             const auto& X = r.rev ? rv : fw;
-            for (auto& b : r.m)
-                for (int x = std::max(0, C.wb - b.r); x < b.len && b.r + x < C.we; ++x) {
+            const int sx = r.rev ? 3 : 0;
+            for (auto& b : r.m) {
+                const int xa = std::max(0, C.wb - b.r), xe = std::min(b.len, C.we - b.r);
+                if (xa >= xe) continue;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (use_avx2 && xe - xa >= 8) {
+                    base_errors_avx2(r.z.data() + b.q + xa, r.s.data() + b.q + xa, r.q.data() + b.q + xa,
+                                     X.data() + b.r + xa - C.wb, xe - xa, sx, words.data(), PITCH);
+                    continue;
+                }
+#endif
+                for (int x = xa; x < xe; ++x) {
                     const int p = b.r + x - C.wb, i = b.q + x, k = X[p], c = r.s[i];
                     if (k < 0 || c > 3) continue;
-                    r.z[i] = (uint8_t)std::clamp(lq[r.q[i]] + lc[(size_t)k * 4 + (r.rev ? 3 - c : c)], 0.f, 255.f);
+                    r.z[i] = (uint8_t)std::clamp(lq[r.q[i]] + lc[(size_t)k * 4 + (c ^ sx)], 0.f, 255.f);
                 }
+            }
         }
     }
     // the errors of one molecule as seen from each of its bases: lam = expected, ew = probability that a mismatch is an error and not a variant of
@@ -2605,8 +2898,235 @@ struct Engine {
         }
     }
     // everything known about the error probability of each base, then the pileup it implies
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    struct IncidenceBits {
+        int ref,query;
+        uint64_t known,equal;
+    };
+    struct Incidence {
+        std::vector<IncidenceBits> words;
+        std::vector<size_t> begin;
+        // Bit j denotes the pair (p+j,q+j). Only valid letters have
+        // bits. Word boundaries never change membership or ordering.
+        __attribute__((target("avx512f,avx512bw,avx512vl,avx2"))) void place(const ChunkData& C) {
+            words.clear();begin.clear();begin.reserve(C.rd.size()+1);
+            const auto three=_mm512_set1_epi8(3),one=_mm512_set1_epi8(1);
+            for(const auto& r:C.rd) {
+                begin.push_back(words.size());
+                for(const auto& b:r.m){
+                    int x=std::max({0,C.wb-b.r,r.qb-b.q});
+                    const int last=std::min({b.len,C.we-b.r,r.qe-b.q});
+                    while(x<last){
+                        const int count=std::min(last-x,64),p=b.r+x-C.wb,q=b.q+x;
+                        const uint64_t active=~uint64_t{}>>(64-count);
+                        auto u=_mm512_maskz_loadu_epi8(active,r.s.data()+q);
+                        auto v=_mm512_maskz_loadu_epi8(active,C.rb.data()+p);
+                        auto w=_mm512_maskz_loadu_epi8(active,r.q.data()+q);
+                        uint64_t live=_mm512_cmple_epu8_mask(_mm512_max_epu8(u,v),three)&
+                                      _mm512_cmpge_epu8_mask(w,three);
+                        if(!r.fl.empty())live&=~_mm512_test_epi8_mask(_mm512_maskz_loadu_epi8(active,r.fl.data()+q),one);
+                        if(live)words.push_back({p,q,live,live&_mm512_cmpeq_epi8_mask(u,v)});
+                        x+=count;
+                    }
+                }
+            }
+            begin.push_back(words.size());
+        }
+    };
+    // A pile's three reference statistics are mutable at nearly every
+    // position. Place neighboring positions next to one another. Updates
+    // to the other three letters are sparse. No addition ever crosses a
+    // lane: each float accumulator sees the same double in read order.
+    struct Plane {
+        std::vector<float> R,H;
+        std::vector<uint16_t> covered;
+        void clear(const ChunkData& C) {
+            if(C.rb.size()+32>R.size()) {
+                R.resize(C.rb.size()+32);H.resize(R.size());covered.resize(R.size());
+            }
+            for(auto [i,j]:C.cov){
+                std::fill(R.begin()+i,R.begin()+j,0.f);
+                std::fill(H.begin()+i,H.begin()+j,0.f);
+                std::fill(covered.begin()+i,covered.begin()+j,0);
+            }
+        }
+        __attribute__((target("avx512f,avx512bw,avx512vl,avx2"))) inline __attribute__((always_inline)) void add(int p,const uint8_t* z,
+                                           uint64_t mask,const Says& T) {
+            auto plus=_mm512_set1_epi16(1);
+            for(int j=0;j<64&&mask>>j;j+=32) {
+                auto* loc=covered.data()+p+j;
+                auto n=_mm512_loadu_si512(loc);
+                _mm512_storeu_si512(loc,_mm512_mask_adds_epu16(n,mask>>j,n,plus));
+            }
+            while(mask){
+                const int j=std::countr_zero(mask)&~7;
+                __mmask8 a=mask>>j;
+                const auto key=_mm256_cvtepu8_epi32(_mm_maskz_loadu_epi8(a,z+j));
+                const auto ref=_mm512_i32gather_pd(key,T.ref.data(),8);
+                const auto hom=_mm512_i32gather_pd(key,T.hom.data(),8);
+                auto* r=R.data()+p+j;auto* h=H.data()+p+j;
+                auto r1=_mm512_add_pd(_mm512_cvtps_pd(_mm256_loadu_ps(r)),ref);
+                auto h1=_mm512_add_pd(_mm512_cvtps_pd(_mm256_loadu_ps(h)),hom);
+                _mm256_mask_storeu_ps(r,a,_mm512_cvtpd_ps(r1));
+                _mm256_mask_storeu_ps(h,a,_mm512_cvtpd_ps(h1));
+                mask&=~(uint64_t(255)<<j);
+            }
+        }
+    };
+    __attribute__((target("avx512f,avx512bw,avx512vl,avx2"))) void column_pile(const ChunkData& C,const Incidence& tape,Plane& dense) {
+        for(auto& w:piled)std::fill(pl.begin()+w[0],pl.begin()+w[1],Pile());
+        piled=C.cov;
+        if(pl.size()<C.rb.size())pl.resize(C.rb.size());
+        dense.clear(C);
+        for(size_t i=0;i<C.rd.size();++i) {
+            const auto& r=C.rd[i];if(!(r.w>0))continue;
+            const auto& T=of_weight(std::min<double>(r.w,1-md.eps_map));
+            for(size_t t=tape.begin[i];t<tape.begin[i+1];++t){
+                const auto& a=tape.words[t];
+                dense.add(a.ref,r.z.data()+a.query,a.equal,T);
+                uint64_t others=a.known&~a.equal;
+                while(others){
+                    int j=std::countr_zero(others);others&=others-1;
+                    int q=a.query+j,c=r.s[q];
+                    auto& P=pl[a.ref+j];const auto& v=T[r.z[q]];
+                    P.c[c]+=P.c[c]<65000;
+                    P.A[c]+=v[2];P.H[c]+=v[3];
+                }
+            }
+        }
+        // min(K,sum n) = min(K,sum min(K,n)). A counter saturating at
+        // the hardware limit before this projection gives the same sum.
+        C.each_covered([&](int p){
+            auto& P=pl[p];P.R=dense.R[p];P.HR=dense.H[p];
+            if(C.rb[p]<4)P.c[C.rb[p]]=std::min<int>(65000,dense.covered[p]);
+            P.n=uint16_t(std::min(65000,P.c[0]+P.c[1]+P.c[2]+P.c[3]));
+        });
+    }
+    // Transpose eight independent timelines. The high byte of each
+    // code selects its null (unobserved) or calibrated expectation;
+    // the low byte is the original level, even for shadowed bases.
+    struct ErrorFront {
+        std::vector<uint8_t> live,flat;
+        std::vector<uint16_t> code;
+        std::vector<float> signal,S,M;
+        std::array<float,2*NEL> expectation{};
+        ErrorFront(){for(int i=0;i<NEL;++i)expectation[NEL+i]=float(err_table()[i]);}
+        __attribute__((target("avx512f,avx512bw,avx512vl,avx2"))) inline __attribute__((always_inline)) static void transpose(__m128i (&v)[8]){
+            __m128i a[8],b[8];
+            for(int j=0;j<8;j+=2){a[j]=_mm_unpacklo_epi16(v[j],v[j+1]);a[j+1]=_mm_unpackhi_epi16(v[j],v[j+1]);}
+            for(int j:{0,4})for(int i=0;i<2;++i){
+                b[j+2*i]=_mm_unpacklo_epi32(a[j+i],a[j+i+2]);
+                b[j+2*i+1]=_mm_unpackhi_epi32(a[j+i],a[j+i+2]);
+            }
+            for(int j=0;j<4;++j){
+                v[2*j]=_mm_unpacklo_epi64(b[j],b[j+4]);
+                v[2*j+1]=_mm_unpackhi_epi64(b[j],b[j+4]);
+            }
+        }
+        __attribute__((target("avx512f,avx512bw,avx512vl,avx2"))) void update(const ChunkData& C,const Model& md,const Incidence& tape,
+                           const std::vector<Pile>& pl,const size_t* ids,int count) {
+            static_assert(NEL==256);
+            size_t n=0;
+            for(int lane=0;lane<count;++lane)n=std::max(n,C.rd[ids[lane]].z.size());
+            if(!n)return;
+            size_t h=(n+7)&~size_t(7),all=8*h;
+            code.resize(all);flat.resize(all);S.resize(all);M.resize(all);
+            signal.assign(all,0.f);live.assign(all,0);
+            const double lp=std::log(md.pi_snp/3);
+            const auto one=_mm512_set1_epi8(1);
+            for(int a=0;a<count;++a){
+                auto i=ids[a];const auto& r=C.rd[i];
+                for(size_t t=tape.begin[i];t<tape.begin[i+1];++t){
+                    const auto& v=tape.words[t];
+                    _mm512_mask_storeu_epi8(live.data()+a*h+v.query,v.known,one);
+                    uint64_t bits=v.known&~v.equal;
+                    while(bits){
+                        const int j=std::countr_zero(bits);bits&=bits-1;
+                        const int q=v.query+j,b=r.s[q];const auto& P=pl[v.ref+j];
+                        const double p=std::max(double(P.A[b])+P.R,double(P.H[b])+P.HR)+lp;
+                        signal[size_t(q)*8+a]=P.c[b]?float(1/(1+std::exp(std::clamp(p,-40.,40.)))):0.f;
+                    }
+                }
+            }
+            const auto decay=_mm256_set1_ps(float(std::exp(-1./md.th_tau)));
+            auto s=_mm256_setzero_ps(),m=s;
+            for(size_t top=0;top<h;top+=8){
+                __m128i x[8];
+                for(int a=0;a<8;++a){
+                    x[a]=_mm_setzero_si128();
+                    if(a>=count)continue;
+                    auto z=C.rd[ids[a]].z;
+                    if(top>=z.size())continue;
+                    auto mask=(1U<<std::min<size_t>(z.size()-top,8))-1;
+                    auto raw=_mm_maskz_loadu_epi8(mask,z.data()+top);
+                    auto use=_mm_loadl_epi64(reinterpret_cast<const __m128i*>(live.data()+a*h+top));
+                    x[a]=_mm_unpacklo_epi8(raw,use);
+                }
+                transpose(x);
+                for(int a=0;a<8;++a){
+                    const size_t i=(top+a)*8;
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(code.data()+i),x[a]);
+                    _mm_storel_epi64(reinterpret_cast<__m128i*>(flat.data()+i),_mm_cvtepi16_epi8(x[a]));
+                    auto lam=_mm256_i32gather_ps(expectation.data(),_mm256_cvtepu16_epi32(x[a]),4);
+                    _mm256_storeu_ps(S.data()+i,s);_mm256_storeu_ps(M.data()+i,m);
+                    s=_mm256_mul_ps(_mm256_add_ps(s,_mm256_loadu_ps(signal.data()+i)),decay);
+                    m=_mm256_mul_ps(_mm256_add_ps(m,lam),decay);
+                }
+            }
+            s=m=_mm256_setzero_ps();
+            for(size_t j=h;j--;){
+                size_t i=8*j;
+                const auto key=_mm_loadu_si128(reinterpret_cast<const __m128i*>(code.data()+i));
+                auto lam=_mm256_i32gather_ps(expectation.data(),_mm256_cvtepu16_epi32(key),4);
+                _mm256_storeu_ps(S.data()+i,_mm256_add_ps(_mm256_loadu_ps(S.data()+i),s));
+                _mm256_storeu_ps(M.data()+i,_mm256_add_ps(_mm256_loadu_ps(M.data()+i),m));
+                s=_mm256_mul_ps(_mm256_add_ps(s,_mm256_loadu_ps(signal.data()+i)),decay);
+                m=_mm256_mul_ps(_mm256_add_ps(m,lam),decay);
+            }
+            // Calling the common vector leveler on the concatenated
+            // positions does not introduce a dependence between them.
+            for(size_t i=0;i<all;){
+                const auto end=std::min<size_t>(all-i,std::numeric_limits<int>::max()/8*8);
+                loops().relevel(flat.data()+i,S.data()+i,M.data()+i,int(end),float(md.th_k),float(md.th_b));
+                i+=end;
+            }
+            for(size_t top=0;top<h;top+=8){
+                __m128i x[8];
+                for(int a=0;a<8;++a)x[a]=_mm_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(flat.data()+(top+a)*8)));
+                transpose(x);
+                for(int a=0;a<count;++a){
+                    auto z=C.rd[ids[a]].z;if(top>=z.size())continue;
+                    auto mask=(1U<<std::min<size_t>(z.size()-top,8))-1;
+                    _mm_mask_storeu_epi8(z.data()+top,mask,_mm_cvtepi16_epi8(x[a]));
+                }
+            }
+        }
+    };
+    void condition(ChunkData& C,const Incidence& tape) {
+        struct Queue {size_t index[8];int n=0;};
+        std::array<Queue,1+std::numeric_limits<size_t>::digits> shape;
+        ErrorFront block;
+        for(size_t i=0;i<C.rd.size();++i){
+            auto& q=shape[std::bit_width(C.rd[i].z.size())];
+            q.index[q.n++]=i;
+            if(q.n==8){block.update(C,md,tape,pl,q.index,q.n);q.n=0;}
+        }
+        for(auto& q:shape)if(q.n)block.update(C,md,tape,pl,q.index,q.n);
+    }
+#endif
     void settle_errors(ChunkData& C) {
         base_errors(C);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if(__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx2")){
+            Incidence tape;tape.place(C);
+            Plane dense;
+            column_pile(C,tape,dense);
+            if(md.th_k>1e8)return;
+            condition(C,tape);
+            column_pile(C,tape,dense);
+            return;
+        }
+#endif
         pileup(C);
         if (md.th_k > 1e8) return;
         Trace t;
@@ -2704,6 +3224,7 @@ struct Engine {
         calls.swap(k);
     }
     std::set<int> solved;  // tracts of this chunk that the closed-form genotyper has taken
+    std::map<int, std::array<int, 2>> alike;  // and those that have not changed by their own law, although reads show it: start and end
     std::set<Ev> likely;   // insertions and deletions that the reads of this chunk show more often than the machine alone would make them
     // log Bayes factor of "any share of the reads shows it" against "the machine makes it with chance p in a read": k of n reads show it
     static double any_share(double k, double n, double p) { return lbeta(k + 1, n - k + 1) - k * std::log(p) - (n - k) * std::log1p(-p); }
@@ -2775,6 +3296,7 @@ struct Engine {
                 elist.push_back(e);
             };
             likely.clear();
+            alike.clear();
             std::map<int, std::vector<size_t>> byT;
             std::vector<size_t> big;
             for (size_t i = 0; i < L.size(); ++i) {
@@ -2800,7 +3322,10 @@ struct Engine {
                     const TLoc Q = locus(C, T, C.covering(a - 1, b + 1));
                     if (Q.o.empty()) continue;
                     const TR R = score_loc(md, gp, Q, ploidy);
-                    if (R.pv < 0.5) continue;
+                    if (R.pv < 0.5) {
+                        alike[kv.first] = {a, b};
+                        continue;
+                    }
                     const auto each = R.each();
                     for (int d = -TG; d <= TG; ++d) {
                         if (!d || each[d + TG] < sigm(-6)) continue;
@@ -3005,17 +3530,22 @@ struct Engine {
             return act;
         };
         std::vector<Reg> M;
+        std::vector<Plan> plans;
         for (auto& g : R) {
             Reg h = g;
-            if (g.ns && g.b >= C.beg - 1000 && g.a <= C.end + 1000) window(C, covering(g.a - 5, g.b + 5), h.a, h.b, events_of(g), ploidy, PROBE);
+            Plan plan;
+            if (g.ns && g.b >= C.beg - 1000 && g.a <= C.end + 1000) window(C, covering(g.a - 5, g.b + 5), h.a, h.b, events_of(g), ploidy, PROBE, &plan);
             while (!M.empty() && h.a <= M.back().b && (M.back().ns || h.ns) && std::max(h.b, M.back().b) - std::min(h.a, M.back().a) <= WMAX) {
                 h.a = std::min(h.a, M.back().a);
                 h.b = std::max(h.b, M.back().b);
                 h.i = M.back().i;
                 h.ns = true;
                 M.pop_back();
+                plans.pop_back();
             }
+            if (h.i != g.i || h.a != g.a || h.b != g.b) plan = {};
             M.push_back(h);
+            plans.push_back(std::move(plan));
         }
         regs.swap(M);
         for (own = 0; own < (int)regs.size(); ++own) {
@@ -3029,7 +3559,7 @@ struct Engine {
                 made(-1);
             } else {
                 int a = g.a, b = g.b;
-                window(C, covering(a - 5, b + 5), a, b, events_of(g), ploidy);
+                window(C, covering(a - 5, b + 5), a, b, events_of(g), ploidy, SOLVE, &plans[own]);
                 made(own);
             }
         }

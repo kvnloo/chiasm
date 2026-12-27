@@ -2,6 +2,10 @@
 // Germline small-variant caller: calibrate on the BAM itself, then solve every chunk of a fixed genome grid independently.
 #include <atomic>
 #include <exception>
+#include "hapwork.hpp"
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -17,6 +21,12 @@ struct Job {
     int tid, b, e;
 };  // a chunk
 // The chunks of a file. Where all of them fit in memory at once, one for every thread, they are loaded once and used by every step
+inline void release_unused_pages() {
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+
 struct Source {
     const Options& O;
     const std::vector<Frame>& frames;
@@ -28,6 +38,22 @@ struct Source {
 // needs them. An error in a thread is thrown again here
 template <class Init, class Work>
 void each_chunk(Source& S, const std::vector<Job>& v, int pad, const Model& md, const GPrior& gp, Init init, Work work, bool last = false) {
+    if (v.empty()) return;
+    std::vector<Charge> charges(v.size(), 1);
+    if (v.size() > 1 && S.O.threads > 1) {
+        Files F0;
+        F0.open(S.O.bam, S.O.ref);
+        for (size_t i = 0; i < v.size(); ++i) {
+            const Job& j = v[i];
+            const int clen = F0.length(j.tid);
+            const int wb = std::max(0, j.b - pad), we = std::min(clen, j.e + pad);
+            const auto& fr = S.frames[j.tid];
+            const int64_t nlo = fr.flip ? std::max<int64_t>(0, int64_t(fr.length) - we) : wb;
+            const int64_t nhi = fr.flip ? std::min<int64_t>(fr.length, int64_t(fr.length) - wb) : we;
+            charges[i] = volume(F0.fp, F0.idx, j.tid, nlo, nhi);
+        }
+    }
+    Dispatch schedule(charges, S.O.threads);
     std::exception_ptr err;
     std::atomic<bool> bad{false};
 #pragma omp parallel
@@ -42,6 +68,7 @@ void each_chunk(Source& S, const std::vector<Job>& v, int pad, const Model& md, 
                 f();
             } catch (...) {
                 bad = true;
+                schedule.abort();
 #pragma omp critical(hap_error)
                 if (!err) err = std::current_exception();
             }
@@ -50,8 +77,10 @@ void each_chunk(Source& S, const std::vector<Job>& v, int pad, const Model& md, 
             G.open(S.O.bam, S.O.ref);
             init(E);
         });
-#pragma omp for schedule(dynamic)
-        for (int i = 0; i < (int)v.size(); ++i)
+        while (!bad) {
+            auto ticket = schedule.take();
+            if (!ticket) break;
+            const int i = (int)ticket.index;
             guard([&] {
                 const Job& j = v[i];
                 const std::array<int, 4> key{j.tid, j.b, std::max(0, j.b - pad), std::min(G.length(j.tid), j.e + pad)};
@@ -74,12 +103,21 @@ void each_chunk(Source& S, const std::vector<Job>& v, int pad, const Model& md, 
                     C.laid = md.laws;
                 }
                 work(i, C, E);
+                E.zstore.clear();
                 if (S.keep && !last) {
 #pragma omp critical(hap_held)
                     S.held[key] = std::move(C);
+                } else {
+                    C.store.clear();
+                    if (C.rd.capacity() > 4096) std::vector<Rd>().swap(C.rd);
                 }
             });
+        }
+        C.store.release();
+        E.zstore.release();
     }
+    if (last && !S.held.empty()) S.held.clear();
+    release_unused_pages();
     if (err) std::rethrow_exception(err);
 }
 // mm, tot, one: wrong bases, all bases and bases that one mate alone shows, by quality; cov, covn, cov4: bases on, positions with at least one read,
@@ -91,6 +129,11 @@ struct Cal {
     std::vector<int> span;
     Engine::Depth d;
     std::array<double, 32> n3{};  // covered positions by trinucleotide (both strands together)
+    // qualities of all bases, and the lower one of every two neighbours; where a base was lost, or gained, those of all the places where the read may have
+    // lost or gained it, which are alike but for that
+    std::array<std::array<double, 94>, 2> plainq{};
+    typedef std::array<uint8_t, 5> Doubt;  // how many places, and the quality of each
+    std::array<std::vector<Doubt>, 2> doubt;
     void add(const Cal& k) {
         for (int q = 0; q < 94; ++q) {
             mm[q] += k.mm[q];
@@ -98,6 +141,10 @@ struct Cal {
             one[q] += k.one[q];
         }
         for (int q = 0; q < 32; ++q) n3[q] += k.n3[q];
+        for (int d : {0, 1}) {
+            for (int q = 0; q < 94; ++q) plainq[d][q] += k.plainq[d][q];
+            doubt[d].insert(doubt[d].end(), k.doubt[d].begin(), k.doubt[d].end());
+        }
         bases += k.bases;
         clips += k.clips;
         gaps += k.gaps;
@@ -242,6 +289,28 @@ inline void fit_words(const Mers& K, Model& md) {
             up.swap(p);
         }
         md.words.rate[d].assign(up.begin(), up.end());
+    }
+}
+// The qualities at gaps. Which of several equal bases was lost or gained is not known, so that every place counts by how likely it is the one; fifty
+// gaps that look like any other place stand ahead
+inline void fit_sure(const Cal& K, Model& md) {
+    for (int d : {0, 1}) {
+        std::array<double, 94> h, g;
+        double n = 0;
+        for (int q = 0; q < 94; ++q) n += h[q] = K.plainq[d][q] + 1;
+        for (double& x : h) x /= n;
+        g = h;
+        for (int round = 0; round < 50; ++round) {
+            std::array<double, 94> t;
+            for (int q = 0; q < 94; ++q) t[q] = 50 * h[q];
+            for (auto& x : K.doubt[d]) {
+                double s = 0;
+                for (int i = 1; i <= x[0]; ++i) s += g[x[i]] / h[x[i]];
+                for (int i = 1; i <= x[0]; ++i) t[x[i]] += g[x[i]] / h[x[i]] / s;
+            }
+            for (int q = 0; q < 94; ++q) g[q] = t[q] / (K.doubt[d].size() + 50.0);
+        }
+        for (int q = 0; q < 94; ++q) md.sure[d][q] = std::clamp(g[q] / h[q], 1.0, 1e3);
     }
 }
 // share of the sites that are of a rare kind, from how much likelier every one is if it is of that kind; by the EM algorithm
@@ -391,9 +460,42 @@ inline void calib_chunk(const ChunkData& C, Cal& K, Mers& five) {
         for (auto& b : r.m) K.bases += b.len;
         K.clips += (r.lclip >= 10) + (r.rclip >= 10);
     }
+    auto real = [&](int at, int k) { return k >= 2 && k >= 0.15 * n[at]; };
+    for (auto& r : C.rd) {
+        if (r.w < 0.99) continue;
+        const int L = (int)r.q.size();
+        auto low = [&](int i) { return (uint8_t)std::min<int>(93, std::min(r.q[i - 1], r.q[i])); };
+        for (auto& b : r.m)
+            for (int i = b.q + 1; i < b.q + b.len; i += 4) {
+                K.plainq[0][low(i)] += 1;
+                K.plainq[1][std::min<int>(93, r.q[i])] += 1;
+            }
+        for (size_t k = 0; k + 1 < r.m.size(); ++k) {
+            const int rp = r.m[k].r + r.m[k].len, q = r.m[k].q + r.m[k].len, dl = r.m[k + 1].r - rp, il = r.m[k + 1].q - q;
+            if (dl + il != 1 || rp < C.beg || rp >= C.end || q < 1 || q >= L) continue;
+            const auto it = gp.find({rp, il - dl});
+            if (it == gp.end() || real(rp - C.wb, it->second)) continue;
+            const int c = il ? r.s[q] : C.rb[rp - C.wb];
+            int a = q, e = q + il;
+            while (a > 1 && r.s[a - 1] == c) --a;
+            while (e + 1 < L && r.s[e] == c) ++e;
+            Cal::Doubt x{};
+            if (const int m = il ? e - a : e - a + 1; c < 4 && m >= 1 && m <= 4) {
+                x[0] = (uint8_t)m;
+                for (int i = 0; i < m && i < 4; ++i) x[1 + i] = il ? (uint8_t)std::min<int>(93, r.q[a + i]) : low(a + i);
+                K.doubt[il].push_back(x);
+            }
+        }
+    }
+    for (auto& v : K.doubt) {  // a few thousand of every stretch are plenty
+        const size_t st = v.size() / 4000 + 1;
+        size_t m = 0;
+        for (size_t i = st / 2; i < v.size(); i += st) v[m++] = v[i];
+        v.resize(m);
+    }
     for (auto& g : gp) {
         int p = g.first.first - C.wb;
-        if (g.second >= 2 && g.second >= 0.15 * n[p]) continue;
+        if (real(p, g.second)) continue;
         K.gaps += g.second;
         K.gapext += g.second * (std::min(20, std::abs(g.first.second)) - 1);
     }
@@ -562,7 +664,8 @@ inline void fit_slip(std::vector<TLoc>& loci, Model& md, GPrior& gp) {
         for (int b = 0; b < NQB - 1; ++b) md.qedge[b] = 1.0;
     for (auto& L : loci)
         for (auto& x : L.o) x.qb = md.qbin(x.me);
-    find_bias(loci, md);
+    init_slip(md, gp);  // the law of changes comes first, for it knows the census of the reference now
+    find_bias(loci, md, gp);
     init_slip(md, gp);
     // fixed number of partial sums: the result does not depend on the thread count
     double top = -1e300;
@@ -1387,6 +1490,7 @@ inline void learn(Source& S, const std::vector<Job>& all, Learned& know) {
     md.ge = std::clamp((K.gapext + 1) / (K.gaps + K.gapext + 5), 0.05, 0.6);
     fit_context5(five, md);
     fit_words(five, md);
+    fit_sure(K, md);
     // twenty chunks are plenty for two numbers
     {
         const size_t st = std::max<size_t>(1, cj.size() / 20);

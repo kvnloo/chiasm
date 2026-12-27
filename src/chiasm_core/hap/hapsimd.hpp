@@ -20,23 +20,25 @@ typedef int64_t L4 __attribute__((vector_size(32)));
 // at a column: chance to go on without a gap, to lose the next base (go), or to go on losing (ge), and to come back from a gain (gx) or from a loss (xd)
 struct Costs {
     double stay, go, ge, gx, xd;
+    const double* gap = nullptr;  // by row: what the read says of a loss there
 };
 // at an edge between two bases: chance to gain a given base (any), one more of any kind (on), and on top of that the base before the edge (a), which
 // the read shows with chance A, or the one behind it (b, B)
 struct Gain {
     double any, on, a, b;
-    const double *A, *B;
+    const double *A, *B, *own;  // own: what the read says of a base as one that it gained
 };
-// where a left and a right part meet: a loss may end on the left (dl) or on the right side (dr), or go on across (dd)
+// where a left and a right part meet: a loss may end on the left (dl) or on the right side (dr), or go on across (dd), begun on either side
 struct Seam {
     double stay, gx, dl, dr, dd;
+    const double* gap;
 };
 // to the next column: M[i + 1] from all states at i, with the chance e of base i of the read; D[i] from M and D at i
 HAP_IN void step_(double* M, const double* I, double* D, const double* e, int lo, int hi, const Costs& c) {
     for (int i = hi - 3; i > lo - 4; i -= 4) {
         const V4 m = HAP_OF(M + i), d = HAP_OF(D + i);
         HAP_AT(M + i + 1) = (m * c.stay + HAP_OF(I + i) * c.gx + d * c.xd) * HAP_OF(e + i);
-        HAP_AT(D + i) = m * c.go + d * c.ge;
+        HAP_AT(D + i) = m * c.go * HAP_OF(c.gap + i) + d * c.ge;
     }
 }
 HAP_IN void chain_(const double* M, double* I, int lo, int hi, const Gain& c) {  // within a column: I[i + 1] = M[i] * gain[i] + I[i] * on
@@ -45,12 +47,37 @@ HAP_IN void chain_(const double* M, double* I, int lo, int hi, const Gain& c) { 
     V4 P{};
     I[lo] = 0;
     for (int i = lo; i < hi; i += 4) {
-        const V4 x = HAP_OF(M + i) * (c.any + c.a * HAP_OF(c.A + i) + c.b * HAP_OF(c.B + i));
+        const V4 x = HAP_OF(M + i) * (c.any + c.a * HAP_OF(c.A + i) + c.b * HAP_OF(c.B + i)) * HAP_OF(c.own + i);
         const V4 y = x + HAP_MIX(x, Z, 4, 0, 1, 2) * r, d = y + HAP_MIX(y, Z, 4, 4, 0, 1) * r2 + P * R;
         P = HAP_MIX(d, d, 3, 3, 3, 3);
         HAP_AT(I + i + 1) = d;
     }
     HAP_AT(I + hi + 1) = Z;
+}
+// Fused chain_ + exits_ + step_ for v2.3.0 Gain + Costs: keeps I[] in registers!
+template <bool Exit>
+HAP_IN double transit_(double* M, double* D, const double* e, const double* w, int lo, int hi, const Gain& g, const Costs& c) {
+    const double r = g.on, r2 = r * r;
+    const V4 R{r, r2, r2 * r, r2 * r2}, Z{};
+    V4 P{}, sum{}, m = HAP_OF(M + lo);
+    for (int i = lo; i <= hi; i += 4) {
+        const V4 x = m * (g.any + g.a * HAP_OF(g.A + i) + g.b * HAP_OF(g.B + i)) * HAP_OF(g.own + i);
+        const V4 y = x + HAP_MIX(x, Z, 4, 0, 1, 2) * r;
+        const V4 d = y + HAP_MIX(y, Z, 4, 4, 0, 1) * r2 + P * R;
+        V4 ins = HAP_MIX(d, P, 4, 0, 1, 2);
+        P = HAP_MIX(d, d, 3, 3, 3, 3);
+        if (i + 3 > hi) {
+            const L4 lane{0, 1, 2, 3};
+            ins = (V4)((L4)ins & (lane <= std::int64_t(hi - i)));
+        }
+        const V4 del = HAP_OF(D + i);
+        const V4 next = HAP_OF(M + i + 4);
+        if constexpr (Exit) sum += (m + ins * c.gx + del * c.xd) * HAP_OF(w + i);
+        HAP_AT(M + i + 1) = (m * c.stay + ins * c.gx + del * c.xd) * HAP_OF(e + i);
+        HAP_AT(D + i) = m * c.go * HAP_OF(c.gap + i) + del * c.ge;
+        m = next;
+    }
+    return HAP_SUM(sum);
 }
 HAP_IN double exits_(const double* M, const double* I, const double* D, const double* w, int lo, int hi, const Costs& c) {
     V4 s{};
@@ -119,9 +146,9 @@ HAP_IN double meet_(const double* M, const double* I, const double* D, const dou
     V4 s{};
     for (; i + 3 <= hi; i += 4) {
         const V4 a = HAP_OF(M + i), b = HAP_OF(D + i), x = HAP_OF(m + n - i - 3), y = HAP_OF(d + n - i - 3);
-        s += HAP_MIX(x, x, 3, 2, 1, 0) * (a * c.stay + HAP_OF(I + i) * c.gx + b * c.dl) + HAP_MIX(y, y, 3, 2, 1, 0) * (a * c.dr + b * c.dd);
+        s += HAP_MIX(x, x, 3, 2, 1, 0) * (a * c.stay + HAP_OF(I + i) * c.gx + b * c.dl) + HAP_MIX(y, y, 3, 2, 1, 0) * (a * c.dr + b * c.dd / HAP_OF(c.gap + i));
     }
-    for (; i <= hi; ++i) z += m[n - i] * (M[i] * c.stay + I[i] * c.gx + D[i] * c.dl) + d[n - i] * (M[i] * c.dr + D[i] * c.dd);
+    for (; i <= hi; ++i) z += m[n - i] * (M[i] * c.stay + I[i] * c.gx + D[i] * c.dl) + d[n - i] * (M[i] * c.dr + D[i] * c.dd / c.gap[i]);
     return z + HAP_SUM(s);
 }
 // ---- repeats (score_tract). Products over n reads, in Q lanes, a multiple of four: m = product of p a + (1 - p) b and, if asked for, u = product of
@@ -190,20 +217,105 @@ enum Draw { PHASED, EVEN, FEW, ANY };
 // multiplied by. A slip is shown by the reads of the two copies in heaps that lie `by` apart, so that the heaps make chains. How many reads of a heap
 // come from the first copy is summed over along the chain; a slip that reads of both copies show has the mean chance over all orders of these reads.
 // share: of the second copy, by lane; at: the lane of the laws that is used then. Q: lanes of the laws, step: from read to read
-template <int B, int W>
-HAP_IN double urn_(const Heap* H, int nh, int x, int y, int by, double tau, int Q, size_t step, const double* share, int at, double* m) {
-    constexpr int R = 4 * B;
+
+// f(j,l) for adjacent heaps is independent of how copy counts are drawn.
+// On diagonal n=j+l both predecessors live on n-1. Walk l downward so
+// they survive in a single row. For any fixed l this still integrates
+// over j in increasing order. In particular, no sum is reassociated.
+struct Occupancy {
+    const double *a, *b, *input;
+    double *output, *row;
+    int height, width;
+    double one, two, tau;
+};
+template<int R,int N>
+HAP_IN void occupy_(const Occupancy& z) {
+    auto* __restrict__ f = z.row;
+    auto* __restrict__ w = z.output;
+    const auto* __restrict__ v = z.input;
+    const auto* a = z.a;
+    const auto* b = z.b;
+    const int m=z.width, h=z.height;
+    constexpr size_t jump=N*R;
+    std::fill_n(w, size_t(m+1)*jump, 0.0);
+    for(int k=0;k<R;++k) f[k]=1.;
+    for(int k=0;k<N*R;++k) w[size_t(m)*jump+k]+=v[k];
+    for(int n=1;n<=h+m;++n){
+        int lo=std::max(0,n-h),hi=std::min(n,m);
+        const double inv=1./n,shift=(n-1)*z.tau;
+        if(hi==n){
+            const double c=double(n)*inv*z.two;
+            auto* cur=f+size_t(n)*R;
+            auto* dest=w+size_t(m-n)*jump;
+            #pragma omp simd
+            for(int k=0;k<R;++k){
+                const double q=c*(b[k]+shift)*cur[k-R];
+                cur[k]=q;
+                dest[k]+=v[k]*q;
+                if constexpr(N==2)dest[k+R]+=v[k+R]*q;
+            }
+            --hi;
+        }
+        for(int l=hi;l>=std::max(1,lo);--l){
+            const int j=n-l;
+            const double u=double(j)*inv*z.one,c=double(l)*inv*z.two;
+            auto* cur=f+size_t(l)*R;
+            auto* dest=w+size_t(m-l)*jump;
+            const auto* src=v+size_t(j)*jump;
+            #pragma omp simd
+            for(int k=0;k<R;++k){
+                const double q=u*(a[k]+shift)*cur[k]+c*(b[k]+shift)*cur[k-R];
+                cur[k]=q;
+                dest[k]+=src[k]*q;
+                if constexpr(N==2)dest[k+R]+=src[k+R]*q;
+            }
+        }
+        if(!lo){
+            const double u=double(n)*inv*z.one;
+            auto* dest=w+size_t(m)*jump;
+            const auto* src=v+size_t(n)*jump;
+            #pragma omp simd
+            for(int k=0;k<R;++k){
+                const double q=u*(a[k]+shift)*f[k];
+                f[k]=q;
+                dest[k]+=src[k]*q;
+                if constexpr(N==2)dest[k+R]+=src[k+R]*q;
+            }
+        }
+    }
+}
+#if defined(__x86_64__)
+template<int R,int N> __attribute__((target("avx512f")))
+inline void occupy_wide(const Occupancy& z) { occupy_<R,N>(z); }
+template<int R,int N> __attribute__((target("avx2")))
+inline void occupy_medium(const Occupancy& z) { occupy_<R,N>(z); }
+#endif
+template<int R,int N>
+inline void occupy(const Occupancy& z) {
+#if defined(__x86_64__)
+    if(R%8==0 && __builtin_cpu_supports("avx512f")) return occupy_wide<R,N>(z);
+    if(__builtin_cpu_supports("avx2"))return occupy_medium<R,N>(z);
+#endif
+    occupy_<R,N>(z);
+}
+template <int B, int W, int N=1>
+HAP_IN double urn_(const Heap* H, int nh, int x, int y, int by, double tau, int Q, size_t step, const double* share, int at, double* m,
+                   double* alternate=nullptr, double* scale=nullptr) {
+    constexpr int R=4*B;
+    constexpr size_t stride=R*N;
+    static_assert(N==1 || (N==2 && W==PHASED));
     static thread_local std::vector<double> mem;
-    int most = 0;
-    for (int i = 0; i < nh; ++i) most = std::max(most, H[i].n);
-    mem.resize((size_t)3 * (most + 1) * R);
-    double *v = mem.data(), *w = v + (size_t)(most + 1) * R, *f = w + (size_t)(most + 1) * R;
+    int most=0;
+    for(int i=0;i<nh;++i)most=std::max(most,H[i].n);
+    const size_t plane=size_t(most+1)*stride;
+    mem.resize(2*plane+size_t(most+1)*R);
+    double *v=mem.data(), *w=v+plane, *f=w+plane;
     auto row = [&](V4& r, const double* t, int c, int k) {
         if (W < FEW) r = HAP_OF(t + c * Q + 4 * k);
         else r = V4{} + t[c * Q + at];
     };
-    auto drawn = [&](V4& r, const Heap& g, int j, int k) {
-        if (W < FEW) r = V4{} + g.from[W][j];
+    auto drawn = [&](int d, V4& r, const Heap& g, int j, int k) {
+        if (W < FEW) r = V4{} + g.from[d?EVEN:W][j];
         else r = HAP_OF(g.from[W] + j * R + 4 * k);
     };
     auto find = [&](int d) {
@@ -211,9 +323,12 @@ HAP_IN double urn_(const Heap* H, int nh, int x, int y, int by, double tau, int 
             if (H[i].d == d) return i;
         return -1;
     };
-    V4 M[B], z;
-    for (int k = 0; k < B; ++k) M[k] = HAP_OF(m + 4 * k);
-    double s = 0;
+    V4 M[N][B], z;
+    double s[N]{};
+    for (int d=0;d<N;++d){
+        double* dst=d?alternate:m;
+    for (int k = 0; k < B; ++k) M[d][k] = HAP_OF(dst + 4 * k);
+
     for (int i = 0; i < nh; ++i) {
         const Heap& h = H[i];
         // what every read shows for itself, next to the mean of its heap
@@ -223,7 +338,7 @@ HAP_IN double urn_(const Heap* H, int nh, int x, int y, int by, double tau, int 
         for (int r = 0, same; r < h.n; r += same) {
             same = h.alike[r];
             const double* t = h.lk + r * step;
-            const double p = W == EVEN ? 0.5 : W == PHASED ? h.p[r] : 0;
+            const double p = d || W == EVEN ? 0.5 : W == PHASED ? h.p[r] : 0;
             for (int k = 0; k < B; ++k) {
                 const V4 q = W < FEW ? V4{} + p : 1.0 - HAP_OF(share + 4 * k), o = 1.0 - q;
                 V4 u, w;
@@ -231,85 +346,99 @@ HAP_IN double urn_(const Heap* H, int nh, int x, int y, int by, double tau, int 
                 g[k] = (q * u + o * w) / (q * a[k] + o * b[k]);
             }
             for (int i = 0; i < same; ++i) {
-                for (int k = 0; k < B; ++k) M[k] *= g[k];
-                if (i % 24 == 23) s += level_(M, B);
+                for (int k = 0; k < B; ++k) M[d][k] *= g[k];
+                if (i % 24 == 23) s[d] += level_(M[d], B);
             }
         }
-        s += level_(M, B);
+        s[d] += level_(M[d], B);
     }
-    for (int i = 0; i < nh; ++i) {
-        if (!by) {
+    }
+    for (int i=0;i<nh;++i){
+        if(!by){
             V4 a[B];
-            for (int k = 0; k < B; ++k) row(a[k], H[i].law, x, k);
-            for (int j = 0; j < H[i].n; ++j) {
-                for (int k = 0; k < B; ++k) M[k] *= (a[k] + tau * j) * H[i].one;
-                if (j % 24 == 23) s += level_(M, B);
+            for(int k=0;k<B;++k)row(a[k],H[i].law,x,k);
+            for(int d=0;d<N;++d){
+                for(int j=0;j<H[i].n;++j){
+                    for(int k=0;k<B;++k)M[d][k]*=(a[k]+tau*j)*H[i].one;
+                    if(j%24==23)s[d]+=level_(M[d],B);
+                }
+                s[d]+=level_(M[d],B);
             }
-            s += level_(M, B);
             continue;
         }
-        if (find(H[i].d - by) >= 0) continue;
-        // v: the chain so far, by how many reads of its last heap come from the first copy
-        const Heap* h = H + i;
-        V4 t[B], a[B], b[B];
-        for (int k = 0; k < B; ++k) t[k] = V4{} + 1.0, row(b[k], h->law, y, k);
-        for (int j = h->n; j >= 0; --j)
-            for (int k = 0; k < B; ++k) {
-                drawn(z, *h, j, k);
-                HAP_AT(v + j * R + 4 * k) = z * t[k];
-                t[k] *= (b[k] + tau * (h->n - j)) * h->one;
+        if(find(H[i].d-by)>=0)continue;
+        const Heap* h=H+i;
+        V4 t[B],a[B],b[B];
+        for(int k=0;k<B;++k)t[k]=V4{}+1.,row(b[k],h->law,y,k);
+        for(int j=h->n;j>=0;--j){
+            for(int k=0;k<B;++k){
+                for(int d=0;d<N;++d){
+                    drawn(d,z,*h,j,k);
+                    HAP_AT(v+j*stride+d*R+4*k)=z*t[k];
+                }
+                t[k]*=(b[k]+tau*(h->n-j))*h->one;
             }
-        for (;;) {
-            for (int k = 0; k < B; ++k) t[k] = V4{} + 1.0, row(a[k], h->law, x, k);
-            const int next = find(h->d + by);
-            if (next < 0) {
-                V4 e[B]{};
-                for (int j = 0; j <= h->n; ++j)
-                    for (int k = 0; k < B; ++k) {
-                        e[k] += HAP_OF(v + j * R + 4 * k) * t[k];
-                        t[k] *= (a[k] + tau * j) * h->one;
+        }
+        for(;;){
+            for(int k=0;k<B;++k)t[k]=V4{}+1.,row(a[k],h->law,x,k);
+            const int next=find(h->d+by);
+            if(next<0){
+                V4 e[N][B]{};
+                for(int j=0;j<=h->n;++j)
+                    for(int k=0;k<B;++k){
+                        for(int d=0;d<N;++d)e[d][k]+=HAP_OF(v+j*stride+d*R+4*k)*t[k];
+                        t[k]*=(a[k]+tau*j)*h->one;
                     }
-                for (int k = 0; k < B; ++k) M[k] *= e[k];
-                s += level_(M, B);
+                for(int d=0;d<N;++d){
+                    for(int k=0;k<B;++k)M[d][k]*=e[d][k];
+                    s[d]+=level_(M[d],B);
+                }
                 break;
             }
-            const Heap& g = H[next];
-            for (int k = 0; k < B; ++k) row(b[k], g.law, y, k);
-            std::fill_n(w, (size_t)(g.n + 1) * R, 0.0);
-            // f[l]: chance that j reads of this heap and l of the next one have the slip that they share
-            for (int j = 0; j <= h->n; ++j)
-                for (int l = 0; l <= g.n; ++l) {
-                    const int n = j + l;
-                    const double e = n ? 1.0 / n : 0, u = j * e * h->one, c = l * e * g.one, o = (n - 1) * tau;
-                    for (int k = 0; k < B; ++k) {
-                        V4 q = n ? V4{} : V4{} + 1.0;
-                        if (j) q += u * (a[k] + o) * HAP_OF(f + l * R + 4 * k);
-                        if (l) q += c * (b[k] + o) * HAP_OF(f + (l - 1) * R + 4 * k);
-                        HAP_AT(f + l * R + 4 * k) = q;
-                        HAP_AT(w + (g.n - l) * R + 4 * k) = HAP_OF(w + (g.n - l) * R + 4 * k) + HAP_OF(v + j * R + 4 * k) * q;
-                    }
-                }
-            V4 top{};
-            for (int j = 0; j <= g.n; ++j)
-                for (int k = 0; k < B; ++k) {
-                    drawn(z, g, j, k);
-                    const V4 q = HAP_OF(w + j * R + 4 * k) * z;
-                    HAP_AT(w + j * R + 4 * k) = q;
-                    top = HAP_MAX(top, q);
-                }
-            const double u = std::max(std::max(top[0], top[1]), std::max(top[2], top[3]));
-            if (u > 0) {
-                for (int j = 0; j < (g.n + 1) * R; j += 4) HAP_AT(w + j) = HAP_OF(w + j) / u;
-                s += std::log(u);
+            const auto& g=H[next];
+            double aa[R],bb[R];
+            for(int k=0;k<B;++k){
+                row(b[k],g.law,y,k);
+                HAP_AT(aa+4*k)=a[k];HAP_AT(bb+4*k)=b[k];
             }
-            std::swap(v, w);
-            h = &g;
+            occupy<R,N>({aa,bb,v,w,f,h->n,g.n,h->one,g.one,tau});
+            for(int d=0;d<N;++d){
+                V4 top{};
+                for(int j=0;j<=g.n;++j)
+                    for(int k=0;k<B;++k){
+                        drawn(d,z,g,j,k);
+                        auto* dst=w+j*stride+d*R+4*k;
+                        const V4 q=HAP_OF(dst)*z;
+                        HAP_AT(dst)=q;
+                        top=HAP_MAX(top,q);
+                    }
+                const double u=std::max(std::max(top[0],top[1]),std::max(top[2],top[3]));
+                if(u>0){
+                    for(int j=0;j<=g.n;++j)
+                        for(int k=0;k<B;++k){
+                            auto* dst=w+j*stride+d*R+4*k;
+                            HAP_AT(dst)=HAP_OF(dst)/u;
+                        }
+                    s[d]+=std::log(u);
+                }
+            }
+            std::swap(v,w);h=&g;
         }
     }
-    for (int k = 0; k < B; ++k) HAP_AT(m + 4 * k) = M[k];
-    return s;
+    for(int k=0;k<B;++k)HAP_AT(m+4*k)=M[0][k];
+    if constexpr(N==2){
+        for(int k=0;k<B;++k)HAP_AT(alternate+4*k)=M[1][k];
+        *scale=s[1];
+    }
+    return s[0];
 }
-HAP_IN double urns_(const Heap* H, int nh, int x, int y, int by, double tau, int Q, size_t step, Draw how, const double* share, int at, double* m) {
+HAP_IN double urns_(const Heap* H, int nh, int x, int y, int by, double tau, int Q, size_t step, Draw how, const double* share, int at, double* m, double* aux, double* amount) {
+    if(aux){
+        if (Q==4) return urn_<1,PHASED,2>(H,nh,x,y,by,tau,Q,step,share,at,m,aux,amount);
+        if (Q==8) return urn_<2,PHASED,2>(H,nh,x,y,by,tau,Q,step,share,at,m,aux,amount);
+        if (Q==12) return urn_<3,PHASED,2>(H,nh,x,y,by,tau,Q,step,share,at,m,aux,amount);
+        if (Q==16) return urn_<4,PHASED,2>(H,nh,x,y,by,tau,Q,step,share,at,m,aux,amount);
+    }
     if (how == FEW) return urn_<2, FEW>(H, nh, x, y, by, tau, Q, step, share, at, m);
     if (how == ANY) return urn_<2, ANY>(H, nh, x, y, by, tau, Q, step, share, at, m);
     if (how == EVEN)
@@ -634,6 +763,34 @@ HAP_IN void relevel_(uint8_t* z, const float* S, const float* M, int n, float k,
         z[i] = (uint8_t)(int32_t)x;
     }
 }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2")))
+inline void active_levels(uint8_t* z, const float* S, const float* M, int n, float k, float b) {
+    const auto K = _mm256_set1_ps(k), B = _mm256_set1_ps(b);
+    const auto base = _mm256_set1_epi32(0x3f3504f3);
+    const auto one = _mm256_set1_ps(1.f), zero = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const auto e = _mm256_add_ps(_mm256_loadu_ps(S + i), K), r = _mm256_add_ps(_mm256_loadu_ps(M + i), K);
+        const auto v = _mm256_div_ps(_mm256_mul_ps(B, e), r);
+        const auto u = _mm256_sub_epi32(_mm256_castps_si256(v), base);
+        const auto ex = _mm256_cvtepi32_ps(_mm256_srai_epi32(u, 23));
+        const auto m = _mm256_castsi256_ps(_mm256_add_epi32(_mm256_and_si256(u, _mm256_set1_epi32(0x7fffff)), base));
+        const auto t = _mm256_div_ps(_mm256_sub_ps(m, one), _mm256_add_ps(m, one)), t2 = _mm256_mul_ps(t, t);
+        auto poly = _mm256_add_ps(_mm256_set1_ps(0.2f), _mm256_mul_ps(t2, _mm256_set1_ps(0.142857143f)));
+        poly = _mm256_add_ps(_mm256_set1_ps(0.333333333f), _mm256_mul_ps(t2, poly));
+        poly = _mm256_add_ps(one, _mm256_mul_ps(t2, poly));
+        auto change = _mm256_add_ps(ex, _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(2.88539008f), t), poly));
+        const auto raw = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(z + i)));
+        auto x = _mm256_sub_ps(_mm256_cvtepi32_ps(raw), _mm256_mul_ps(_mm256_set1_ps(12.0411998f), change));
+        x = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(x, _mm256_set1_ps(.5f)), zero), _mm256_set1_ps(255.f));
+        const auto q = _mm256_cvttps_epi32(x);
+        const auto v16 = _mm_packus_epi32(_mm256_castsi256_si128(q), _mm256_extracti128_si256(q, 1));
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(z + i), _mm_packus_epi16(v16, v16));
+    }
+    if (i < n) relevel_(z + i, S + i, M + i, n - i, k, b);
+}
+#endif
 // For eight ranges at once, and nk shapes: errors e and expected errors l around every base but not at the base itself, weighted by decay^distance;
 // adds sum(l f) to B and sum(e log f) to A, where f = (S + kap) / (M + kap)
 HAP_IN void lens_(const float* l, const float* e, int n, const float* decay, const double* kap, int nk, float* work, double* A, double* B) {
@@ -665,6 +822,7 @@ HAP_IN void lens_(const float* l, const float* e, int n, const float* decay, con
 
 // The same loops for any machine and for those with registers of four numbers; the results are the same
 struct Loops {
+    double (*transit)(double*, double*, const double*, const double*, int, int, const Gain&, const Costs&);
     void (*step)(double*, const double*, double*, const double*, int, int, const Costs&);
     void (*chain)(const double*, double*, int, int, const Gain&);
     double (*exits)(const double*, const double*, const double*, const double*, int, int, const Costs&);
@@ -672,7 +830,7 @@ struct Loops {
     double (*meet)(const double*, const double*, const double*, const double*, const double*, int, int, int, const Seam&);
     void (*product)(const double*, const double*, size_t, const double*, int, int, double*, double*, double*);
     double (*blend)(const double*, const double*, int, const double*, double*);
-    double (*urn)(const Heap*, int, int, int, int, double, int, size_t, Draw, const double*, int, double*);
+    double (*urn)(const Heap*, int, int, int, int, double, int, size_t, Draw, const double*, int, double*, double*, double*);
     double (*bound)(const Heap*, int, int, int, int, double, int, Draw, const double*, int, double*);
     void (*shown)(double, double, double, double, bool, const double*, int, double*);
     double (*form)(const double*, const double*, const double*, int);
@@ -689,6 +847,10 @@ struct Loops {
 };
 #define HAP_LOOPS(name, how)                                                                                                                     \
     struct name {                                                                                                                                \
+        how static double transit(double* M, double* D, const double* e, const double* w, int lo, int hi, const Gain& g, const Costs& c) { \
+            if (w) return transit_<true>(M, D, e, w, lo, hi, g, c); \
+            return transit_<false>(M, D, e, w, lo, hi, g, c); \
+        } \
         how static void step(double* M, const double* I, double* D, const double* e, int lo, int hi, const Costs& c) {                           \
             step_(M, I, D, e, lo, hi, c);                                                                                                        \
         }                                                                                                                                        \
@@ -707,10 +869,10 @@ struct Loops {
             product_(a, b, step, p, n, Q, m, u, s);                                                                                              \
         }                                                                                                                                        \
         how static double blend(const double* x, const double* y, int n, const double* c, double* m) { return blend_(x, y, n, c, m); }           \
-        how static double urn(const Heap* H, int nh, int x, int y, int by, double tau, int Q, size_t step, Draw w, const double* c, int at,      \
-                              double* m) {                                                                                                       \
-            return urns_(H, nh, x, y, by, tau, Q, step, w, c, at, m);                                                                            \
-        }                                                                                                                                        \
+        how static double urn(const Heap* H, int nh, int x, int y, int by, double tau, int Q, size_t step, Draw w, const double* c, int at, \
+                              double* m, double* aux, double* amount) {                                                  \
+            return urns_(H,nh,x,y,by,tau,Q,step,w,c,at,m,aux,amount);                                                    \
+        }                                                                                                                \
         how static double bound(const Heap* H, int nh, int x, int y, int by, double tau, int Q, Draw w, const double* c, int at, double* m) {    \
             return bounds_(H, nh, x, y, by, tau, Q, w, c, at, m);                                                                                \
         }                                                                                                                                        \
@@ -746,13 +908,13 @@ HAP_LOOPS(Wide, __attribute__((target("avx2"))));
 #endif
 template <class T>
 constexpr Loops loops_of() {
-    return {T::step,  T::chain,   T::exits, T::cross, T::meet, T::product, T::blend, T::urn, T::bound, T::shown, T::form,  T::dot, T::triple,
+    return {T::transit, T::step, T::chain,   T::exits, T::cross, T::meet, T::product, T::blend, T::urn, T::bound, T::shown, T::form,  T::dot, T::triple,
             T::share, T::relevel, T::lens,  T::best,  T::pair, T::forward, T::backward, T::others};
 }
 inline const Loops& loops() {
     static const Loops L = [] {
 #if defined(__x86_64__)
-        if (__builtin_cpu_supports("avx2")) return loops_of<Wide>();
+        if (__builtin_cpu_supports("avx2")) { auto k = loops_of<Wide>(); k.relevel = active_levels; return k; }
 #endif
         return loops_of<Plain>();
     }();

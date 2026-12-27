@@ -52,7 +52,7 @@ class Fitter {
     // the read in one direction: chance of each base where the haplotype has A, C, G, T or N; expected errors up to a base; whether its start and its
     // end are tied, and to which column; its diagonals (column - row)
     struct Turn {
-        std::vector<double> e, pe;
+        std::vector<double> e, pe, gap, own;
         const double* E[5];
         std::vector<Whole> whole;
         size_t nw;
@@ -167,7 +167,7 @@ class Fitter {
     }
     // what starts and what ends in a column, and its insertions. An end that is not tied may be foreign: any number of random bases before the first
     // or behind the last one that belongs here. False if nothing can follow
-    bool visit(Way& y, State& s, int j, int lo, int hi) {
+    bool visit(Way& y, State& s, int j, int lo, int hi, const double* column = nullptr) {
         if (!y.T.tied0 || j == y.T.c0) {
             const int up = y.T.tied0 ? 0 : hi;
             if (y.pend.empty())
@@ -185,8 +185,16 @@ class Fitter {
         }
         const Gaps& g = y.p.g[rev];
         c.xd = leave(y, j);
-        K.chain(s.M, s.I, lo, hi, {md.go_base / 4, md.ge / 4, g.left[j], g.right[j], y.T.E[y.p.near[0][j]], y.T.E[y.p.near[1][j]]});
+        const Gain gain{md.go_base / 4, md.ge / 4, g.left[j], g.right[j], y.T.E[y.p.near[0][j]], y.T.E[y.p.near[1][j]], y.T.own.data() + PAD};
         s.top = std::max(s.top, hi + 4);
+        if (column) {
+            const double* exit = y.T.tied1 ? nullptr : we.data() + PAD;
+            const Costs st{g.stay[j], g.lose[j], g.on[j], c.gx, c.xd, y.T.gap.data() + PAD};
+            const double term = K.transit(s.M, s.D, column, exit, lo, hi, gain, st);
+            if (exit) s.fin += term;
+            return true;
+        }
+        K.chain(s.M, s.I, lo, hi, gain);
         if (!y.T.tied1) {
             s.fin += K.exits(s.M, s.I, s.D, we.data() + PAD, lo, hi, c);
             return true;
@@ -215,14 +223,18 @@ class Fitter {
                e = std::upper_bound(be.begin(), be.end(), j, [&](int x, int t) { return x < tr[t].e; }) - be.begin();
         for (; j < to; ++j) {
             const int lo = low(T, j), hi = high(T, j);
-            if (lo > n || !visit(y, s, j, lo, hi)) return false;
+            const bool expose = (a < tr.size() && tr[a].s == j) || (T.tied1 && j == y.c1);
+            const double* column = T.E[y.p.b[j]];
+            if (lo > n || !visit(y, s, j, lo, hi, expose ? nullptr : column)) return false;
             for (; a < tr.size() && tr[a].s == j; ++a) {
                 auto& w = wait(y, (int)a);
                 if (!T.tied0 && lo == 0) begin_inside(y, (int)a, w);
                 enter(y, (int)a, s, lo, hi, w);
             }
-            const Gaps& g = y.p.g[rev];
-            K.step(s.M, s.I, s.D, T.E[y.p.b[j]], lo, hi, {g.stay[j], g.lose[j], g.on[j], c.gx, leave(y, j)});
+            if (expose) {
+                const Gaps& g = y.p.g[rev];
+                K.step(s.M, s.I, s.D, column, lo, hi, {g.stay[j], g.lose[j], g.on[j], c.gx, leave(y, j), T.gap.data() + PAD});
+            }
             s.M[lo] = 0;
             if (low(T, j + 1) > lo) s.I[lo] = s.D[lo] = 0;
             if (e == be.size() || tr[be[e]].e != j + 1) continue;
@@ -475,7 +487,7 @@ class Fitter {
         const auto& ER = err_table();
         n = sl.qe - sl.qs;
         rev = rd.rev;
-        c = {1 - 2 * md.go_base, md.go_base, md.ge, 1 - md.ge, 1 - md.ge};
+        c = {1 - 2 * md.go_base, md.go_base, md.ge, 1 - md.ge, 1 - md.ge, nullptr};
         const size_t W = n + 3 * PAD;
         if (W > width) {
             store.clear();
@@ -501,6 +513,8 @@ class Fitter {
             T.tied1 = d ? sl.al : sl.ar;
             T.e.assign(5 * W, 0.0);
             T.pe.assign(n + 1 + PAD, 0.0);
+            T.gap.assign(W, 1.0);
+            T.own.assign(W, 1.0);
             for (int b = 0; b < 5; ++b) T.E[b] = T.e.data() + b * W + PAD;
             for (int k = 0; k < n; ++k) {
                 const int i = d ? n - 1 - k : k;
@@ -508,6 +522,8 @@ class Fitter {
                 const double e = ER[z[i]];
                 for (int b = 0; b < 5; ++b) T.e[b * W + PAD + k] = un ? 0.25 : b == s[i] ? 1 - e : e / 3;
                 T.pe[k + 1] = T.pe[k] + (q[i] < 3 ? 0.05 : md.eq[q[i]]);
+                T.own[PAD + k] = md.sure[1][std::min<int>(q[i], 93)];
+                if (const int j = d ? i + 1 : i - 1; k) T.gap[PAD + k] = md.sure[0][std::min<int>(std::min(q[i], q[j]), 93)];
             }
         }
         // diagonals. A loose end may stray further, though a gap longer than this always costs more than leaving the genome; a difference in length
@@ -523,13 +539,16 @@ class Fitter {
             const int r = sl.ar ? h.r2h[sl.rr - rs] + 1 - n : 0, l = sl.al ? h.r2h[sl.rl - rs] : sl.ar ? r : h.r2h[sl.rl - rs] - (sl.rr - sl.qs);
             return std::array<int, 2>{l, sl.ar ? r : l};
         };
-        if (sl.al && sl.ar)
+        if (sl.al && sl.ar) {
+            double sure = 1;
+            for (auto& x : md.sure) sure = std::max(sure, *std::max_element(x.begin(), x.end()));
             for (int k = 0; k < nh; ++k) {
                 const auto x = ends(k);
                 int gap = std::abs(x[0] - x[1]);
                 for (auto& t : (*H)[h0 + k].tr) gap -= std::max(KD * t.u, t.e - t.s);
-                if (gap > 0) most[k] = md.words.known() ? std::log(0.5) + gap * std::log(std::max(0.5, md.ge)) : std::log(md.go_base) + gap * std::log(md.ge);
+                if (gap > 0) most[k] = std::log(sure) + (md.words.known() ? std::log(0.5) + gap * std::log(std::max(0.5, md.ge)) : std::log(md.go_base) + gap * std::log(md.ge));
             }
+        }
         // a read may lie anywhere in the band of any haplotype
         auto meet = [&](const std::vector<int>& hs) {
             for (int d : {0, 1}) {
@@ -558,7 +577,7 @@ class Fitter {
                 const int lo = std::max(low(turn[0], x), n - high(turn[1], y)), hi = std::min(high(turn[0], x), n - low(turn[1], y));
                 const Part &u = side[0].v[side[0].of[k]], &v = side[1].v[side[1].of[k]];
                 auto end = [&](const Part& q) { return q.size() ? c.gx * q.g[rev].lose.back() : c.gx; };
-                if (a.M && b.M && lo <= hi) p += this->K.meet(a.M, a.I, a.D, b.M, b.D, n, lo, hi, {c.stay, c.gx, end(u), end(v), c.gx * u.g[rev].on.back()});
+                if (a.M && b.M && lo <= hi) p += this->K.meet(a.M, a.I, a.D, b.M, b.D, n, lo, hi, {c.stay, c.gx, end(u), end(v), c.gx * u.g[rev].on.back(), turn[0].gap.data() + PAD});
                 L[k] = p > 0 ? std::log(p) - 2 * std::log(INIT) : -1e9;
             }
             for (auto& d : done)

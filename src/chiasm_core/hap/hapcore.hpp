@@ -22,6 +22,8 @@
 #include <vector>
 #include <htslib/sam.h>
 #include <htslib/faidx.h>
+#include "../sv_storage.hpp"
+#include "../alignment_grid.hpp"
 #include <htslib/hts.h>
 #ifdef _OPENMP
 #include <omp.h>
@@ -436,6 +438,12 @@ struct Model {
     double go_base = 3e-5;  // non-repeat gap open per base
     double ge = 0.1;        // gap extension
     Words words;             // short stretches (learned)
+    // how much likelier than elsewhere a quality is where the read has lost a base (the lower one of the two beside the gap), and in a base that it gained
+    std::array<std::array<double, 94>, 2> sure = [] {
+        std::array<std::array<double, 94>, 2> v;
+        for (auto& x : v) x.fill(1);
+        return v;
+    }();
     int laws = 0;            // how often the laws of gaps have been learned: reads that were laid out by older ones are laid out anew
     double amiss = 0.02;     // share of places where the phase of the reads does not hold (learned)
     double late = 1e-3;      // share of heterozygous substitutions that arose after the zygote, so that only some of the cells have them (learned)
@@ -610,24 +618,29 @@ struct Part {
 // The bases of all reads of a stretch lie here in the order in which they were read, and the next stretch takes the same blocks again
 struct Store {
     struct Block {
-        std::unique_ptr<uint8_t[]> p;
-        size_t n;
+        chiasm::storage::Array<uint8_t> buf;
     };
     std::vector<Block> v;
     size_t b = 0, at = 0;
-    void clear() { b = at = 0; }
+    void clear() {
+        b = at = 0;
+        if (v.size() > 8) v.resize(8);
+        while (!v.empty() && v.back().buf.size() > ((size_t)1 << 22)) v.pop_back();
+    }
+    void release() { b = at = 0; v.clear(); }
     template <class T>
     Part<T> take(size_t n) {
         const size_t k = (n * sizeof(T) + 15) / 16 * 16;
-        while (b < v.size() && at + k > v[b].n) {
+        while (b < v.size() && at + k > v[b].buf.size()) {
             ++b;
             at = 0;
         }
         if (b == v.size()) {
             const size_t m = std::max(k, (size_t)1 << 22);
-            v.push_back({std::unique_ptr<uint8_t[]>(new uint8_t[m]), m});
+            chiasm::storage::Array<uint8_t> a(m);
+            v.push_back({std::move(a)});
         }
-        T* p = (T*)(v[b].p.get() + at);
+        T* p = (T*)(v[b].buf.data() + at);
         at += k;
         return {p, (uint32_t)n};
     }
@@ -860,90 +873,29 @@ inline void raw_align(const char* R, int n, const char* A, int m, std::vector<Ev
         for (auto& e : raw) e.pos += p;
         return;
     }
-    const int MA = 1, MM = -4, GO = -6, GE = -1;
-    const int INF = -1000000;
-    // H, E: best scores of the row above, or as far as the row is done, of this one; tb: where each came from
-    static thread_local std::vector<int> H, E;
-    static thread_local std::vector<uint8_t> tb;
-    const int D = M - N, least = std::min(N, M);
-    int lo = 0, W = 0;
-    auto I = [&](int i, int j) { return (size_t)i * W + (j - i - lo); };
-    for (int b = 4;;) {
-        lo = std::max(-N, std::min(0, D) - b);
-        const int hi = std::min(M, std::max(0, D) + b);
-        W = hi - lo + 1;
-        H.assign(W + 1, INF);
-        E.assign(W + 1, INF);
-        tb.resize((size_t)(N + 1) * W);
-        int last = INF;
-        for (int i = 0; i <= N; ++i) {
-            uint8_t* t = &tb[(size_t)i * W];
-            int f = INF, left = INF;
-            for (int j = std::max(0, i + lo), je = std::min(M, i + hi); j <= je; ++j) {
-                const int k = j - i - lo;
-                uint8_t c = 0;
-                int h = INF;
-                if (!i && !j) h = 0;
-                else {
-                    if (i && j) h = H[k] + (R[p + i - 1] == A[p + j - 1] ? MA : MM);
-                    int e = INF;
-                    if (i && k + 1 < W) {
-                        const int a = H[k + 1] + GO + GE, x = E[k + 1] + GE;
-                        if (x > a) c |= 4;
-                        e = std::max(a, x);
-                    }
-                    E[k] = e;
-                    if (j && k > 0) {
-                        const int a = left + GO + GE, x = f + GE;
-                        if (x > a) c |= 8;
-                        f = std::max(a, x);
-                    } else f = INF;
-                    if (e > h) {
-                        h = e;
-                        c |= 1;
-                    }
-                    if (f > h) {
-                        h = f;
-                        c = (c & ~3) | 2;
-                    }
-                }
-                H[k] = left = h;
-                t[k] = c;
-                last = h;
+    using Score = ::chiasm::paths::EditLaw;
+    ::chiasm::paths::Grid<Score> graph(std::string_view(R + p, N), std::string_view(A + p, M));
+    const int least = std::min(N, M);
+    for (int width = 4;;) {
+        raw.clear();
+        auto value = graph.walk(width, [&](int i, int j, int sign) {
+            int pos = p + i;
+            if (!sign) { raw.push_back({pos, 1, std::string(1, A[p + j])}); return; }
+            if (sign < 0) {
+                if (!raw.empty() && raw.back().alt.empty() && raw.back().pos == pos + 1) {
+                    raw.back().pos = pos; raw.back().rl++;
+                } else raw.push_back({pos, 1, ""});
+            } else {
+                if (!raw.empty() && !raw.back().rl && raw.back().pos == pos) raw.back().alt += A[p + j];
+                else raw.push_back({pos, 0, std::string(1, A[p + j])});
             }
-        }
-        const int need = MA * least + 2 * GO + GE * std::abs(D) - last;
-        if ((b + 1) * (MA - 2 * GE) > need || (lo == -N && hi == M)) break;
-        b = need / (MA - 2 * GE) + 1;
+        });
+        const auto need = std::int64_t(Score::hit) * least - 2 * Score::a - std::int64_t(Score::u) * std::abs(M - N) - value;
+        constexpr int step_w = Score::hit + 2 * Score::u;
+        if (std::int64_t(width + 1) * step_w > need || width >= least) break;
+        width = int(std::min<std::int64_t>(least, need / step_w + 1));
     }
-    int i = N, j = M, st = 0;
-    while (i > 0 || j > 0) {
-        uint8_t t = tb[I(i, j)];
-        if (st == 0) {
-            int c = t & 3;
-            if (c == 0) {
-                if (R[p + i - 1] != A[p + j - 1]) raw.push_back({p + i - 1, 1, std::string(1, A[p + j - 1])});
-                --i;
-                --j;
-            } else st = c;
-        } else if (st == 1) {
-            bool ext = t & 4;
-            int gp = p + i - 1;
-            if (!raw.empty() && raw.back().rl > 0 && raw.back().alt.empty() && raw.back().pos == gp + 1) {
-                raw.back().pos = gp;
-                raw.back().rl++;
-            } else raw.push_back({gp, 1, ""});
-            --i;
-            if (!ext) st = 0;
-        } else {
-            bool ext = t & 8;
-            int gp = p + i;
-            if (!raw.empty() && raw.back().rl == 0 && raw.back().pos == gp) raw.back().alt.insert(raw.back().alt.begin(), A[p + j - 1]);
-            else raw.push_back({gp, 0, std::string(1, A[p + j - 1])});
-            --j;
-            if (!ext) st = 0;
-        }
-    }
+    for (auto& e : raw) if (!e.rl) std::reverse(e.alt.begin(), e.alt.end());
     std::reverse(raw.begin(), raw.end());
     auto& x = known[key] = raw;
     for (auto& e : x) e.pos -= p;
