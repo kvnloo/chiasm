@@ -64,6 +64,7 @@ struct CallConfig {
 
 struct VcfRecord {
     int tid = 0;
+    int successor = INT32_MAX;
     std::string chrom;
     int64_t pos0 = 0;
     std::string ref;
@@ -200,7 +201,7 @@ struct Shard {
     fragment::Markers markers;
 };
 
-struct ChunkSpec { std::string chrom; int tid; int64_t beg, end, clen; };
+struct ChunkSpec { std::string chrom; int tid; int64_t beg, end, clen; Axis axis; };
 
 // Large indexed byte ranges make long-running tiles. Start them first;
 // only worker order changes. Outputs are always addressed and reduced in
@@ -213,7 +214,7 @@ inline std::vector<size_t> tile_schedule(const std::vector<ChunkSpec>& chunks,
     std::vector<uint64_t> bytes(chunks.size());
     for (size_t i=0;i<chunks.size();++i) {
         const auto& c=chunks[i];
-        HtsItrPtr it(sam_itr_queryi(idx,c.tid,c.beg,c.end));
+        HtsItrPtr it(sam_itr_queryi(idx,c.tid,c.axis.start(c.beg,c.end),c.axis.stop(c.beg,c.end)));
         if (!it || !it->off) continue;
         for (int j=0;j<it->n_off;++j) {
             const auto& x=it->off[j];
@@ -256,11 +257,11 @@ struct ReportingRange {
         // Only alignments overlapping an endpoint can enlarge the interval.
         auto lo=first, hi=std::min(last,length);
         auto include=[&](std::int64_t pos) {
-            HtsItrPtr it(sam_itr_queryi(index,tid,pos,pos+1));
+            ReadRange it(index,tid,pos,pos+1,cm.axes.at(tid));
             Bam1Ptr b(bam_init1());
-            if(!it || !b) throw std::runtime_error("Cannot read query boundary");
+            if(!b) throw std::bad_alloc();
             int ret=0;
-            while((ret=sam_itr_next(fp,it.get(),b.get()))>=0) {
+            while((ret=it.next(fp,b.get()))>=0) {
                 if(!homolog::Survey::eligible(b.get())) continue;
                 lo=std::min<std::int64_t>(lo,b->core.pos);
                 hi=std::max<std::int64_t>(hi,bam_endpos(b.get()));
@@ -289,7 +290,7 @@ struct ReportingRange {
         for(std::int64_t i=0;i<count;++i) {
             auto a=boundary(i),b=boundary(i+1);
             if(a>=hi) break;
-            if(b>lo) chunks.push_back({name,tid,a,b,length});
+            if(b>lo) chunks.push_back({name,tid,a,b,length,cm.axes.at(tid)});
         }
     }
 };
@@ -302,12 +303,8 @@ struct Component {
     std::vector<fragment::Copy> copies;
 };
 
-inline std::string get_reference(faidx_t* fa, const std::string& chrom, int64_t lo, int64_t hi) {
-    hts_pos_t n = 0;
-    std::unique_ptr<char, decltype(&std::free)> raw(
-        faidx_fetch_seq64(fa, chrom.c_str(), lo, hi - 1, &n), &std::free);
-    if (!raw || n != hi - lo) throw std::runtime_error("Invalid variant reference interval");
-    return upper_reference(std::string_view(raw.get(), n));
+inline std::string get_reference(faidx_t* fa, const ChunkSpec& region, int64_t lo, int64_t hi) {
+    return read_ref(fa, region.chrom, lo, hi, region.axis);
 }
 
 inline void canonicalize(Edit& edit, faidx_t* fa, const ChunkSpec& region, int64_t pad) {
@@ -316,7 +313,7 @@ inline void canonicalize(Edit& edit, faidx_t* fa, const ChunkSpec& region, int64
     for (;;) {
         const auto lo = std::max<int64_t>(0, edit.start - pad);
         const auto hi = std::min(region.clen, edit.right + edit.removed + pad);
-        normalize(edit, get_reference(fa, region.chrom, lo, hi), lo);
+        normalize(edit, get_reference(fa, region, lo, hi), lo);
         if ((!lo || edit.start > lo + 1) && (hi == region.clen || edit.right + edit.removed < hi)) return;
         pad *= 2;
     }
@@ -543,14 +540,14 @@ inline std::vector<VcfRecord> score(const Component& c, const ChunkSpec& region,
                                     const CalibrationGate& gate) {
     const auto lo = std::max<int64_t>(0, c.begin - halo(cm));
     const auto hi = std::min(region.clen, c.end + halo(cm));
-    auto ref = get_reference(io.fai.get(), region.chrom, lo, hi);
+    auto ref = get_reference(io.fai.get(), region, lo, hi);
     const bool haploid = cm.ploidy_at(region.chrom, std::midpoint(c.begin, c.end)) == 1;
     double registered_bf = -INFINITY;
     for (const auto& [path,r] : c.originals) registered_bf = std::max(registered_bf,r.log_bf_net);
     const auto target=registered_bf<required_evidence() ? required_evidence() : -INFINITY;
     SpellingPanel panel(c);
     auto evidence=molecular_evidence(io.fp.get(),io.idx.get(),region.tid,lo,ref,panel.options,
-                                      substitution(cm),cm.eps_chim,haploid,target,std::move(panel.nulls));
+                                      substitution(cm),cm.eps_chim,haploid,target,std::move(panel.nulls),region.axis);
     if (!evidence) return {};
     const auto& fit=*evidence;
     double total = log_sum_exp(gate.log_prior_odds,registered_bf);
@@ -611,15 +608,15 @@ inline void seed_corridor(const CallConfig& cfg, const ChunkSpec& region, const 
     const auto pad = halo(cm);
     const auto lo = std::max<int64_t>(0, first - pad);
     const auto hi = std::min<int64_t>(region.clen, last + pad);
-    auto ref = get_reference(io.fai.get(), region.chrom, lo, hi);
-    HtsItrPtr it(sam_itr_queryi(io.idx.get(), region.tid, lo, hi));
+    auto ref = get_reference(io.fai.get(), region, lo, hi);
+    ReadRange it(io.idx.get(), region.tid, lo, hi, region.axis);
     Bam1Ptr b(bam_init1());
-    if (!it || !b) throw std::runtime_error("Cannot read boundary evidence");
+    if (!b) throw std::bad_alloc();
     Library library(cm);
     fragment::Copies observations;
     fragment::Stream stream(cm,region.chrom,observations,lo,ref);
     int ret;
-    while ((ret = sam_itr_next(io.fp.get(), it.get(), b.get())) >= 0) {
+    while ((ret = it.next(io.fp.get(), b.get())) >= 0) {
         equivalent::reduce(b.get(),ref,lo);
         library.observe(b.get(),ref,lo,first,last,stream);
     }
@@ -741,7 +738,7 @@ inline void record(Observed& panel,homolog::Registration& q,const ChunkSpec& reg
     if(r.log_bf_net<required_evidence()) return;
     r.tid=region.tid; r.chrom=region.chrom;
     r.pos0=e.start-1;r.end0=r.pos0+e.removed;
-    r.ref=get_reference(fa,region.chrom,r.pos0,r.end0+1);
+    r.ref=get_reference(fa,region,r.pos0,r.end0+1);
     if(r.ref.front()=='N') return;
     r.alt=r.ref.substr(0,1)+e.inserted;
     r.is_sv=true; r.vclass="SV";
@@ -770,7 +767,7 @@ inline Observed reconstruct(const CallConfig& cfg,const std::vector<ChunkSpec>& 
             decltype(r.names)().swap(r.names);decltype(r.events)().swap(r.events);
         }
         auto spans=homolog::windows(events,word_size(cm),region.end-region.beg,
-                     [&](std::int64_t l,std::int64_t h){return get_reference(fa,region.chrom,l,h);});
+                     [&](std::int64_t l,std::int64_t h){return get_reference(fa,region,l,h);});
         size_t j=start;
         for(const auto& w:spans) {
             while(j<stop && chunks[j].end<=w.owner) ++j;
@@ -814,12 +811,12 @@ inline Observed reconstruct(const CallConfig& cfg,const std::vector<ChunkSpec>& 
                 const auto& c=chunks[j];
                 const auto& v=queries[id];
                 homolog::Interval fetch{std::max<std::int64_t>(0,c.beg-pad),std::min(c.clen,c.end+pad)};
-                auto chart=get_reference(io.fai.get(),c.chrom,fetch.first,fetch.last);
-                auto active=homolog::measure(shards[j].registry,v,io.fp.get(),io.idx.get(),region.tid,fetch,chart);
+                auto chart=get_reference(io.fai.get(),c,fetch.first,fetch.last);
+                auto active=homolog::measure(shards[j].registry,v,io.fp.get(),io.idx.get(),region.tid,fetch,chart,c.axis);
                 shards[j].registry={};
                 const auto lo=std::max<std::int64_t>(0,v.front().first-pad);
                 const auto hi=std::min(c.clen,v.back().last+pad);
-                auto ref=get_reference(io.fai.get(),c.chrom,lo,hi);
+                auto ref=get_reference(io.fai.get(),c,lo,hi);
                 auto& output=fits[id];output.resize(v.size());
                 #pragma omp taskgroup
                 {
@@ -854,12 +851,449 @@ struct Panel {
 // Linked ends observe each chromosome at several disconnected positions.
 // Candidate routes and genotype charts need the same original templates,
 // including an unaligned mate that did not contribute to the pileup.
+
+// Self-referential clipped-pair & SA-donor insertion bridge (pure BAM + input FASTA, zero external repeat DB).
+// Resolves insertions wider than a single read pair's clip overlap (e.g. mobile-element / Alu / SVA / dispersed
+// duplications) by anchoring both observed left/right soft-clip consensuses onto homologous donor loci reported
+// in SA: tags, keeping exact read bases on both ends and filling only the unsequenced interior from the donor.
+// Every candidate haplotype is returned as a standard Bridge Walk and scored identically by Profile.
+namespace donor_bridge {
+
+struct ClipObs { int64_t pos; std::string seq; };
+
+inline std::pair<int64_t, std::string> modal_clip_consensus(const std::vector<ClipObs>& obs, bool is_left_clip) {
+    if (obs.size() < 2) return {-1, {}};
+    std::unordered_map<int64_t, int> hist;
+    for (const auto& o : obs) ++hist[o.pos];
+    int64_t best_p = -1;
+    int best_c = 0;
+    for (const auto& [p, c] : hist) {
+        if (c > best_c || (c == best_c && p < best_p)) { best_c = c; best_p = p; }
+    }
+    std::vector<std::string> aligned;
+    size_t max_l = 0;
+    for (const auto& o : obs) {
+        if (std::llabs(o.pos - best_p) > 3) continue;
+        std::string s;
+        if (!is_left_clip) {
+            if (o.pos < best_p) {
+                size_t skip = size_t(best_p - o.pos);
+                if (skip >= o.seq.size()) continue;
+                s = o.seq.substr(skip);
+            } else {
+                s.assign(size_t(o.pos - best_p), 'N');
+                s += o.seq;
+            }
+        } else {
+            std::string rev(o.seq.rbegin(), o.seq.rend());
+            if (o.pos > best_p) {
+                size_t skip = size_t(o.pos - best_p);
+                if (skip >= rev.size()) continue;
+                s = rev.substr(skip);
+            } else {
+                s.assign(size_t(best_p - o.pos), 'N');
+                s += rev;
+            }
+        }
+        max_l = std::max(max_l, s.size());
+        aligned.push_back(std::move(s));
+    }
+    if (aligned.size() < 2) return {best_p, {}};
+    std::string out;
+    out.reserve(max_l);
+    for (size_t i = 0; i < max_l; ++i) {
+        int cnt[4] = {0, 0, 0, 0};
+        for (const auto& s : aligned) {
+            if (i < s.size()) {
+                int b = base2idx(s[i]);
+                if (b >= 0) ++cnt[b];
+            }
+        }
+        int best_b = 0;
+        for (int b = 1; b < 4; ++b) if (cnt[b] > cnt[best_b]) best_b = b;
+        if (cnt[best_b] == 0 || (cnt[best_b] < 2 && out.size() >= 12)) break;
+        out.push_back(idx2base(best_b));
+    }
+    if (is_left_clip) std::reverse(out.begin(), out.end());
+    return {best_p, out};
+}
+
+inline char homopolymer_base(std::string_view s) {
+    if (s.size() < 10) return 0;
+    int ca = 0, ct = 0;
+    for (char c : s) { ca += (c == 'A'); ct += (c == 'T'); }
+    if (double(ca) / s.size() >= 0.78) return 'A';
+    if (double(ct) / s.size() >= 0.78) return 'T';
+    return 0;
+}
+
+inline std::pair<size_t, size_t> trim_poly_at_span(std::string_view s) {
+    size_t a = 0, b = s.size();
+    if (b >= 6 && (s[0] == 'A' || s[0] == 'T')) {
+        size_t i = 0;
+        while (i < b && s[i] == s[0]) ++i;
+        if (i >= 6) a = i;
+    }
+    if (b - a >= 6 && (s[b - 1] == 'A' || s[b - 1] == 'T')) {
+        size_t i = b;
+        while (i > a && s[i - 1] == s[b - 1]) --i;
+        if (b - i >= 6) b = i;
+    }
+    return {a, b - a};
+}
+
+struct Hit { int s = -1, e = -1; double sim = 0.; };
+
+// Exact flat 8-mer prefix index over one donor slice: builds in O(|hay|) with
+// O(|hay|) touched-bucket cleanup (zero 256 KB memset) and returns occurrences
+// in exact ascending position order identical to std::string_view::find().
+struct FlatIndex8 {
+    static constexpr uint32_t NBUCKETS = 1u << 16;
+    struct Scratch {
+        std::vector<int32_t> head, tail;
+        Scratch() : head(NBUCKETS, -1), tail(NBUCKETS, -1) {}
+    };
+    static Scratch& scratch() {
+        thread_local Scratch s;
+        return s;
+    }
+    std::vector<int32_t> next;
+    std::vector<uint16_t> touched;
+    explicit FlatIndex8(std::string_view hay) {
+        auto& sc = scratch();
+        next.assign(hay.size(), -1);
+        uint32_t code = 0;
+        int valid = 0;
+        for (size_t i = 0; i < hay.size(); ++i) {
+            int b = base2idx(hay[i]);
+            if (b < 0) { valid = 0; code = 0; continue; }
+            code = ((code << 2) | uint32_t(b)) & 0xFFFFu;
+            if (++valid >= 8) {
+                const int32_t pos = int32_t(i - 7);
+                if (sc.head[code] < 0) {
+                    sc.head[code] = sc.tail[code] = pos;
+                    touched.push_back(uint16_t(code));
+                } else {
+                    next[size_t(sc.tail[code])] = pos;
+                    sc.tail[code] = pos;
+                }
+            }
+        }
+    }
+    ~FlatIndex8() {
+        auto& sc = scratch();
+        for (uint16_t c : touched) { sc.head[c] = -1; sc.tail[c] = -1; }
+    }
+    FlatIndex8(const FlatIndex8&) = delete;
+    FlatIndex8& operator=(const FlatIndex8&) = delete;
+    int32_t first(uint16_t code) const { return scratch().head[code]; }
+};
+
+// Fast seed-vote + banded edit-distance local match of needle (<=60 bp) in haystack (<=10 kb)
+inline Hit match_donor(std::string_view hay, const FlatIndex8& idx8, std::string_view nd) {
+    constexpr int K = 11;
+    if (nd.size() < 18 || hay.size() < nd.size()) return {};
+    std::unordered_map<int, int> votes;
+    for (size_t i = 0; i + K <= nd.size(); i += 3) {
+        std::string_view km = nd.substr(i, K);
+        bool hom = true;
+        for (int j = 1; j < K; ++j) if (km[j] != km[0]) { hom = false; break; }
+        if (hom) continue;
+        uint32_t code = 0;
+        bool ok = true;
+        for (int j = 0; j < 8; ++j) {
+            int b = base2idx(km[j]);
+            if (b < 0) { ok = false; break; }
+            code = (code << 2) | uint32_t(b);
+        }
+        if (!ok) {
+            // Exact fallback if first 8 bases contain 'N'
+            size_t p = hay.find(km);
+            int hits = 0;
+            while (p != std::string_view::npos && hits < 8) {
+                int bin = int(std::llround(double(int64_t(p) - int64_t(i)) / 8.0));
+                ++votes[bin];
+                p = hay.find(km, p + 1);
+                ++hits;
+            }
+            continue;
+        }
+        int32_t p = idx8.first(uint16_t(code));
+        int hits = 0;
+        while (p >= 0 && hits < 8) {
+            if (size_t(p) + K <= hay.size() && std::memcmp(hay.data() + p + 8, km.data() + 8, K - 8) == 0) {
+                int bin = int(std::llround(double(int64_t(p) - int64_t(i)) / 8.0));
+                ++votes[bin];
+                ++hits;
+            }
+            p = idx8.next[size_t(p)];
+        }
+    }
+    if (votes.empty()) return {};
+    std::vector<std::pair<int, int>> top(votes.begin(), votes.end());
+    std::sort(top.begin(), top.end(), [](auto a, auto b) {
+        return a.second != b.second ? a.second > b.second : a.first < b.first;
+    });
+    if (top.size() > 3) top.resize(3);
+    Hit best;
+    const int n = int(nd.size());
+    for (auto [bin, v] : top) {
+        const int est = std::max(0, bin * 8 - 10);
+        const int lim = std::min(int(hay.size()), est + n + 20);
+        const std::string_view sub = hay.substr(est, lim - est);
+        const int m = int(sub.size());
+        if (m < n / 2) continue;
+        // Semi-global Smith-Waterman-like edit score (match +1, mismatch -1, indel -2)
+        std::vector<int> prev(m + 1, 0), cur(m + 1, 0);
+        std::vector<int> prev_s(m + 1), cur_s(m + 1);
+        for (int j = 0; j <= m; ++j) prev_s[j] = j;
+        for (int i = 1; i <= n; ++i) {
+            cur[0] = -2 * i;
+            cur_s[0] = 0;
+            for (int j = 1; j <= m; ++j) {
+                int diag = prev[j - 1] + (nd[i - 1] == sub[j - 1] ? 1 : -1);
+                int up = prev[j] - 2;
+                int left = cur[j - 1] - 2;
+                if (diag >= up && diag >= left) { cur[j] = diag; cur_s[j] = prev_s[j - 1]; }
+                else if (up >= left) { cur[j] = up; cur_s[j] = prev_s[j]; }
+                else { cur[j] = left; cur_s[j] = cur_s[j - 1]; }
+            }
+            prev.swap(cur);
+            prev_s.swap(cur_s);
+        }
+        int bj = 0;
+        for (int j = 1; j <= m; ++j) if (prev[j] > prev[bj]) bj = j;
+        double sim = double(prev[bj] + n) / (2.0 * n);  // exact fraction matches if no indels
+        if (sim > best.sim) best = {est + prev_s[bj], est + bj, sim};
+    }
+    return best;
+}
+
+inline int find_poly_run(std::string_view hay, int start, int dir, char base, int max_dist, int min_run = 8) {
+    const int n = int(hay.size());
+    int run = 0;
+    if (dir > 0) {
+        const int lim = std::min(n, start + max_dist);
+        for (int i = std::max(0, start); i < lim; ++i) {
+            if (hay[i] == base) { if (++run >= min_run) return i - min_run + 1; }
+            else run = 0;
+        }
+    } else {
+        const int lim = std::max(0, start - max_dist);
+        for (int i = std::min(n - 1, start); i >= lim; --i) {
+            if (hay[i] == base) { if (++run >= min_run) return i + min_run; }
+            else run = 0;
+        }
+    }
+    return -1;
+}
+
+// Parse CIGAR reference span from an SA:Z: entry's CIGAR field.
+inline int64_t sa_cigar_ref_span(const char* beg, const char* end) {
+    int64_t span = 0, n = 0;
+    for (const char* p = beg; p < end; ++p) {
+        if (*p >= '0' && *p <= '9') {
+            n = 10 * n + (*p - '0');
+            if (n > INT32_MAX) return 0;
+        } else {
+            if (*p == 'M' || *p == 'D' || *p == 'N' || *p == '=' || *p == 'X') span += n;
+            n = 0;
+        }
+    }
+    return span;
+}
+
+inline fragment::Spelling reconstruct_spelling(
+    faidx_t* fai, const std::string& ref, int64_t lo,
+    const std::vector<ClipObs>& rclips, const std::vector<ClipObs>& lclips,
+    const std::vector<std::tuple<std::string, int64_t, int64_t>>& sa_loci,
+    const std::unordered_map<std::string, Axis>& contig_axes) {
+
+    auto [bp_r, rc_cons] = modal_clip_consensus(rclips, false);
+    auto [bp_l, lc_cons] = modal_clip_consensus(lclips, true);
+    if (rc_cons.size() < 16 || lc_cons.size() < 16) return {};
+    if (std::llabs(bp_r - bp_l) > 120) return {};
+    const int64_t span_lo = std::min(bp_l, bp_r), span_hi = std::max(bp_l, bp_r);
+    const int64_t a = std::max<int64_t>(0, (span_lo - lo) - 64);
+    const int64_t b = std::min<int64_t>(int64_t(ref.size()), (span_hi - lo) + 64);
+    if (bp_r < lo + a || bp_r > lo + b || bp_l < lo + a || bp_l > lo + b) return {};
+
+    fragment::Walks walks;
+    const std::string ref_sub = ref.substr(size_t(a), size_t(b - a));
+    walks.emplace(ref_sub, 0.);
+
+    auto inject = [&](const std::string& ins_seq, int kind) {
+        if (ins_seq.size() < size_t(min_size) || ins_seq.size() > 15000) return;
+        const int64_t left_end = bp_r - lo;
+        const int64_t right_beg = bp_l - lo;
+        std::string full;
+        full.reserve(size_t((left_end - a) + ins_seq.size() + (b - right_beg)));
+        full.append(ref, size_t(a), size_t(left_end - a));
+        full.append(ins_seq);
+        full.append(ref, size_t(right_beg), size_t(b - right_beg));
+        (void)kind;
+        walks.try_emplace(std::move(full), 1e-3);
+    };
+
+    // 1. Direct left-clip + right-clip overlap (>= 12 bp, <= 10% mismatch) — rescues 50-150bp INS blocked by loc_ov!
+    {
+        const size_t max_ov = std::min(rc_cons.size(), lc_cons.size());
+        for (size_t ov = max_ov; ov >= 12; --ov) {
+            size_t mm = 0;
+            for (size_t i = 0; i < ov; ++i) mm += (rc_cons[rc_cons.size() - ov + i] != lc_cons[i]);
+            if (mm <= std::max<size_t>(1, ov / 10)) {
+                inject(rc_cons + lc_cons.substr(ov), 1);
+                break;
+            }
+        }
+    }
+
+    // 2. Self-referential SA-donor template bridging (GRCh38.fa ONLY, zero external repeat DB!)
+    if (sa_loci.empty()) return walks.size() > 1 ? fragment::Spelling::anchored(lo + a, ref_sub, std::move(walks)) : fragment::Spelling{};
+    auto axis_for = [&](const std::string& sc) -> Axis {
+        auto it = contig_axes.find(sc);
+        if (it != contig_axes.end() && it->second.length > 0) return it->second;
+        const int64_t clen = faidx_seq_len64(fai, sc.c_str());
+        return {clen > 0 ? int(clen) : 0, false};
+    };
+    std::map<std::pair<std::string, int64_t>, int> buckets;
+    for (const auto& [sc, sp, sspan] : sa_loci) {
+        const Axis sc_ax = axis_for(sc);
+        if (sc_ax.length <= 0) continue;
+        int64_t sp_c = sp;
+        if (sc_ax.flip) {
+            const int64_t eff = sspan > 0 ? sspan : 1;
+            if (eff > sc_ax.length || sp > sc_ax.length - eff) continue;
+            sp_c = sc_ax.length - (sp + eff);
+        }
+        ++buckets[{sc, sp_c / 2000}];
+    }
+    std::vector<std::pair<int, std::pair<std::string, int64_t>>> ranked;
+    for (const auto& [k, cnt] : buckets) ranked.push_back({cnt, k});
+    std::sort(ranked.begin(), ranked.end(), [](const auto& x, const auto& y) {
+        if (x.first != y.first) return x.first > y.first;
+        if (x.second.first != y.second.first)
+            return hap::CoordinateName(x.second.first) < hap::CoordinateName(y.second.first);
+        return x.second.second < y.second.second;
+    });
+    if (ranked.size() > 8) ranked.resize(8);
+
+    const char r_hom = homopolymer_base(rc_cons);
+    const char l_hom = homopolymer_base(lc_cons);
+    const auto [ql_a, ql_n] = trim_poly_at_span(rc_cons);
+    const auto [qr_a, qr_n] = trim_poly_at_span(lc_cons);
+    // Anchor the INNERMOST 55 bp of rc_cons (right up to its end!) and lc_cons (right from its start!)
+    // so zero bases are duplicated and any leading/trailing TSD outside the donor is skipped cleanly!
+    const size_t ql_len = std::min<size_t>(ql_n, 55);
+    const size_t ql_off = ql_a + (ql_n - ql_len);
+    const std::string_view ql_core = std::string_view(rc_cons).substr(ql_off, ql_len);
+    const size_t qr_len = std::min<size_t>(qr_n, 55);
+    const size_t qr_off = qr_a;
+    const std::string_view qr_core = std::string_view(lc_cons).substr(qr_off, qr_len);
+
+    struct DonorCand { std::string seq; int kind; int sa_cnt; double sim; };
+    std::vector<DonorCand> cands_2a, cands_poly;
+    for (const auto& [cnt, key] : ranked) {
+        if (cands_2a.size() >= 3 && cands_poly.size() >= 5) break;
+        const auto& [sc, sb] = key;
+        const Axis sc_ax = axis_for(sc);
+        const int64_t clen = sc_ax.length;
+        if (clen <= 0) continue;
+        const int64_t d_lo = std::max<int64_t>(0, sb * 2000 - 4500);
+        const int64_t d_hi = std::min<int64_t>(clen, sb * 2000 + 6500);
+        if (d_hi - d_lo < 100) continue;
+        std::string dfwd = read_ref(fai, sc, d_lo, d_hi, sc_ax);
+        std::string drev = dfwd;
+        reverse_complement(drev);
+        for (const std::string* dp : {&dfwd, &drev}) {
+            const std::string& dseq = *dp;
+            const FlatIndex8 idx8(dseq);
+            const int rem_rc = int(rc_cons.size() - (ql_off + ql_len));
+            const int pre_lc = int(qr_off);
+            // Always try Case 2a FIRST whenever both non-poly cores are >= 18 bp!
+            bool matched_2a = false;
+            if (ql_core.size() >= 18 && qr_core.size() >= 18) {
+                Hit h1 = match_donor(dseq, idx8, ql_core);
+                Hit h2 = match_donor(dseq, idx8, qr_core);
+                if (h1.s >= 0 && h2.s >= 0 && h1.sim >= 0.78 && h2.sim >= 0.78) {
+                    const int d_after_rc = h1.e + rem_rc;
+                    const int d_before_lc = h2.s - pre_lc;
+                    const int total_len = int(rc_cons.size()) + (d_before_lc - d_after_rc) + int(lc_cons.size());
+                    if (total_len >= min_size && total_len <= 15000 && d_after_rc >= 0 && d_after_rc <= int(dseq.size()) && d_before_lc >= 0 && d_before_lc <= int(dseq.size())) {
+                        std::string recon;
+                        if (d_before_lc >= d_after_rc)
+                            recon = rc_cons + dseq.substr(size_t(d_after_rc), size_t(d_before_lc - d_after_rc)) + lc_cons;
+                        else {
+                            const size_t ov = size_t(d_after_rc - d_before_lc);
+                            if (ov < lc_cons.size()) recon = rc_cons + lc_cons.substr(ov);
+                        }
+                        if (!recon.empty()) {
+                            cands_2a.push_back({std::move(recon), 2, cnt, 0.5 * (h1.sim + h2.sim)});
+                            matched_2a = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (matched_2a) break;
+            // Case 2b: Left clip anchored + Right clip is poly-A/T tail
+            if (!r_hom && (l_hom || qr_core.size() < 18) && ql_core.size() >= 18) {
+                const char pb = l_hom ? l_hom : (std::count(lc_cons.begin(), lc_cons.end(), 'A') >= std::count(lc_cons.begin(), lc_cons.end(), 'T') ? 'A' : 'T');
+                Hit h1 = match_donor(dseq, idx8, ql_core);
+                if (h1.s >= 0 && h1.sim >= 0.80) {
+                    const int d_after_rc = h1.e + rem_rc;
+                    int pp = find_poly_run(dseq, std::max(0, d_after_rc), +1, pb, 6500, 8);
+                    if (pp >= d_after_rc && d_after_rc <= int(dseq.size()) && (pp - h1.s) >= min_size) {
+                        std::string recon = rc_cons + dseq.substr(size_t(d_after_rc), size_t(pp - d_after_rc)) + lc_cons;
+                        cands_poly.push_back({std::move(recon), 3, cnt, h1.sim});
+                        break;
+                    }
+                }
+            }
+            // Case 2c: Right clip anchored + Left clip is poly-T/A tail
+            if ((r_hom || ql_core.size() < 18) && !l_hom && qr_core.size() >= 18) {
+                const char pb = r_hom ? r_hom : (std::count(rc_cons.begin(), rc_cons.end(), 'T') >= std::count(rc_cons.begin(), rc_cons.end(), 'A') ? 'T' : 'A');
+                Hit h2 = match_donor(dseq, idx8, qr_core);
+                if (h2.s >= 0 && h2.sim >= 0.80) {
+                    const int d_before_lc = h2.s - pre_lc;
+                    int pp = find_poly_run(dseq, std::min(int(dseq.size()) - 1, d_before_lc - 1), -1, pb, 6500, 8);
+                    if (pp >= 0 && pp <= d_before_lc && (h2.e - pp) >= min_size) {
+                        std::string recon = rc_cons + dseq.substr(size_t(pp), size_t(d_before_lc - pp)) + lc_cons;
+                        cands_poly.push_back({std::move(recon), 4, cnt, h2.sim});
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // Emit strictly the single best donor candidate (preferring 2-anchor highest sim+SA; for poly-A/T pick median length so a fluke short hit never steals!)
+    if (!cands_2a.empty()) {
+        auto best = std::max_element(cands_2a.begin(), cands_2a.end(), [](const auto& x, const auto& y) {
+            return std::tie(x.sim, x.sa_cnt) < std::tie(y.sim, y.sa_cnt);
+        });
+        inject(best->seq, best->kind);
+    } else if (!cands_poly.empty()) {
+        std::sort(cands_poly.begin(), cands_poly.end(), [](const auto& x, const auto& y) {
+            return x.seq.size() < y.seq.size();
+        });
+        const auto& med = cands_poly[cands_poly.size() / 2];
+        inject(med.seq, med.kind);
+    }
+    if (walks.size() <= 1) return {};
+    return fragment::Spelling::anchored(lo + a, ref_sub, std::move(walks));
+}
+
+}  // namespace donor_bridge
+
 class LinkedEnds {
     const CallConfig& cfg;
     const ChunkSpec& region;
     const ChannelModel& cm;
     const std::int64_t padding;
     const fragment::Markers& markers;
+    std::vector<std::string> contig_names;
+    std::vector<int> contig_rank;
+    std::unordered_map<std::string, Axis> contig_axes;
 
     template<class Function>
     void parallel(size_t count,Function work) const {
@@ -895,12 +1329,12 @@ class LinkedEnds {
     }
     template<class Observe>
     void acquire(WorkerHandles& io,std::int64_t first,std::int64_t last,int min_length,Observe observe) const {
-        HtsItrPtr it(sam_itr_queryi(io.idx.get(),region.tid,first,last));
+        ReadRange it(io.idx.get(),region.tid,first,last,region.axis);
         Bam1Ptr read(bam_init1());
-        if(!it || !read) throw std::runtime_error("Cannot open linked-read window");
+        if(!read) throw std::bad_alloc();
         std::unordered_map<std::string,size_t> names;
         int status;
-        while((status=sam_itr_next(io.fp.get(),it.get(),read.get()))>=0) {
+        while((status=it.next(io.fp.get(),read.get()))>=0) {
             const auto& c=read->core;
             if(c.flag&(BAM_FQCFAIL|BAM_FDUP|BAM_FSECONDARY|BAM_FSUPPLEMENTARY)) continue;
             if(c.l_qseq<min_length) continue;
@@ -927,7 +1361,7 @@ class LinkedEnds {
             if(next-i<min_molecules || b-a>2*halo(cm)) continue;
             windows.emplace_back(a,b);
             const auto lo=std::max<std::int64_t>(0,a-padding),hi=std::min(region.clen,b+padding);
-            auto ref=get_reference(fa,region.chrom,lo,hi);
+            auto ref=get_reference(fa,region,lo,hi);
             auto bg=marked(markers,lo,ref);
             const auto text=std::string_view(bg.empty()?ref:bg);
             const auto half=(b-a)/2;
@@ -953,37 +1387,174 @@ class LinkedEnds {
             }
         }
     }
-    fragment::Spelling extend(std::int64_t first,std::int64_t last,WorkerHandles& io) const {
-        // A local reconstruction needs overlapping reference halos. A
-        // depth deficit wider than both is not itself a sequence. Direct
-        // registrations remain available to the genotype likelihood.
-        if(last-first>2*halo(cm)) return {};
+    struct MateCluster { int count; int32_t tid; int64_t a, b; };
+    struct FetchedMate { int64_t pos; std::string bases; size_t id; uint8_t cl_rank; };
+    struct DeferredMate {
+        size_t win_idx = 0;
+        std::int64_t first = 0, last = 0, lo = 0, hi = 0;
+        bool loc_hap = false;
+        int loc_ov = 0;
+        fragment::Evidence data;
+        std::vector<donor_bridge::ClipObs> rclips, lclips;
+        std::vector<std::tuple<std::string, int64_t, int64_t>> sa_loci;
+        std::unordered_map<std::string, size_t> want_mates;
+        std::vector<MateCluster> clusters;
+        std::vector<FetchedMate> fetched;
+    };
+
+    static int64_t parse_mc_span(const bam1_t* b) {
+        const uint8_t* mc = bam_aux_get(b, "MC");
+        if (!mc || *mc != 'Z') return 0;
+        const char* s = bam_aux2Z(mc);
+        return donor_bridge::sa_cigar_ref_span(s, s + std::strlen(s));
+    }
+
+    std::pair<fragment::Spelling, fragment::Spelling> finish_extend(
+        std::int64_t first, std::int64_t last, std::int64_t lo, std::int64_t hi,
+        bool loc_hap, int loc_ov, fragment::Evidence& data,
+        const std::vector<donor_bridge::ClipObs>& rclips,
+        const std::vector<donor_bridge::ClipObs>& lclips,
+        const std::vector<std::tuple<std::string, int64_t, int64_t>>& sa_loci,
+        WorkerHandles& io) const {
+        const double depth = data.collect(cm.junction_log_odds) / (hi - lo + std::round(cm.mean_rlen) - 1.);
+        const fragment::Occupancy law(cm, loc_hap);
+        const double exp_dp = cm.expected_depth(loc_hap ? 1 : 2);
+        if (depth > exp_dp && law.cost(depth, exp_dp) < -cm.junction_log_odds) return {};
+        auto ref = get_reference(io.fai.get(), region, lo, hi);
+        int a = int(first - lo), b = int(last - lo);
+        auto walks = data.assemble(ref, a, b, cm, loc_hap, loc_ov, cm.junction_log_odds);
+        fragment::Spelling sp1 = fragment::Spelling::anchored(lo + a, std::string_view(ref).substr(a, b - a), std::move(walks));
+        fragment::Spelling sp2;
+        if (!rclips.empty() && !lclips.empty())
+            sp2 = donor_bridge::reconstruct_spelling(io.fai.get(), ref, lo, rclips, lclips, sa_loci, contig_axes);
+        return {std::move(sp1), std::move(sp2)};
+    }
+
+    std::pair<fragment::Spelling, fragment::Spelling> extend_or_defer(
+        size_t win_idx, std::int64_t first, std::int64_t last, WorkerHandles& io,
+        std::unique_ptr<DeferredMate>& deferred) const {
+        if (last - first > 2 * halo(cm)) return {};
         const bool loc_hap = cm.ploidy_at(region.chrom, std::midpoint(first, last)) == 1;
         const int loc_ov = fragment::overlap(cm, loc_hap);
-        const auto lo=std::max<std::int64_t>(0,first-padding);
-        const auto hi=std::min(region.clen,last+padding);
-        if(first-lo<loc_ov || hi-last<loc_ov) return {};
+        const auto lo = std::max<std::int64_t>(0, first - padding);
+        const auto hi = std::min(region.clen, last + padding);
+        if (first - lo < loc_ov || hi - last < loc_ov) return {};
         fragment::Evidence data;
-        acquire(io,lo,hi,loc_ov+1,[&](std::string s,size_t id,const auto& c,const bam1_t*) {
-            data.add(std::move(s),id,c.qual,c.flag&BAM_FUNMAP);
+        std::vector<donor_bridge::ClipObs> rclips, lclips;
+        std::vector<std::tuple<std::string, int64_t, int64_t>> sa_loci;
+        std::unordered_map<std::string, size_t> want_mates;
+        std::vector<std::pair<int32_t, int64_t>> mate_locs;
+        acquire(io, lo, hi, loc_ov + 1, [&](std::string s, size_t id, const auto& c, const bam1_t* b_raw) {
+            if (!(c.flag & BAM_FUNMAP) && c.qual >= min_mapq && c.n_cigar > 0) {
+                const uint32_t* cig = bam_get_cigar(b_raw);
+                const int64_t rs = c.pos, re = bam_endpos(b_raw);
+                // Symmetric interval overlap for discordant mate anchor recruitment (100% RC-invariant!)
+                if ((c.flag & BAM_FPAIRED) && !(c.flag & BAM_FMUNMAP) &&
+                    c.mtid >= 0 && c.mpos >= 0 && size_t(c.mtid) < cm.axes.size() &&
+                    (c.mtid != c.tid || c.mpos < lo || c.mpos >= hi) &&
+                    re >= first - 600 && rs <= last + 600) {
+                    int64_t mp_c = c.mpos;
+                    if (c.mtid != c.tid) {
+                        const Axis maxis = cm.axes[c.mtid];
+                        if (maxis.flip && maxis.length > 0) {
+                            const int64_t mspan = parse_mc_span(b_raw);
+                            const int64_t eff = mspan > 0 ? mspan : 1;
+                            mp_c = std::clamp<int64_t>(int64_t(maxis.length) - (c.mpos + eff), 0, std::max<int64_t>(0, int64_t(maxis.length) - 1));
+                        }
+                    }
+                    want_mates.emplace(bam_get_qname(b_raw), id);
+                    mate_locs.emplace_back(c.mtid, mp_c);
+                }
+                if (bam_cigar_op(cig[0]) == BAM_CSOFT_CLIP) {
+                    const int cl = int(bam_cigar_oplen(cig[0]));
+                    if (cl >= min_clip && rs >= first - 250 && rs <= last + 250 && cl <= int(s.size()))
+                        lclips.push_back({rs, s.substr(0, size_t(cl))});
+                }
+                if (bam_cigar_op(cig[c.n_cigar - 1]) == BAM_CSOFT_CLIP) {
+                    const int cl = int(bam_cigar_oplen(cig[c.n_cigar - 1]));
+                    if (cl >= min_clip && re >= first - 250 && re <= last + 250 && cl <= int(s.size()))
+                        rclips.push_back({re, s.substr(s.size() - size_t(cl))});
+                }
+                if (rs <= last + 250 && re >= first - 250) {
+                    if (const uint8_t* sa = bam_aux_get(b_raw, "SA"); sa && *sa == 'Z') {
+                        for (const char* p = bam_aux2Z(sa); *p;) {
+                            const char* q = p;
+                            while (*q && *q != ';') ++q;
+                            const char* c1 = static_cast<const char*>(std::memchr(p, ',', size_t(q - p)));
+                            if (c1 && c1 + 1 < q) {
+                                const char* c2 = static_cast<const char*>(std::memchr(c1 + 1, ',', size_t(q - (c1 + 1))));
+                                if (c2 && c2 + 1 < q) {
+                                    const char* c3 = static_cast<const char*>(std::memchr(c2 + 1, ',', size_t(q - (c2 + 1))));
+                                    const char* c4 = (c3 && c3 + 1 < q) ? static_cast<const char*>(std::memchr(c3 + 1, ',', size_t(q - (c3 + 1)))) : nullptr;
+                                    int64_t sp = std::strtoll(c1 + 1, nullptr, 10);
+                                    int64_t sspan = (c3 && c4) ? donor_bridge::sa_cigar_ref_span(c3 + 1, c4) : 0;
+                                    if (sp > 0) sa_loci.emplace_back(std::string(p, size_t(c1 - p)), sp - 1, sspan);
+                                }
+                            }
+                            p = *q ? q + 1 : q;
+                        }
+                    }
+                }
+            }
+            data.add(std::move(s), id, c.qual, c.flag & BAM_FUNMAP);
         });
-        // Evaluate the implied number of read starts over all possible
-        // offsets. An overrepresented interval can contain superimposed
-        // paralogs rather than one locus at the calibrated ploidy.
-        const double depth=data.collect(cm.junction_log_odds)/(hi-lo+std::round(cm.mean_rlen)-1.);
-        const fragment::Occupancy law(cm,loc_hap);
+        // Exact monotone pre-depth guard: adding fetched mates only increases bases >= 0,
+        // and law.cost(d, exp_dp) is strictly decreasing for d > exp_dp, so over-depth
+        // satellite/centromere windows are provably rejected before any remote mate seek!
+        const double pre_depth = data.exposure(cm.junction_log_odds) / (hi - lo + std::round(cm.mean_rlen) - 1.);
+        const fragment::Occupancy law(cm, loc_hap);
         const double exp_dp = cm.expected_depth(loc_hap ? 1 : 2);
-        if(depth>exp_dp && law.cost(depth,exp_dp)<-cm.junction_log_odds) return {};
-        auto ref=get_reference(io.fai.get(),region.chrom,lo,hi);
-        int a=int(first-lo),b=int(last-lo);
-        auto walks=data.assemble(ref,a,b,cm,loc_hap,loc_ov,cm.junction_log_odds);
-        return fragment::Spelling::anchored(lo+a,std::string_view(ref).substr(a,b-a),std::move(walks));
+        if (pre_depth > exp_dp && law.cost(pre_depth, exp_dp) < -cm.junction_log_odds) return {};
+
+        if (rclips.size() >= size_t(min_molecules) && lclips.size() >= size_t(min_molecules) && mate_locs.size() >= size_t(min_molecules)) {
+            std::sort(mate_locs.begin(), mate_locs.end());
+            std::vector<MateCluster> clusters;
+            for (size_t i = 0; i < mate_locs.size();) {
+                const int32_t mt = mate_locs[i].first;
+                const int64_t ma = mate_locs[i].second;
+                int64_t mb = ma + 1;
+                size_t j = i + 1;
+                while (j < mate_locs.size() && mate_locs[j].first == mt && mate_locs[j].second <= mb + 500) {
+                    mb = std::max(mb, mate_locs[j].second + 1);
+                    ++j;
+                }
+                clusters.push_back({int(j - i), mt, ma, mb});
+                i = j;
+            }
+            std::sort(clusters.begin(), clusters.end(), [&](const MateCluster& x, const MateCluster& y) {
+                const int rx = (x.tid >= 0 && size_t(x.tid) < contig_rank.size()) ? contig_rank[x.tid] : x.tid;
+                const int ry = (y.tid >= 0 && size_t(y.tid) < contig_rank.size()) ? contig_rank[y.tid] : y.tid;
+                return std::tie(x.count, ry, y.a) > std::tie(y.count, rx, x.a);
+            });
+            if (clusters.size() > 24) clusters.resize(24);
+            // O(1) index stat check: skips all empty contigs on single-chrom sliced BAMs!
+            std::vector<MateCluster> live_clusters;
+            live_clusters.reserve(clusters.size());
+            for (const auto& cl : clusters) {
+                uint64_t mapped = 0, unmapped = 0;
+                if (hts_idx_get_stat(io.idx.get(), cl.tid, &mapped, &unmapped) < 0 || mapped > 0)
+                    live_clusters.push_back(cl);
+            }
+            if (!live_clusters.empty()) {
+                auto dm = std::make_unique<DeferredMate>();
+                dm->win_idx = win_idx; dm->first = first; dm->last = last; dm->lo = lo; dm->hi = hi;
+                dm->loc_hap = loc_hap; dm->loc_ov = loc_ov;
+                dm->data = std::move(data);
+                dm->rclips = std::move(rclips); dm->lclips = std::move(lclips);
+                dm->sa_loci = std::move(sa_loci);
+                dm->want_mates = std::move(want_mates);
+                dm->clusters = std::move(live_clusters);
+                deferred = std::move(dm);
+                return {};
+            }
+        }
+        return finish_extend(first, last, lo, hi, loc_hap, loc_ov, data, rclips, lclips, sa_loci, io);
     }
     std::vector<fragment::Fit> measure(const fragment::Chart& chart,
                                         const std::vector<fragment::Spelling>& paths,WorkerHandles& io) const {
         const auto lo=std::max<std::int64_t>(0,chart.first-padding);
         const auto hi=std::min(region.clen,chart.last+padding);
-        auto ref=get_reference(io.fai.get(),region.chrom,lo,hi);
+        auto ref=get_reference(io.fai.get(),region,lo,hi);
         auto seq=std::string_view(ref).substr(chart.first-lo,chart.last-chart.first);
         const auto context=fragment::marked(markers,chart.first,seq);
         auto candidates=chart.spell(paths,seq);
@@ -1026,7 +1597,26 @@ public:
                const fragment::Markers& substitutions)
         : cfg(config),region(chunk),cm(model),
           padding(std::llround(cm.mean_rlen)+std::int64_t(std::ceil(cm.ins_mean))),
-          markers(substitutions) {}
+          markers(substitutions) {
+        SamFilePtr fp = open_alignment_file(cfg.bam_path, cfg.ref_path);
+        BamHdrPtr hdr(sam_hdr_read(fp.get()));
+        if (hdr) {
+            const size_t nt = size_t(hdr->n_targets);
+            contig_names.resize(nt);
+            std::vector<int> order(nt);
+            std::iota(order.begin(), order.end(), 0);
+            for (size_t i = 0; i < nt; ++i) {
+                contig_names[i] = hdr->target_name[i];
+                if (i < cm.axes.size()) contig_axes.emplace(contig_names[i], cm.axes[i]);
+            }
+            std::vector<hap::CoordinateName> keys;
+            keys.reserve(nt);
+            for (size_t i = 0; i < nt; ++i) keys.emplace_back(contig_names[i]);
+            std::sort(order.begin(), order.end(), [&](int a, int b) { return keys[a] < keys[b]; });
+            contig_rank.resize(nt);
+            for (size_t i = 0; i < nt; ++i) contig_rank[order[i]] = int(i);
+        }
+    }
 
     void resolve(fragment::Apertures outward,fragment::Apertures windows,const std::set<Edit>& edits,
                  const std::map<Edit,VcfRecord>& direct,const CopyTable& copies,
@@ -1035,12 +1625,108 @@ public:
         periodic(outward,windows,nested,fa);
         std::sort(windows.begin(),windows.end());
         windows.erase(std::unique(windows.begin(),windows.end()),windows.end());
-        std::vector<fragment::Spelling> paths(windows.size());
+        std::vector<std::pair<fragment::Spelling, fragment::Spelling>> raw_paths(windows.size());
+        std::vector<std::unique_ptr<DeferredMate>> def_slots(windows.size());
         parallel(windows.size(),[&](size_t i,WorkerHandles& io) {
             const auto [a,b]=windows[i];
-            paths[i]=extend(a,b,io);
+            raw_paths[i]=extend_or_defer(i,a,b,io,def_slots[i]);
         });
-        std::erase_if(paths,[](const auto& p){ return p.alleles.empty(); });
+        std::vector<DeferredMate*> deferred;
+        for (auto& p : def_slots) if (p) deferred.push_back(p.get());
+        if (!deferred.empty()) {
+            struct RawIv { int32_t tid; int64_t a, b; uint32_t d_idx; uint8_t cl_rank; };
+            std::vector<RawIv> raw_ivs;
+            for (uint32_t di = 0; di < deferred.size(); ++di) {
+                for (uint8_t rk = 0; rk < deferred[di]->clusters.size(); ++rk) {
+                    const auto& cl = deferred[di]->clusters[rk];
+                    raw_ivs.push_back({cl.tid, cl.a, cl.b, di, rk});
+                }
+            }
+            std::sort(raw_ivs.begin(), raw_ivs.end(), [](const RawIv& x, const RawIv& y) {
+                return std::tie(x.tid, x.a, x.b, x.d_idx, x.cl_rank) < std::tie(y.tid, y.a, y.b, y.d_idx, y.cl_rank);
+            });
+            struct OwnerSpan { uint32_t d_idx; int64_t a, b; uint8_t cl_rank; };
+            struct MergedIv { int32_t tid; int64_t a, b; std::vector<OwnerSpan> owners; };
+            std::vector<MergedIv> merged;
+            for (const auto& iv : raw_ivs) {
+                if (merged.empty() || merged.back().tid != iv.tid || iv.a > merged.back().b) {
+                    merged.push_back({iv.tid, iv.a, iv.b, {{iv.d_idx, iv.a, iv.b, iv.cl_rank}}});
+                } else {
+                    merged.back().b = std::max(merged.back().b, iv.b);
+                    merged.back().owners.push_back({iv.d_idx, iv.a, iv.b, iv.cl_rank});
+                }
+            }
+            std::vector<std::vector<std::pair<uint32_t, FetchedMate>>> iv_hits(merged.size());
+            parallel(merged.size(), [&](size_t mi, WorkerHandles& io) {
+                const auto& m = merged[mi];
+                struct WantEntry { uint32_t di; size_t id; int min_l; int64_t cl_a, cl_b; uint8_t cl_rank; };
+                std::unordered_map<std::string, std::vector<WantEntry>> want_iv;
+                for (const auto& ow : m.owners) {
+                    const auto* dm = deferred[ow.d_idx];
+                    for (const auto& [qn, id] : dm->want_mates)
+                        want_iv[qn].push_back({ow.d_idx, id, dm->loc_ov + 1, ow.a, ow.b, ow.cl_rank});
+                }
+                if (want_iv.empty()) return;
+                if (m.tid < 0 || size_t(m.tid) >= cm.axes.size()) return;
+                const Axis mate_axis = cm.axes[m.tid];
+                ReadRange mit(io.idx.get(), m.tid, m.a, m.b, mate_axis);
+                Bam1Ptr mread(bam_init1());
+                if (!mread) return;
+                auto& out_h = iv_hits[mi];
+                while (mit.next(io.fp.get(), mread.get()) >= 0) {
+                    const auto& mc = mread->core;
+                    if (mc.flag & (BAM_FQCFAIL|BAM_FDUP|BAM_FSECONDARY|BAM_FSUPPLEMENTARY|BAM_FUNMAP)) continue;
+                    const char* qn = bam_get_qname(mread.get());
+                    auto it_w = want_iv.find(qn);
+                    if (it_w == want_iv.end()) continue;
+                    const int64_t rend = bam_endpos(mread.get());
+                    std::string seq;
+                    for (const auto& we : it_w->second) {
+                        if (mc.l_qseq >= we.min_l && mc.pos < we.cl_b && rend > we.cl_a) {
+                            if (seq.empty()) {
+                                seq = bases_of(mread.get());
+                                std::string rcs = seq;
+                                reverse_complement(rcs);
+                                if (rcs < seq) seq = std::move(rcs);
+                            }
+                            out_h.push_back({we.di, {mc.pos, seq, we.id, we.cl_rank}});
+                        }
+                    }
+                }
+            });
+            for (auto& bucket : iv_hits) {
+                for (auto& [di, fm] : bucket) deferred[di]->fetched.push_back(std::move(fm));
+            }
+            parallel(deferred.size(), [&](size_t di, WorkerHandles& io) {
+                auto* dm = deferred[di];
+                // Dedup per molecule id by (cl_rank, pos, bases) and sort strictly by physical
+                // content (id, pos, bases) — 100% invariant to QNAME bijections and RC!
+                std::sort(dm->fetched.begin(), dm->fetched.end(), [](const FetchedMate& x, const FetchedMate& y) {
+                    return std::tie(x.id, x.cl_rank, x.pos, x.bases) < std::tie(y.id, y.cl_rank, y.pos, y.bases);
+                });
+                std::vector<FetchedMate> dedup;
+                dedup.reserve(dm->fetched.size());
+                for (auto& fm : dm->fetched) {
+                    if (!dedup.empty() && dedup.back().id == fm.id) continue;
+                    dedup.push_back(std::move(fm));
+                }
+                std::sort(dedup.begin(), dedup.end(), [](const FetchedMate& x, const FetchedMate& y) {
+                    return std::tie(x.id, x.pos, x.bases) < std::tie(y.id, y.pos, y.bases);
+                });
+                for (auto& fm : dedup) dm->data.add(std::move(fm.bases), fm.id, 0, true);
+                raw_paths[dm->win_idx] = finish_extend(
+                    dm->first, dm->last, dm->lo, dm->hi, dm->loc_hap, dm->loc_ov,
+                    dm->data, dm->rclips, dm->lclips, dm->sa_loci, io);
+                def_slots[dm->win_idx].reset();
+            });
+        }
+        std::vector<fragment::Spelling> paths;
+        paths.reserve(raw_paths.size() * 2);
+        for (auto& [p1, p2] : raw_paths) {
+            if (!p1.alleles.empty()) paths.push_back(std::move(p1));
+            if (!p2.alleles.empty()) paths.push_back(std::move(p2));
+        }
+
         // The clipped walks, explicit registrations, and template graph
         // all meet here. A compound copy also contributes its ordinary
         // background so that a small variant cannot buy a large one.
@@ -1048,7 +1734,7 @@ public:
             if(e.start<1 || e.right+e.removed>region.clen || observed.records.contains(e)) return;
             std::string original;
             if(e.right+e.removed>e.start)
-                original=get_reference(fa,region.chrom,e.start,e.right+e.removed);
+                original=get_reference(fa,region,e.start,e.right+e.removed);
             paths.push_back(fragment::Spelling::registered(e,original));
         };
         for(const auto& e:edits) nominate(e);
@@ -1132,7 +1818,7 @@ inline Panel resolve(const CallConfig& cfg, const std::vector<ChunkSpec>& chunks
                 // complete tract is not censored.
                 if(r.svtype=="DUP" && r.pos0>=0 && r.svlen>0 && r.end0<region.clen &&
                    r.end0-r.pos0==r.svlen && r.svlen<=2*halo(cm)) {
-                    auto s=get_reference(fa.get(),region.chrom,r.pos0+1,r.end0+1);
+                    auto s=get_reference(fa.get(),region,r.pos0+1,r.end0+1);
                     if(s.find('N')==s.npos) e={r.pos0+1,r.pos0+1,0,std::move(s)};
                 }
                 if (e.inserted.empty() && !explicit_path(r, e)) {
@@ -1237,6 +1923,12 @@ inline Panel resolve(const CallConfig& cfg, const std::vector<ChunkSpec>& chunks
 
 }  // namespace junction
 
+struct LocalEvidence {
+    int64_t offset = 0;
+    size_t length = 0;
+    std::vector<LocalCluster> support;
+};
+
 inline ChunkResult process_chunk(
     const std::string& bam_path,
     const std::string& ref_path,
@@ -1247,6 +1939,9 @@ inline ChunkResult process_chunk(
     int64_t chrom_len,
     const ChannelModel& cm,
     Paradigm paradigm,
+    junction::DepthTape& exposure,
+    size_t slot,
+    LocalEvidence& pending,
     WorkerHandles* shared_wh = nullptr,
     bool sv_only = false
 ) {
@@ -1272,31 +1967,21 @@ inline ChunkResult process_chunk(
     samFile* fp_raw = wh->fp.get();
     hts_idx_t* idx_raw = wh->idx.get();
     faidx_t* fai_raw = wh->fai.get();
-    const int chrom_ploidy = cm.ploidy_for(chrom);
+    (void)sv_only;
 
 
     // Pull from the entire observation window, including both halos.
     // The alignment iterator is the authority even when its index names
     // a nearby storage block. With no rows, the pileup, covered-base
     // count, physical ordinals and all event sets are empty.
-    HtsItrPtr it(sam_itr_queryi(idx_raw,tid,win_beg,win_end));
+    const auto axis = cm.axes.at(tid);
+    ReadRange it(idx_raw, tid, win_beg, win_end, axis);
     Bam1Ptr b(bam_init1());
-    if(!it || !b) throw std::runtime_error("Cannot open alignment interval");
-    int ret=sam_itr_next(fp_raw,it.get(),b.get());
-    if(ret < -1) throw std::runtime_error("Corrupt or truncated alignment stream while processing chunk");
-    if(ret < 0) return out;
-
-    int fetched_len = 0;
-    char* rseq_raw = faidx_fetch_seq(fai_raw, chrom.c_str(), win_beg, win_end - 1, &fetched_len);
-    if (!rseq_raw || fetched_len <= 1) { free(rseq_raw); return out; }
-    std::string ref(rseq_raw, fetched_len);
-    free(rseq_raw);
-    if(fetched_len!=win_end-win_beg) {
-        // Use exactly the reference interval available for this tile.
-        it.reset(sam_itr_queryi(idx_raw,tid,win_beg,win_beg+fetched_len));
-        if(!it) throw std::runtime_error("Cannot reopen alignment interval");
-        ret=sam_itr_next(fp_raw,it.get(),b.get());
-    }
+    if (!b) throw std::bad_alloc();
+    int ret = it.next(fp_raw, b.get());
+    if (ret < 0) return out;
+    std::string ref = read_ref(fai_raw, chrom, win_beg, win_end, axis);
+    if (ref.size() <= 1) return out;
     size_t W = ref.size();
     win_end = win_beg + static_cast<int64_t>(W);
 
@@ -1305,7 +1990,7 @@ inline ChunkResult process_chunk(
     std::deque<AllelePileup> alleles;
     std::vector<uint32_t> total_dp(W, 0);
     if (use_flow) {
-        wh->depth.attach(fp_raw, idx_raw, fai_raw, chrom, tid, chrom_len, cm.depth_bin_size);
+        wh->depth.attach(fp_raw, idx_raw, fai_raw, chrom, tid, chrom_len, cm.depth_bin_size, axis);
         wh->depth.open(win_beg, ref);
     }
 
@@ -1321,6 +2006,7 @@ inline ChunkResult process_chunk(
         uint8_t mapq = 0, mapq2 = 0;
         float nm_rate = 0.0f;
         bool is_spliced = false;
+        bool additional = false;
     };
     std::vector<ReadMeta> reads_meta;
     std::unordered_map<std::string, uint32_t> qname_to_id;
@@ -1479,7 +2165,7 @@ inline ChunkResult process_chunk(
     std::replace(known.begin(),known.end(),'N','\0');
     junction::homolog::Survey survey;
     junction::homolog::Context context(win_beg,normalized,chrom_len);
-    for(;ret>=0;ret=sam_itr_next(fp_raw,it.get(),b.get())) {
+    for(;ret>=0;ret=it.next(fp_raw,b.get())) {
         junction::equivalent::reduce(b.get(),ref,win_beg);
         if (use_decon) library.observe(b.get(),normalized,win_beg,core_beg,core_end,stream);
         uint16_t flg = b->core.flag;
@@ -1529,6 +2215,8 @@ inline ChunkResult process_chunk(
                     rm.pos2 = aln_pos; rm.end2 = aln_end;
                     rm.strand2 = static_cast<uint8_t>(strand); rm.mapq2 = mapq;
                     rm.nm_rate = 0.5f * (rm.nm_rate + nm_rate);
+                } else {
+                    rm.additional = true;
                 }
             }
         } else {
@@ -1542,13 +2230,13 @@ inline ChunkResult process_chunk(
         if (use_decon && junction::homolog::Survey::eligible(b.get())) {
             const auto* measurement = qlen>library.k ? &library.reads.back() : nullptr;
             survey.observe(b.get(),measurement,rid,context,{core_beg,core_end},library.k,cm.total_err_rate,
-                           [&](int64_t a,int64_t z){return junction::get_reference(fai_raw,chrom,a,z);});
+                           [&](int64_t a,int64_t z){return read_ref(fai_raw,chrom,a,z,axis);});
         }
         if (use_flow) wh->depth.observe(b.get(), win_beg, ref);
 
         const auto first_signature=sv_sigs.size();
         // 1. Split-read SA:Z: SV extraction (malformed-tag safe)
-        extract_sa_sv_signatures(b.get(), chrom, win_beg, win_end, rid, sv_sigs);
+        extract_sa_sv_signatures(b.get(), chrom, win_beg, win_end, rid, sv_sigs, axis);
 
         // 2. Discordant Paired-End SV signatures & anchored unmapped-mate tracking (auto-active iff paired-end)
         if (cm.is_paired && mapq >= 20 && !has_splice_skip && cm.frac_spliced_reads < 0.05) {
@@ -2114,11 +2802,43 @@ inline ChunkResult process_chunk(
         if(middle>=core_beg && middle<core_end && b-a<=2*junction::halo(cm))
             out.structural.outward.emplace_back(a,b);
     }
-    out.structural.registry = std::move(survey).finish(cav.read_ps_id,cav.read_p_h0);
-    auto sv_calls = call_structural_variants(
-        sv_sigs, ref, win_beg, chrom_len, total_dp, wh->depth, cav.read_p_h0, cav.read_ps_id, cm,
-        use_flow, use_cavity, chrom_ploidy, chrom
+    out.structural.registry = std::move(survey).finish(
+        cav.read_ps_id, cav.read_p_h0,
+        [&](std::uint32_t id, const junction::homolog::Footprints& events) {
+            if (id >= reads_meta.size()) return true;
+            const auto& r = reads_meta[id];
+            return r.additional || events.spanned(r.pos, r.end) ||
+                   (r.pos2 >= 0 && events.spanned(r.pos2, r.end2));
+        });
+    if (use_flow) exposure.publish(slot, wh->depth);
+    pending.offset = win_beg;
+    pending.length = ref.size();
+    pending.support = collect_support(
+        sv_sigs, ref, win_beg, chrom_len, total_dp, cav.read_p_h0, cav.read_ps_id, cm, use_flow, use_cavity
     );
+    return out;
+}
+
+inline void score_signatures(
+    junction::Shard& out,
+    const junction::ChunkSpec& tile,
+    const ChannelModel& cm,
+    Paradigm paradigm,
+    LocalEvidence& pending,
+    faidx_t* fa
+) {
+    if (pending.support.empty()) return;
+    const auto& [chrom, tid, core_beg, core_end, chrom_len, axis] = tile;
+    (void)core_beg;
+    (void)core_end;
+    const bool use_flow = (paradigm == Paradigm::UNIFIED || paradigm == Paradigm::FLOW);
+    const bool use_decon = (paradigm == Paradigm::UNIFIED || paradigm == Paradigm::CAVITY);
+    const int64_t l = pending.offset, r = l + static_cast<int64_t>(pending.length);
+    const std::string ref = read_ref(fa, chrom, l, r, axis);
+    auto sv_calls = score_support(
+        pending.support, ref, l, chrom_len, cm, use_flow, use_decon, cm.ploidy_for(chrom), chrom
+    );
+    std::vector<LocalCluster>().swap(pending.support);
     for (auto& sc : sv_calls) {
         // An unresolved pair measures two displaced ends, not the
         // sequence between those ends. The local observation now enters
@@ -2160,10 +2880,8 @@ inline ChunkResult process_chunk(
             else { rec.gt = "0/1"; rec.ps_id = -1; }
             rec.pl_str = std::to_string(sc.pl[0]) + "," + std::to_string(sc.pl[1]) + "," + std::to_string(sc.pl[2]);
         }
-        out.structural.signatures.push_back(std::move(rec));
+        out.signatures.push_back(std::move(rec));
     }
-
-    return out;
 }
 
 
@@ -2197,7 +2915,70 @@ inline void apply_hap_ploidy_to_channel(ChannelModel& cm_out, const hap::PloidyM
     }
 }
 
-// Single unified channel + hap::CopyNumber calibration used across chiasm call, chiasm sv, chiasm trio, and Python calibrate_channel.
+inline void native_intervals(ChannelModel& cm) {
+    for (auto& axis : cm.axes) axis.source.reset();
+    for (auto& [name, ivs] : cm.diploid_stretches) {
+        auto view = cm.reflected_length.find(name);
+        if (view == cm.reflected_length.end()) continue;
+        std::reverse(ivs.begin(), ivs.end());
+        for (auto& q : ivs) q = {view->second - q.second, view->second - q.first};
+    }
+}
+inline ChannelModel fit_on_axis(const std::string& bam_path, const std::string& ref_path,
+                                const std::string& region, int threads, const hap::PloidyMap* prior) {
+    hap::PloidyMap learned;
+    if (!prior) {
+        infer_hap_ploidy_map(bam_path, ref_path, region, threads, learned);
+        prior = &learned;
+    }
+    auto cm = calibrate_channel(prior->frames, bam_path, ref_path, region, threads);
+    if (!prior->empty() || prior->genome_haploid) apply_hap_ploidy_to_channel(cm, *prior);
+    return cm;
+}
+inline void native_channel(ChannelModel& cm) {
+    uint64_t normal = 0, reversed = 0;
+    for (const auto& [name, n] : cm.depth_probe_bases)
+        (cm.reflected_length.contains(name) ? reversed : normal) += n;
+    if (!reversed) { cm.reflected_length.clear(); return; }
+    auto mix = [&](auto&& self, auto& x, const auto& y) -> void {
+        using T = std::remove_cvref_t<decltype(x)>;
+        if constexpr (std::is_same_v<T, double>)
+            x = normal ? (normal * x + reversed * y) / (normal + reversed) : y;
+        else if constexpr (std::is_same_v<T, uint8_t>) x = (normal && x) || y;
+        else for (size_t j = 0; j < x.size(); ++j) self(self, x[j], y[j]);
+    };
+    auto report = [&](auto& table, auto change) {
+        auto reverse = table;
+        std::swap(reverse[0], reverse[1]);
+        for (auto& row : reverse) change(row);
+        mix(mix, table, reverse);
+    };
+    auto strands = [&](auto& ...tables) { (report(tables, [](auto&){}), ...); };
+    auto letters = [&](auto& ...tables) {
+        auto change = [](auto& row) { for (auto& h : row) std::reverse(h.begin(), h.end()); };
+        (report(tables, change), ...);
+    };
+    auto contexts = [&](auto& ...tables) {
+        auto change = [](auto& row) {
+            for (auto& h : row) {
+                const auto old = h;
+                for (int i = 0; i < 64; ++i)
+                    h[i] = old[63 - ((i % 4) * 16 + (i / 4 % 4) * 4 + i / 16)];
+            }
+        };
+        (report(tables, change), ...);
+    };
+    strands(cm.e_sub_bq, cm.e_sub_mean, cm.e_ins_mean, cm.e_del_mean, cm.kappa_sub,
+            cm.e_del_hp, cm.e_ins_hp, cm.kappa_del_hp, cm.kappa_ins_hp,
+            cm.e_del_str, cm.e_ins_str, cm.kappa_del_str, cm.kappa_ins_str,
+            cm.p_rl, cm.kappa_rl_hp);
+    letters(cm.e_del_hp_base, cm.e_ins_hp_base, cm.kappa_del_hp_base,
+            cm.kappa_ins_hp_base, cm.p_rl_base, cm.kappa_rl_hp_base);
+    contexts(cm.e_del_hp_ctx, cm.e_ins_hp_ctx, cm.kappa_del_hp_ctx,
+             cm.kappa_ins_hp_ctx, cm.has_hp_ctx);
+    cm.build_rle_log_tables();
+    cm.reflected_length.clear();
+}
 inline ChannelModel calibrate_channel_with_ploidy(
     const std::string& bam_path,
     const std::string& ref_path,
@@ -2205,14 +2986,9 @@ inline ChannelModel calibrate_channel_with_ploidy(
     int threads = 1,
     const hap::PloidyMap* precomputed_ploidy = nullptr
 ) {
-    ChannelModel cm = calibrate_channel(bam_path, ref_path, region, threads);
-    if (precomputed_ploidy) {
-        apply_hap_ploidy_to_channel(cm, *precomputed_ploidy);
-    } else {
-        hap::PloidyMap pm;
-        infer_hap_ploidy_map(bam_path, ref_path, region, threads, pm);
-        if (!pm.empty() || pm.genome_haploid) apply_hap_ploidy_to_channel(cm, pm);
-    }
+    auto cm = fit_on_axis(bam_path, ref_path, region, threads, precomputed_ploidy);
+    native_intervals(cm);
+    native_channel(cm);
     return cm;
 }
 
@@ -2230,7 +3006,7 @@ inline void collect_sv_calls_only(
     cov_bases_out = 0;
     sv_gate_open_out = false;
 
-    cm_out = calibrate_channel_with_ploidy(cfg.bam_path, cfg.ref_path, cfg.region, cfg.threads, unified_ploidy);
+    cm_out = fit_on_axis(cfg.bam_path, cfg.ref_path, cfg.region, cfg.threads, unified_ploidy);
     if (cfg.verbose) cm_out.print_summary(std::cerr);
 
     SamFilePtr fp = open_alignment_file(cfg.bam_path, cfg.ref_path);
@@ -2247,7 +3023,15 @@ inline void collect_sv_calls_only(
         std::string name = hdr->target_name[tid];
         if (!faidx_has_seq(fai.get(), name.c_str())) return;
         int64_t length = std::min<int64_t>(hdr->target_len[tid], faidx_seq_len(fai.get(), name.c_str()));
-        if (!cfg.region.empty()) query = {std::max<int64_t>(0, beg), std::min(length, end)};
+        if (!cfg.region.empty()) {
+            const Axis axis = cm_out.axes.at(tid);
+            const int b = std::clamp<int64_t>(beg, 0, length);
+            const int e = std::clamp<int64_t>(end, 0, length);
+            if (b >= e || !axis.length) return;
+            const int hi = axis.tail(fai.get(), name.c_str(), e);
+            const int lo = std::max(0, b - 1);
+            query = {axis.start(lo, hi), axis.stop(lo, hi)};
+        }
         query.add(chunks, name, tid, length, fp.get(), idx.get(), cm_out);
     };
 
@@ -2301,6 +3085,8 @@ inline void collect_sv_calls_only(
         const size_t first = range.first, last = range.last;
         const size_t n = last - first;
         std::vector<junction::Shard> structural(n);
+        std::vector<LocalEvidence> pending(n);
+        junction::DepthTape exposure(n);
         std::vector<int64_t> chunk_cov(n, 0);
         std::exception_ptr worker_exc = nullptr;
         std::atomic<bool> worker_failed{false};
@@ -2329,7 +3115,7 @@ inline void collect_sv_calls_only(
                         cfg.bam_path, cfg.ref_path,
                         chunks[ci].chrom, chunks[ci].tid,
                         chunks[ci].beg, chunks[ci].end, chunks[ci].clen,
-                        cm_out, cfg.paradigm, &wh, /*sv_only=*/true
+                        cm_out, cfg.paradigm, exposure, local, pending[local], &wh, /*sv_only=*/true
                     );
                     chunk_cov[local] = cr.covered_bases;
                     structural[local] = std::move(cr.structural);
@@ -2342,13 +3128,48 @@ inline void collect_sv_calls_only(
             }
         }
         if (worker_exc) std::rethrow_exception(worker_exc);
+        {
+            std::vector<junction::DepthTape::Request> queries;
+            for (auto& t : pending)
+                for (auto& u : t.support)
+                    if (u.integral) queries.push_back({u.pos0 + 1, u.end0 + 1, &u.contrast});
+            if (!queries.empty()) {
+                auto& io = handles.front();
+                if (!io.fp) {
+                    io.fp = open_alignment_file(cfg.bam_path, cfg.ref_path);
+                    io.idx.reset(sam_index_load(io.fp.get(), cfg.bam_path.c_str()));
+                    io.fai.reset(fai_load(cfg.ref_path.c_str()));
+                }
+                const auto& c = chunks[first];
+                io.depth.attach(io.fp.get(), io.idx.get(), io.fai.get(), c.chrom, c.tid, c.clen, cm_out.depth_bin_size, c.axis);
+                exposure.finish(io.depth, queries, cm_out);
+            }
+        }
+        #pragma omp parallel for schedule(dynamic) num_threads(nt_call)
+        for (size_t i = 0; i < n; ++i) {
+            if (worker_failed.load(std::memory_order_relaxed)) continue;
+            try {
+                auto& io = handles[omp_get_thread_num()];
+                if (!io.fp) {
+                    io.fp = open_alignment_file(cfg.bam_path, cfg.ref_path);
+                    io.idx.reset(sam_index_load(io.fp.get(), cfg.bam_path.c_str()));
+                    io.fai.reset(fai_load(cfg.ref_path.c_str()));
+                }
+                score_signatures(structural[i], chunks[i + first], cm_out, cfg.paradigm, pending[i], io.fai.get());
+            } catch (...) {
+                #pragma omp critical(chiasm_sv_err)
+                if (!worker_exc) { worker_exc = std::current_exception(); worker_failed.store(true, std::memory_order_relaxed); }
+            }
+        }
+        if (worker_exc) std::rethrow_exception(worker_exc);
+        std::vector<LocalEvidence>().swap(pending);
         for (int64_t c : chunk_cov) cov_bases_out += c;
         auto part = junction::resolve(cfg, {chunks.begin() + first, chunks.begin() + last},
                                       std::move(structural), cm_out);
         sv_gate_open_out |= part.gate.gate_open;
         for (size_t k = 0; k < part.passed.size(); ++k) {
             for (auto& r : part.passed[k]) {
-                if (query.contains(r)) sv_out.push_back(std::move(r));
+                sv_out.push_back(std::move(r));
             }
         }
     }
@@ -2419,8 +3240,78 @@ inline void merge_and_sort_records(std::vector<VcfRecord>& recs) {
 // has been learned. The structural scan emits records grouped by contig
 // in header order, including contigs missing from the small-call stream.
 // Release each merged batch before asking for the next.
+// Padding bases are not physical parts of the event. Resolve conflicts in
+// the observation frame, where the likelihood placed both alleles, never
+// between independently left-padded records from two different frames.
+class Reporting {
+    hap::Files file;
+    int tid = -1;
+    hts_pos_t lo = 0, hi = 0;
+    hap::OutputFrame native;
+
+    void sequence(VcfRecord& r, Axis axis) {
+        hap::Call c;
+        c.tid = r.tid;
+        c.pos = r.pos0;
+        c.successor = r.successor;
+        c.ref = std::move(r.ref);
+        const auto sep = r.alt.find(',');
+        if (sep == std::string::npos) c.alt.push_back(std::move(r.alt));
+        else c.alt = {r.alt.substr(0, sep), r.alt.substr(sep + 1)};
+        native.restore(c, axis, file.fai, r.chrom.c_str());
+        r.ref = std::move(c.ref);
+        r.alt = std::move(c.alt.front());
+        if (c.alt.size() > 1) r.alt += "," + c.alt[1];
+        r.pos0 = c.pos;
+        r.end0 = r.pos0 + int64_t(r.ref.size()) - 1;
+    }
+    void restore(VcfRecord& r, Axis axis) {
+        if (!axis.flip) return;
+        if (r.ps_id > 0) r.ps_id = axis.length + 1LL - r.ps_id;
+        std::swap(r.s0_alt, r.s1_alt);
+        if (r.alt.front() != '<') {
+            sequence(r, axis);
+            return;
+        }
+        // A symbolic interval covers [POS, END) in zero-based bases; reflect the
+        // two cuts and obtain a new left padding base (clamping telomeric events
+        // at contig start to pos0 = 0 per VCF 4.3 instead of throwing).
+        const int64_t first = int64_t(axis.length) - 1LL - r.end0;
+        const int64_t last = int64_t(axis.length) - 1LL - r.pos0;
+        if (last < first || last > axis.length)
+            throw std::runtime_error("Invalid reflected symbolic structural allele");
+        r.pos0 = std::max<int64_t>(0, first - 1);
+        r.end0 = std::max<int64_t>(r.pos0, last - 1);
+        r.ref = read_ref(file.fai, r.chrom, r.pos0, r.pos0 + 1, {axis.length, false});
+    }
+public:
+    explicit Reporting(const CallConfig& cfg) {
+        file.open(cfg.bam_path, cfg.ref_path);
+        if (cfg.region.empty()) return;
+        if (!sam_parse_region(file.hdr, cfg.region.c_str(), &tid, &lo, &hi, 0) || tid < 0)
+            throw std::runtime_error("Invalid genomic region: " + cfg.region);
+        if (!file.length(tid)) throw std::runtime_error("Region not in reference");
+    }
+    void project(std::vector<VcfRecord>& rows, const std::vector<Axis>& axes) {
+        bool reordered = false;
+        for (auto& r : rows) {
+            const auto view = axes.at(r.tid);
+            if (!view.flip) continue;
+            restore(r, view);
+            reordered = true;
+        }
+        if (tid >= 0) std::erase_if(rows, [&](const VcfRecord& r) {
+            return r.tid != tid || r.pos0 < lo || r.pos0 >= hi;
+        });
+        if (reordered) std::stable_sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+            return std::tie(a.tid, a.pos0, a.ref, a.alt) < std::tie(b.tid, b.pos0, b.ref, b.alt);
+        });
+    }
+};
+
 template <typename Emit>
 inline void visit_chiasm_calls(const CallConfig& cfg, CollectedCalls& col, bool pass_only, Emit emit) {
+    Reporting report(cfg);
     std::vector<VcfRecord> small, structural;
     std::vector<std::pair<std::string, int64_t>> small_contigs;
     hap::PloidyMap ploidy;
@@ -2429,21 +3320,29 @@ inline void visit_chiasm_calls(const CallConfig& cfg, CollectedCalls& col, bool 
     auto finish = [&](int through) {
         if (!started && !cfg.small_only)
             collect_sv_calls_only(cfg, col.cm, col.contigs, structural, col.total_cov_bases,
-                                  col.sv_gate_open, (ploidy.empty() && !ploidy.genome_haploid) ? nullptr : &ploidy);
+                                  col.sv_gate_open, ploidy.frames.empty() ? nullptr : &ploidy);
         started = true;
         col.germ_gate_open |= !small.empty();
         while (next < structural.size() && structural[next].tid <= through)
             small.push_back(std::move(structural[next++]));
         if (!small.empty()) {
             merge_and_sort_records(small);
+            report.project(small, cfg.small_only ? ploidy.frames : col.cm.axes);
             emit(small);
             small.clear();
+        }
+        if (through < std::numeric_limits<int>::max()) {
+            const auto& ax_vec = cfg.small_only ? ploidy.frames : col.cm.axes;
+            if (through >= 0 && size_t(through) < ax_vec.size() &&
+                ax_vec[through].source && ax_vec[through].source->endpoints)
+                ax_vec[through].source->endpoints->evict(through);
         }
     };
     if (!cfg.sv_only)
         collect_hap_small_variants(cfg, small, small_contigs, pass_only, &ploidy, finish);
     // Empty batch list, structural-only call, or trailing structural contigs.
     if (!started || next < structural.size()) finish(std::numeric_limits<int>::max());
+    native_intervals(col.cm);
     if (col.contigs.empty()) col.contigs = std::move(small_contigs);
 }
 

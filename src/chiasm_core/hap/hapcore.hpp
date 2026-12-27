@@ -37,15 +37,15 @@ inline double lse(double a, double b) {
     double d = a - b;
     return d > 40 ? a : a + std::log1p(std::exp(-d));
 }
-// the value below which half of the weight lies; v: values and their weights
+// the value below which half of the weight lies, or the share q of it; v: values and their weights
 typedef std::vector<std::pair<double, double>> Weighted;
-inline double weighted_median(Weighted v) {
+inline double weighted_median(Weighted v, double q = 0.5) {
     std::sort(v.begin(), v.end());
     double n = 0, c = 0;
     for (auto& x : v) n += x.second;
     for (auto& x : v)
-        if ((c += x.second) >= 0.5 * n) return x.first;
-    return 0;
+        if ((c += x.second) >= q * n) return x.first;
+    return v.empty() ? 0 : v.back().first;
 }
 // the same for counts, each of which stands for the unit interval around it: moves smoothly where a plain median jumps from one integer to the next
 inline double count_median(const Weighted& v) {
@@ -119,7 +119,7 @@ inline std::vector<Tract> find_tracts(const uint8_t* b, int n, const std::vector
             const int need = tract_min_len(u) - u;
             int i = std::max(u, w[0]);
             while (i > u && b[i - 1] < 4 && b[i - 1] == b[i - 1 - u]) --i;
-            while (i <= std::min(w[1], n - 1)) {
+            while (i <= std::min(w[1] + u - 1, n - 1)) {
                 // bit k: does a run of `need` equal bases begin here?
                 uint64_t g = ~ends(i, u);
                 for (int k = need - 1, d = 1; k > 0; k -= d, d *= 2) {
@@ -133,7 +133,7 @@ inline std::vector<Tract> find_tracts(const uint8_t* b, int n, const std::vector
                     continue;
                 }
                 const int s = i + std::countr_zero(g);
-                if (s > w[1]) break;
+                if (s > w[1] + u - 1) break;
                 int e = s + need;
                 for (uint64_t x; !(x = ends(e, u)) || (e += std::countr_zero(x), false);) e += 64;
                 // the unit is itself a repeat of a shorter one
@@ -152,14 +152,63 @@ inline std::vector<Tract> find_tracts(const uint8_t* b, int n, const std::vector
     return out;
 }
 
+// ---------------------------------------------------------------- short stretches
+// Runs of up to three equal bases, and pairs, which are two copies of a unit of two bases: how often a read shows one unit less, or one more, depends
+// on the bases around them. A word is such a stretch with the three bases on either side, in the direction of the read
+struct Words {
+    static constexpr int SIDE = 3, RUN = 3, NF = 1 << (4 * SIDE), NK = 4 * RUN + 16, N = NK * NF;
+    std::array<std::vector<float>, 2> rate;  // chance of one unit less, and of one more; empty: not learned
+    bool known() const { return !rate[0].empty(); }
+    // number of the word of the stretch [s, e), whose unit has u bases, in the sequence b of n bases; -1: a base of it is unknown
+    static int at(const uint8_t* b, int n, int s, int e, int u, bool rev) {
+        if (s < SIDE || e + SIDE > n) return -1;
+        const int L = u == 1 ? e - s : 4, o = rev ? e - 1 : s, d = rev ? -1 : 1;
+        bool ok = true;
+        auto B = [&](int k) {  // the k-th base in the direction of the read
+            const int x = b[o + d * k];
+            ok &= x < 4;
+            return rev ? 3 - x : x;
+        };
+        int w = u == 1 ? 4 * (L - 1) + B(0) : 4 * RUN + 4 * B(0) + B(1);
+        for (int j = 1; j <= SIDE; ++j) w = w * 16 + 4 * B(-j) + B(L - 1 + j);
+        return ok ? w : -1;
+    }
+};
+// every run of up to three equal bases, then every pair, as f(start, end, bases of the unit)
+template <class F>
+void each_short(const uint8_t* b, int n, F f) {
+    for (int s = 0, e; s < n; s = e) {
+        for (e = s + 1; e < n && b[e] == b[s]; ++e) {}
+        if (b[s] < 4 && e - s <= Words::RUN) f(s, e, 1);
+    }
+    for (int s = 0; s + 4 <= n; ++s)
+        if (b[s] < 4 && b[s + 1] < 4 && b[s] != b[s + 1] && b[s + 2] == b[s] && b[s + 3] == b[s + 1] && (!s || b[s - 1] != b[s + 1])) {
+            int e = s + 4;
+            while (e < n && b[e] == b[e - 2]) ++e;
+            if (e - s < 6) f(s, e, 2);
+        }
+}
+// What gaps cost along a haplotype, for the reads of one strand. lose: root of the chance to begin, or to end, the loss of bases with this one; stay:
+// chance that no gap begins at it; on: chance that a loss goes on across an edge between two bases; left, right: chance to gain at an edge the base
+// before it, or the one behind it, on top of any other base
+struct Gaps {
+    std::vector<double> lose, stay, on, left, right;
+    bool operator==(const Gaps&) const = default;
+};
 // ---------------------------------------------------------------- slippage + error model
-static constexpr int KD = 8;   // slippage steps -KD..KD
+static constexpr int KD = 8;   // most copies that a read shows beyond the true ones
 static constexpr int KC = 41;  // copies bucket 0..40
+static constexpr int KL = KC - 1, KR = KL + KD + 1;  // a read may show any smaller number: changes -KL..KD
 static constexpr int NQB = 5;  // strata of base-quality over a tract (edges = quantiles of this BAM)
-static constexpr int NCL = 9;  // 0..3 = homopolymer by sequenced base A,C,G,T ; 4..8 = unit 2..6
-// site effects: deviation of one site from the average site, in units of the read-to-read spread
-static constexpr int NSH = 11;
-static const double SHN[NSH] = {-1.2, -0.8, -0.5, -0.3, -0.15, 0, 0.15, 0.3, 0.5, 0.8, 1.2};
+// 0..3: runs of A, C, G, T as sequenced; 4..9: units of two bases, AC, AG, AT, CG, CT, GT in either order; 10..13: units of 3 to 6
+static constexpr int NCL = 14;
+// effects of a site on the log-odds that a read shows more copies: at a site with effect e the odds of showing at most so many are e^-e times those of
+// an average site
+static constexpr int NSH = 15;
+static const double SHN[NSH] = {-4, -2.8, -2, -1.4, -0.95, -0.6, -0.3, 0, 0.3, 0.6, 0.95, 1.4, 2, 2.8, 4};
+// bins of the whole effect, for counting
+static constexpr int NEF = 33;
+static constexpr double EFW = 0.5;
 // error probability of one base on a fixed logarithmic scale (quarter decibels), so that it fits one byte per base
 static constexpr int NEL = 256;
 inline const std::array<double, NEL>& err_table() {
@@ -338,12 +387,24 @@ struct Model {
         for (auto& x : b) x.fill(100);
         return b;
     }();
+    std::array<std::array<std::array<double, KR>, NQB + 1>, NCL> bends = [] {
+        std::array<std::array<std::array<double, KR>, NQB + 1>, NCL> a;
+        for (auto& x : a)
+            for (auto& y : x) y.fill(30.0);
+        return a;
+    }();
+    std::array<std::array<double, NQB + 1>, NCL> bendl = [] {
+        std::array<std::array<double, NQB + 1>, NCL> b;
+        for (auto& x : b) x.fill(100);
+        return b;
+    }();
     std::array<std::array<double, 40>, 7> bendm = [] {
         std::array<std::array<double, 40>, 7> b;
         for (auto& x : b) x.fill(100);
         return b;
     }();
-    std::array<std::array<double, KC>, NCL> slip0{};
+    std::array<std::array<double, KC>, NCL> slip0{}, scatter{};  // the usual one, and what the reads of a typical repeat show
+    std::array<std::array<int, KC>, NCL> bias{};  // change that the machine shows at a typical repeat, before learning
     double turn = 0.2;  // breaks per difference as far as they change which copy is the older branch
     // e[q] = probability that a base of quality q is wrong
     std::array<double, 94> eq{};
@@ -374,61 +435,69 @@ struct Model {
     double tail = 1e-5;
     double go_base = 3e-5;  // non-repeat gap open per base
     double ge = 0.1;        // gap extension
-    // P(observed copies - true copies = d | class in sequencing orientation, true copies, tract quality stratum)
-    typedef std::array<double, 2 * KD + 1> Row;
+    Words words;             // short stretches (learned)
+    int laws = 0;            // how often the laws of gaps have been learned: reads that were laid out by older ones are laid out anew
+    double amiss = 0.02;     // share of places where the phase of the reads does not hold (learned)
+    double late = 1e-3;      // share of heterozygous substitutions that arose after the zygote, so that only some of the cells have them (learned)
+    // the same for one place, where what is seen on either side of it is x times as likely if it does not
+    double misphased(double x) const { return std::clamp(amiss * x / (amiss * x + 1 - amiss), 1e-200, 1.0); }
+    // P(observed copies - true copies = d | class in sequencing orientation, true copies, tract quality stratum), for a read that counts the copies
+    typedef std::array<double, KR> Row;
     std::array<std::array<std::array<Row, NQB>, KC>, NCL> slip{};
-    // site effects: one site reports longer or shorter lengths than the average site, by e times the read-to-read spread of the lengths (where errors
-    // are rare: the root of the error rate). Part of e follows from the flanking bases (context), the rest is random: one part that both strands of a
-    // site share (normal law, width sb) and one part of each strand's own
-    // (a mixture of normal laws of the widths WID with weights wo), both learned for every class and copy number
-    // sd: unit of the effects, averaged over read qualities; entry 0 of sb and wo: the class as a whole
+    // A read may lose count: where a run is longer than the pore can see, or where a molecule runs badly. What it then shows, by the number of copies,
+    // follows one law per class, whatever the truth. lose: chance of that by class, true copies and stratum; ormore: chance of a number or more
+    static constexpr int NL = 2 * KC;
+    std::array<std::array<std::array<double, NQB>, KC>, NCL> lose{};
+    std::array<std::array<double, NL>, NCL> lost{}, ormore{};
+    // both kinds of reads together, by the number of copies shown: the law by which reads cross a repeat of a haplotype
+    typedef std::array<std::array<double, KC + KD>, NQB> Law;
+    std::array<std::array<Law, KC>, NCL> shown{};
+    // site effects: one site reports longer or shorter lengths than the average site, by e on the log-odds of showing more. Part of e follows from the
+    // flanking bases (context), the rest is random: one part that both strands of a site share (normal law, width sb) and one part of each strand's own
+    // (a mixture of normal laws of the widths WID with weights wo), both learned for every class and copy number; entry 0: the class as a whole
     static constexpr int NW = 5;
-    std::array<std::array<double, KC>, 7> sd{}, sb{};
+    std::array<std::array<double, KC>, 7> sb{};
+    // how much more alike the reads of one strand at one site are than draws from the law of its class: correlation of two reads
+    std::array<std::array<double, KC>, 7> alike{};
     std::array<std::array<std::array<double, NW>, KC>, 7> wo{};
     std::array<std::array<std::array<double, NSH * NSH>, KC>, 7>
         pair{};  // the same laws as probabilities of the two strands' effects on the grid SHN
-    // unit of site effects, what each observed length says about the effect in that unit, and upper tails of the kernels
-    std::array<std::array<std::array<double, NQB>, KC>, NCL> sq{};
-    std::array<std::array<std::array<Row, NQB>, KC>, NCL> sc{};
-    std::array<std::array<std::array<std::array<double, 2 * KD + 2>, NQB>, KC>, NCL> tl{};
-    static int pc_of(int cls) { return cls < 4 ? (cls == 0 || cls == 3 ? 0 : 1) : cls - 2; }
+    // chance of a change by d or less, and by d or more, at an average site
+    std::array<std::array<std::array<Row, NQB>, KC>, NCL> cum{};
+    std::array<std::array<std::array<std::array<double, KR + 1>, NQB>, KC>, NCL> tl{};
     void summarize() {
         for (int s = 0; s < NCL; ++s)
             for (int c = 0; c < KC; ++c)
                 for (int b = 0; b < NQB; ++b) {
                     const auto& K = slip[s][c][b];
-                    auto& z = sc[s][c][b];
                     auto& t = tl[s][c][b];
-                    double m = 0, v = 0;
-                    for (int d = 0; d <= 2 * KD; ++d) {
-                        m += K[d] * d;
-                        v += K[d] * d * d;
-                    }
-                    const double u = sq[s][c][b] = std::sqrt(std::max(v - m * m, 1e-9));
-                    for (int d = 0; d <= 2 * KD; ++d) z[d] = (d - m) / u;
-                    t[2 * KD + 1] = 0;
-                    for (int d = 2 * KD; d >= 0; --d) t[d] = t[d + 1] + K[d];
+                    double x = 0;
+                    for (int d = 0; d < KR; ++d) cum[s][c][b][d] = x += K[d];
+                    t[KR] = 0;
+                    for (int d = KR - 1; d >= 0; --d) t[d] = t[d + 1] + K[d];
                 }
-        for (int p = 0; p < 7; ++p)
-            for (int c = 0; c < KC; ++c) {
-                double a = 0, n = 0;
-                for (int s = 0; s < NCL; ++s)
-                    if (pc_of(s) == p)
-                        for (int b = 0; b < NQB; ++b) {
-                            a += sq[s][c][b] * sq[s][c][b];
-                            n += 1;
-                        }
-                sd[p][c] = std::sqrt(a / n);
-            }
+        for (int s = 0; s < NCL; ++s) {
+            double t = 0;
+            for (int n = NL - 1; n >= 0; --n) ormore[s][n] = t += lost[s][n];
+            for (int c = 0; c < KC; ++c)
+                for (int b = 0; b < NQB; ++b)
+                    for (int n = 0; n < KC + KD; ++n)
+                        shown[s][c][b][n] = (n - c <= KD ? (1 - lose[s][c][b]) * slip[s][c][b][n - c + KL] : 0.0) + lose[s][c][b] * lost[s][n];
+        }
     }
-    // expected site effect of single-base repeats from the 8 bases on either side as the read sees them, and its change with repeat length; linear,
-    // learned from this BAM (one weight vector per sequenced base)
+    // expected site effect of single-base repeats from the 8 bases on either side as the read sees them, a piecewise linear function of the length of the
+    // repeat with the knots KNOT; linear, learned from this BAM (one weight vector per sequenced base)
     // lam: precision of the weights' prior, learned too
-    static constexpr int CW = 8, CF = 8 * CW + 48;
+    static constexpr int CW = 8, CF = 8 * CW + 48, NK = 5;
+    static constexpr double KNOT[NK] = {4, 6, 9, 13, 20};
     std::array<std::vector<double>, 4> beta;
     std::array<double, 4> lam{1e3, 1e3, 1e3, 1e3};
-    static constexpr int CMIN = 8;  // flanks are read from repeats of eight bases on; in shorter ones slips are too rare to show their part
-    static double clen(int cp) { return std::clamp((cp - 13) / 5.0, -1.0, 1.5); }
+    // the knot below a length, and how far the length is on the way to the next one
+    static std::pair<int, double> knot(int cp) {
+        int k = 0;
+        while (k + 2 < NK && cp >= KNOT[k + 1]) ++k;
+        return {k, std::clamp((cp - KNOT[k]) / (KNOT[k + 1] - KNOT[k]), 0.0, 1.0)};
+    }
     static int ctx_feats(const uint8_t* cx, bool rev, int* f) {  // cx: 12 bases before and 12 after the repeat on the reference strand
         // l[k], r[k]: k + 1 bases away from the repeat
         uint8_t l[CW], r[CW];
@@ -449,15 +518,15 @@ struct Model {
         return n;
     }
     double context(int u, int base, int cp, const uint8_t* cx, bool rev) const {
-        if (u != 1 || base > 3 || cp < CMIN) return 0;
+        if (u != 1 || base > 3) return 0;
         const auto& B = beta[rev ? 3 - base : base];
         if (B.empty()) return 0;
         int f[2 * CW + 3];
         const int n = ctx_feats(cx, rev, f);
-        const double t = clen(cp);
+        const auto [k, t] = knot(cp);
         double e = 0;
-        for (int i = 0; i < n; ++i) e += B[f[i]] + t * B[CF + f[i]];
-        return e;
+        for (int i = 0; i < n; ++i) e += (1 - t) * B[k * CF + f[i]] + t * B[(k + 1) * CF + f[i]];
+        return std::clamp(e, SHN[0], SHN[NSH - 1]);
     }
     // probability that a tract of this class and reference copy number carries a length variant
     std::array<std::array<double, KC>, NCL> pi_rep{};
@@ -505,7 +574,16 @@ struct Model {
     double depth = 30, span = 150;  // mean depth, median aligned read length
     std::map<int, int> ploidy;      // contig id -> copy number (2 unless listed)
 };
-inline int slip_class(int u, int base, bool rev = false) { return u == 1 ? (base > 3 ? 0 : (rev ? 3 - base : base)) : u + 2; }
+// Kind of a repeat for the machine, by the number of bases in its unit and what these are (code: the base, or four times the first plus the second one)
+inline int slip_class(int u, int code, bool rev = false) {
+    if (u == 1) return code > 3 ? 0 : rev ? 3 - code : code;
+    if (u > 2) return u + 7;
+    int x = std::min(code >> 2, code & 3), y = std::max(code >> 2, code & 3);
+    if (rev) std::tie(x, y) = std::pair(3 - y, 3 - x);
+    return x == y || y > 3 ? 4 : 3 + y + (x ? x + 1 : 0);
+}
+inline int unit_of(int cls) { return cls < 4 ? 1 : cls < 10 ? 2 : cls - 7; }
+inline int unit_code(const uint8_t* b, const Tract& T) { return T.u == 2 ? 4 * b[T.s] + b[T.s + 1] : b[T.s]; }
 
 // ---------------------------------------------------------------- reads
 struct Blk {
@@ -637,14 +715,119 @@ inline int right_ext(const std::string& ref, int off, const Ev& e) {
     return p;
 }
 
+// The substitutions that a slip of the machine turns into the change of length e: with one more or one less of the units of a repeat beside it, e is a
+// single substitution. Where a base between two runs has become one of them, say, the run is longer than most reads show, and what they show is the
+// loss of that base. ref: string of chunk, off: genomic offset. slip: what the machine does to the sequence with the substitution
+struct Hidden {
+    Ev sub, slip;
+};
+inline std::vector<Hidden> hidden(const std::string& ref, int off, Ev e) {
+    std::vector<Hidden> out;
+    const int n = (int)ref.size(), k = e.rl ? e.rl : (int)e.alt.size();
+    if (e.rl && !e.alt.empty()) return out;
+    left_norm(ref, off, e, off);
+    int q = e.pos - off;
+    // the stretch of the reference at p becomes to
+    auto turn = [&](int p, const std::string& to, const Ev& slip) {
+        int at = -1;
+        for (int i = 0; i < k; ++i)
+            if (ref[p + i] != to[i]) {
+                if (at >= 0) return;
+                at = i;
+            }
+        if (at < 0 || b2i(ref[p + at]) > 3 || b2i(to[at]) > 3) return;
+        const Ev s{p + at + off, 1, std::string(1, to[at])};
+        if (std::none_of(out.begin(), out.end(), [&](const Hidden& h) { return h.sub == s; })) out.push_back({s, slip});
+    };
+    for (;;) {
+        for (int u = 1; u <= std::min(k, 6); ++u) {
+            if (k % u) continue;
+            if (e.rl) {
+                // the lost bases were copies of the unit before them, or of the unit behind them
+                std::string w(k, 'N');
+                if (q >= u) {
+                    for (int i = 0; i < k; ++i) w[i] = i < u ? ref[q - u + i] : w[i - u];
+                    turn(q, w, {q + off, k, ""});
+                }
+                if (q + k + u <= n) {
+                    for (int i = k - 1; i >= 0; --i) w[i] = i >= k - u ? ref[q + i + u] : w[i + u];
+                    turn(q, w, {q + off, k, ""});
+                }
+            } else {
+                // the new bases took the place of copies of a unit before them, or behind them, which the machine then wrote once more
+                auto same = [&](int p, int d) {
+                    if (p < 0 || p + k > n || p + d < 0 || p + d + k > n) return false;
+                    for (int i = 0; i < k; ++i)
+                        if (ref[p + i] != ref[p + i + d]) return false;
+                    return true;
+                };
+                if (same(q - k, -u)) turn(q - k, e.alt, {q - k + off, 0, ref.substr(q - k, k)});
+                if (same(q, u)) turn(q, e.alt, {q + k + off, 0, ref.substr(q, k)});
+            }
+        }
+        // the same change one base on
+        if (e.rl ? q + k >= n || ref[q] != ref[q + k] : q >= n || ref[q] != e.alt[0]) break;
+        if (!e.rl) std::rotate(e.alt.begin(), e.alt.begin() + 1, e.alt.end());
+        ++q;
+    }
+    return out;
+}
+
 struct Hap {
     std::vector<Ev> ev;
     std::vector<uint8_t> b;  // sequence over the assembly region
     std::vector<Tract> tr;
     std::vector<int32_t> r2h;  // region ref offset -> hap column (for anchors)
+    std::array<Gaps, 2> g;     // costs of gaps, by the strand of the read
     double lp = 0;             // log prior
     double sup = 0;
 };
+
+// the costs of gaps along the sequence b with the repeats tr, which are read by a law of their own
+inline void price(const Model& md, const std::vector<uint8_t>& b, const std::vector<Tract>& tr, std::array<Gaps, 2>& G) {
+    const int n = (int)b.size();
+    const double gx = 1 - md.ge;
+    for (auto& g : G) {
+        g.lose.assign(n, std::sqrt(md.go_base));
+        g.stay.assign(n, 1 - 2 * md.go_base);
+        g.on.assign(n + 1, md.ge);
+        g.left.assign(n + 1, 0.0);
+        g.right.assign(n + 1, 0.0);
+    }
+    if (!md.words.known()) return;
+    static thread_local std::vector<char> in;
+    in.assign(n, 0);
+    for (auto& t : tr) std::fill(in.begin() + t.s, in.begin() + t.e, 1);
+    each_short(b.data(), n, [&](int s, int e, int u) {
+        for (int i = s; i < e; ++i)
+            if (in[i]) return;
+        const int m = e - s;
+        for (int z = 0; z < 2; ++z) {
+            const int w = Words::at(b.data(), n, s, e, u, z);
+            if (w < 0) continue;
+            Gaps& g = G[z];
+            const double less = md.words.rate[0][w], more = md.words.rate[1][w];
+            // one of m bases is lost, or a base is gained at one of m + 1 edges
+            if (u == 1) {
+                const double l = std::sqrt(std::min(0.5, less / (m * gx))), t = std::pow(std::max(0.05, 1 - less - more), 1.0 / m),
+                             a = std::max(0.0, more / ((m + 1) * gx) - md.go_base / 4);
+                for (int i = s; i < e; ++i) {
+                    g.lose[i] = l;
+                    g.stay[i] = t;
+                    g.left[i + 1] = a;
+                }
+                g.right[s] = a;
+            } else {
+                // two neighbouring bases are lost at one of m - 1 places
+                const double t = std::pow(1 - std::min(0.95, less), 1.0 / m);
+                for (int i = s; i < e; ++i) {
+                    g.stay[i] *= t;
+                    if (i > s) g.on[i] = std::clamp(less / ((m - 1) * gx * g.lose[i - 1] * g.lose[i]), md.ge, 0.9);
+                }
+            }
+        }
+    });
+}
 
 // ---------------------------------------------------------------- global affine alignment -> events
 // The table covers a band of diagonals. A path that leaves the band by b + 1 diagonals opens two gaps, spends 2 (b + 1) gap bases more than necessary

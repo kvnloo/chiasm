@@ -19,6 +19,8 @@ struct Job {
 // The chunks of a file. Where all of them fit in memory at once, one for every thread, they are loaded once and used by every step
 struct Source {
     const Options& O;
+    const std::vector<Frame>& frames;
+    const std::vector<int>& rank;
     bool keep = false;
     std::map<std::array<int, 4>, ChunkData> held;
 };
@@ -33,6 +35,7 @@ void each_chunk(Source& S, const std::vector<Job>& v, int pad, const Model& md, 
         Files G;
         Engine E(md, gp);
         ChunkData C;
+        Layer layer;
         auto guard = [&](auto f) {
             if (bad) return;
             try {
@@ -64,7 +67,12 @@ void each_chunk(Source& S, const std::vector<Job>& v, int pad, const Model& md, 
                         }
                     }
                 }
-                if (!got && !load_chunk(G, j.tid, j.b, j.e, pad, C)) return;
+                if (got && C.laid > 0 && C.laid < md.laws) got = false;
+                if (!got && !load_chunk(G, j.tid, j.b, j.e, pad, C, S.frames[j.tid])) return;
+                if (C.laid < md.laws) {
+                    layer.all(C, md);
+                    C.laid = md.laws;
+                }
                 work(i, C, E);
                 if (S.keep && !last) {
 #pragma omp critical(hap_held)
@@ -107,14 +115,146 @@ struct Cal {
 };
 // Bases by 5-mer and quality, and bases read by 5-mer (direction of the read), in units of 2^-28: whole numbers add up to the same whichever thread
 // adds them
+// told, off: reads that show the length of a short stretch, by its word, and those of them with one unit less, or one more
 struct Mers {
     static constexpr double ONE = 1 << 28;
-    std::vector<int64_t> t = std::vector<int64_t>(1024 * 94, 0), m = std::vector<int64_t>(4096, 0);
+    std::vector<int64_t> t = std::vector<int64_t>(1024 * 94, 0), m = std::vector<int64_t>(4096, 0), told = std::vector<int64_t>(Words::N, 0);
+    std::array<std::vector<int64_t>, 2> off{told, told};
     void add(const Mers& o) {
         for (size_t i = 0; i < t.size(); ++i) t[i] += o.t[i];
         for (size_t i = 0; i < m.size(); ++i) m[i] += o.m[i];
+        for (size_t i = 0; i < told.size(); ++i) {
+            told[i] += o.told[i];
+            for (int d : {0, 1}) off[d][i] += o.off[d][i];
+        }
     }
 };
+// What the reads of either strand show at every short stretch of the core of a chunk: reads that tell its length, and those of them with one unit less,
+// or one more. A read with any other gap there tells nothing
+struct Shown {
+    int s, e, u;
+    std::array<int, 2> n;
+    std::array<std::array<int, 2>, 2> off;
+};
+template <class F>
+void each_shown(const ChunkData& C, F f) {
+    const int W = C.we - C.wb, b0 = std::max(2, C.beg - C.wb), e0 = std::min(W, C.end - C.wb);
+    const uint8_t* b = C.rb.data();
+    struct At {
+        uint16_t off[2][2] = {{0, 0}, {0, 0}}, skip[2] = {0, 0};
+    };
+    // rs: start of the run at every place; ps: end of the pair that starts there; runs, pairs: by their starts
+    static thread_local std::vector<int> rs, ps, begun[2], ended[2];
+    static thread_local std::vector<At> runs, pairs;
+    rs.assign(W + 1, 0);
+    ps.assign(W + 1, 0);
+    runs.assign(W + 1, At());
+    pairs.assign(W + 1, At());
+    for (int z : {0, 1}) {
+        begun[z].assign(W + 1, 0);
+        ended[z].assign(W + 1, 0);
+    }
+    for (int p = 1; p < W; ++p) rs[p] = b[p] == b[p - 1] ? rs[p - 1] : p;
+    each_short(b, W, [&](int s, int e, int u) {
+        if (u == 2) ps[s] = e;
+    });
+    for (auto& r : C.rd) {
+        if (r.w < 0.99) continue;
+        const int z = r.rev;
+        ++begun[z][std::clamp(r.pos - C.wb, 0, W)];
+        ++ended[z][std::clamp(r.end - C.wb, 0, W)];
+        for (size_t k = 0; k + 1 < r.m.size(); ++k) {
+            const Blk &x = r.m[k], &y = r.m[k + 1];
+            const int p = x.r + x.len - C.wb, gone = y.r - x.r - x.len, in = y.q - x.q - x.len;
+            if (p < 2 || p + gone + 2 >= W) continue;
+            int q = -1;
+            bool one = false;
+            if (gone == 1 && !in) {
+                ++runs[rs[p]].off[0][z];
+                one = true;
+            } else if (!gone && in == 1) {
+                const int c = r.s[x.q + x.len];
+                if (one = c < 4 && (b[p] == c || b[p - 1] == c); one) ++runs[rs[b[p] == c ? p : p - 1]].off[1][z];
+            } else if (gone == 2 && !in && b[p] != b[p + 1]) {
+                q = p;
+                while (q > 0 && b[q - 1] == b[q + 1]) --q;
+                if (ps[q]) ++pairs[q].off[0][z];
+                else q = -1;
+            }
+            if (!one)
+                for (int i = p - 1, t = -1; i <= p + gone; ++i)
+                    if (rs[i] != t) ++runs[t = rs[i]].skip[z];
+            for (int i = std::max(0, p - 5); i <= p + gone; ++i)
+                if (i != q && ps[i] >= p && ps[i]) ++pairs[i].skip[z];
+        }
+    }
+    for (int z : {0, 1})
+        for (int p = 1; p <= W; ++p) {
+            begun[z][p] += begun[z][p - 1];
+            ended[z][p] += ended[z][p - 1];
+        }
+    each_short(b, W, [&](int s, int e, int u) {
+        if (s < b0 || s >= e0 || e + 1 >= W) return;
+        const At& a = u == 1 ? runs[s] : pairs[s];
+        Shown x{s, e, u, {0, 0}, {{{0, 0}, {0, 0}}}};
+        for (int z : {0, 1}) {
+            x.n[z] = std::max(0, begun[z][s - 1] - ended[z][e] - a.skip[z]);
+            for (int d : {0, 1}) x.off[d][z] = std::min<int>(x.n[z], a.off[d][z]);
+        }
+        if (x.n[0] + x.n[1]) f(x);
+    });
+}
+// How often every word is read with one unit less, or one more. Kinds of stretches alone come first, then those with one, two and three bases on either
+// side; at every step a word is drawn towards the shorter one within it by a beta law, whose strength is the one that explains best how words differ.
+// All places are taken for unchanged but those where nearly every read shows the same change
+inline void fit_words(const Mers& K, Model& md) {
+    for (int d : {0, 1}) {
+        std::vector<double> up;
+        for (int j = 0; j <= Words::SIDE; ++j) {
+            const int low = 4 * (Words::SIDE - j), m = Words::NK << (4 * j);
+            std::vector<double> x(m, 0.0), n(m, 0.0), p(m, 0.0);
+            for (int w = 0; w < Words::N; ++w) {
+                x[w >> low] += K.off[d][w];
+                n[w >> low] += K.told[w];
+            }
+            if (j) for (int i = 0; i < m; ++i) p[i] = up[i >> 4];
+            else {
+                // runs and pairs apart; one read in a hundred thousand stands ahead
+                double a[2] = {1, 1}, b[2] = {1e5, 1e5};
+                for (int i = 0; i < m; ++i) {
+                    a[i >= 4 * Words::RUN] += x[i];
+                    b[i >= 4 * Words::RUN] += n[i];
+                }
+                for (int i = 0; i < m; ++i) p[i] = a[i >= 4 * Words::RUN] / b[i >= 4 * Words::RUN];
+            }
+            constexpr int NG = 24;
+            double l[NG];
+#pragma omp parallel for schedule(dynamic)
+            for (int g = 0; g < NG; ++g) {
+                const double c = 4 * std::exp2(0.75 * g);
+                double t = 0;
+                for (int i = 0; i < m; ++i)
+                    if (n[i] > 0) t += lbeta(x[i] + c * p[i], n[i] - x[i] + c * (1 - p[i])) - lbeta(c * p[i], c * (1 - p[i]));
+                l[g] = t;
+            }
+            const double c = 4 * std::exp2(0.75 * (std::max_element(l, l + NG) - l));
+            for (int i = 0; i < m; ++i) p[i] = (x[i] + c * p[i]) / (n[i] + c);
+            up.swap(p);
+        }
+        md.words.rate[d].assign(up.begin(), up.end());
+    }
+}
+// share of the sites that are of a rare kind, from how much likelier every one is if it is of that kind; by the EM algorithm
+inline double share_of(const std::vector<float>& x, double p) {
+    for (int round = 0; round < 1000; ++round) {
+        double k = 0.5;
+        for (float r : x) k += p * r / (p * r + 1 - p);
+        const double was = p;
+        p = k / (x.size() + 1.0);
+        if (std::fabs(std::log(p / was)) < 1e-4) break;
+    }
+    return p;
+}
 
 // pass 1: base-quality calibration, non-repeat gap rate, depth, read span
 // Differences at positions that do not look like a variant are errors, with two exceptions. Reads of foreign copies bring clusters of differences: a
@@ -226,6 +366,15 @@ inline void calib_chunk(const ChunkData& C, Cal& K, Mers& five) {
             five.m[(size_t)rv[p] * 4 + 3 - b] -= u;
         }
     }
+    each_shown(C, [&](const Shown& x) {
+        const int n = x.n[0] + x.n[1], k = std::max(x.off[0][0] + x.off[0][1], x.off[1][0] + x.off[1][1]);
+        if (k >= 2 && k >= 0.85 * n) return;
+        for (int z : {0, 1})
+            if (const int w = Words::at(C.rb.data(), W, x.s, x.e, x.u, z); w >= 0) {
+                five.told[w] += x.n[z];
+                for (int d : {0, 1}) five.off[d][w] += x.off[d][z];
+            }
+    });
     std::map<std::pair<int, int>, int> gp;
     for (auto& r : C.rd) {
         if (r.w < 0.99) continue;
@@ -413,16 +562,18 @@ inline void fit_slip(std::vector<TLoc>& loci, Model& md, GPrior& gp) {
         for (int b = 0; b < NQB - 1; ++b) md.qedge[b] = 1.0;
     for (auto& L : loci)
         for (auto& x : L.o) x.qb = md.qbin(x.me);
-    // fixed number of partial sums: the result does not depend on the thread count
+    find_bias(loci, md);
     init_slip(md, gp);
+    // fixed number of partial sums: the result does not depend on the thread count
     double top = -1e300;
     int idle = 0;
-    const int B = 64;
+    const int B = 32;
+    std::vector<std::unique_ptr<EMAcc>> A(B);
     for (int it = 0; it < 60; ++it) {
-        std::vector<std::unique_ptr<EMAcc>> A(B);
 #pragma omp parallel for schedule(dynamic)
         for (int b = 0; b < B; ++b) {
-            A[b] = std::make_unique<EMAcc>();
+            if (A[b]) A[b]->clear();
+            else A[b] = std::make_unique<EMAcc>();
             for (size_t i = b; i < loci.size(); i += B) {
                 loci[i].yz.fill(0);
                 if (loci[i].w > 1e-3) score_loc(md, gp, loci[i], 2, A[b].get(), loci[i].yz.data());
@@ -431,8 +582,10 @@ inline void fit_slip(std::vector<TLoc>& loci, Model& md, GPrior& gp) {
         for (int b = 1; b < B; ++b) A[0]->add(*A[b]);
         // shrinkage and the regression on the flanks can cost a little likelihood in single rounds
         if (it >= 2) fit_context(loci, md);
-        m_step(*A[0], md, gp);
+        // while the likeness of reads moves, the likelihoods of two rounds do not compare; from the thirteenth round on it stands
+        m_step(*A[0], md, gp, it <= 12);
         double ll = A[0]->ll;
+        if (it <= 13) top = -1e300;
         idle = ll - top > 1 ? 0 : idle + 1;
         top = std::max(top, ll);
         if (idle == 3) break;
@@ -1066,10 +1219,11 @@ struct CopyNumber {
 // depth of every contig with calls, and the law of foreign copies there
 // Contig-level copy number plus any 200-kb stretches of a single-copy contig called diploid (e.g., male chrX PAR1/PAR2).
 struct PloidyMap {
+    std::vector<Frame> frames;
     std::unordered_map<std::string, int> contig;
     std::unordered_map<std::string, std::vector<std::pair<int64_t, int64_t>>> diploid_stretches;
     bool genome_haploid = false;
-    void clear() { contig.clear(); diploid_stretches.clear(); genome_haploid = false; }
+    void clear() { frames.clear(); contig.clear(); diploid_stretches.clear(); genome_haploid = false; }
     bool empty() const { return contig.empty() && diploid_stretches.empty(); }
 };
 
@@ -1091,6 +1245,35 @@ static constexpr int CH = 200000;  // length of a chunk
 // numbers are the multiples of the golden ratio, so that every part of the draw is spread evenly over the genome. Which chunks these are depends
 // on the genome alone, not on the file, for the same reads must give the same calls in every format. They are drawn in rounds, each as large as
 // all before it, until they hold enough
+struct CoordinateName {
+    struct Token {
+        bool letter;
+        std::string_view text;
+        bool operator<(const Token& other) const {
+            return std::tuple(letter, text.size(), text) <
+                   std::tuple(other.letter, other.text.size(), other.text);
+        }
+    };
+    std::string_view name;
+    std::vector<Token> word;
+    explicit CoordinateName(std::string_view s) : name(s) {
+        auto decimal = [](char x) { return '0' <= x && x <= '9'; };
+        for (size_t i = 0; i < s.size();) {
+            if (!decimal(s[i])) { word.push_back({true, s.substr(i++, 1)}); continue; }
+            size_t j = i;
+            while (i < s.size() && decimal(s[i])) ++i;
+            while (j + 1 < i && s[j] == '0') ++j;
+            word.push_back({false, s.substr(j, i - j)});
+        }
+    }
+    bool operator<(const CoordinateName& other) const {
+        if (word.size() != other.word.size()) return word.size() < other.word.size();
+        if (word < other.word) return true;
+        if (other.word < word) return false;
+        return name < other.name;
+    }
+};
+
 struct Lot {
     std::vector<Job> v;
     double have = 0;
@@ -1112,9 +1295,23 @@ struct Lot {
     }
     void next(double enough) { want = have >= enough ? 0 : std::min(n, (size_t)std::ceil((enough - have) / std::max(have / n, 1.0))); }
 };
+inline Frame chart(Files& f, int tid, int length) {
+    const char* name = f.hdr->target_name[tid];
+    std::vector<Job> folded;
+    const int half = length / 2 + length % 2;
+    for (int b = 0; b < half; b += CH) folded.push_back({tid, b, std::min(b + CH, half)});
+    Lot draw(folded);
+    for (const auto& tile : draw.v) {
+        auto left = Frame::direction(f.fai, name, length, f.fp, f.idx, tid, tile.b, tile.e, false);
+        auto right = Frame::direction(f.fai, name, length, f.fp, f.idx, tid, tile.b, tile.e, true);
+        if (auto turn = left + right) return {length, turn < 0};
+    }
+    return Frame::neutral(f.fai, name, length, f.fp, f.idx, tid);
+}
+
 // the laws of the reads, the variants and the artefacts, from some of the chunks
 inline void learn(Source& S, const std::vector<Job>& all, Learned& know) {
-    auto in_order = [](const Job& a, const Job& b) { return a.tid != b.tid ? a.tid < b.tid : a.b < b.b; };
+    auto in_order = [&](const Job& a, const Job& b) { return a.tid != b.tid ? S.rank[a.tid] < S.rank[b.tid] : a.b < b.b; };
     Model& md = know.md;
     GPrior& gp = know.gp;
     Ancestry& age = know.age;
@@ -1189,6 +1386,7 @@ inline void learn(Source& S, const std::vector<Job>& all, Learned& know) {
     md.go_base = std::clamp((K.gaps + 1) / (K.bases + 1e5) / 2, 2e-6, 0.02);
     md.ge = std::clamp((K.gapext + 1) / (K.gaps + K.gapext + 5), 0.05, 0.6);
     fit_context5(five, md);
+    fit_words(five, md);
     // twenty chunks are plenty for two numbers
     {
         const size_t st = std::max<size_t>(1, cj.size() / 20);
@@ -1211,6 +1409,7 @@ inline void learn(Source& S, const std::vector<Job>& all, Learned& know) {
     age.sight(start[0], start[1]);
     const int pad = know.pad = std::max(1000, (int)md.span);
     init_slip(md, gp);
+    md.laws = md.words.known();
     std::vector<TLoc> loci;
     std::vector<Engine::SiteL> SL, GL;
     std::vector<Call> cc;
@@ -1218,6 +1417,8 @@ inline void learn(Source& S, const std::vector<Job>& all, Learned& know) {
     std::vector<CopyNumber::Tile> tiles;
     std::vector<Ancestry::Track> tk(cj.size());
     std::vector<std::array<double, NTURN>> tu(cj.size(), std::array<double, NTURN>{});
+    std::vector<std::vector<float>> turns(cj.size()), late(cj.size());
+    std::vector<char> crowded(cj.size(), 0);  // most calls of a stretch belong to foreign copies
     {
         tiles.assign(cj.size(), {});
         std::vector<std::vector<TLoc>> ll(cj.size());
@@ -1229,8 +1430,23 @@ inline void learn(Source& S, const std::vector<Job>& all, Learned& know) {
                 E.calls.clear();
                 tiles[i].d = Engine::core_depth(C);
                 E.collect(C, ll[i], sl[i], gl[i], tk[i], tu[i]);
+                for (size_t j = 0; j < E.ph.P.size(); ++j)
+                    if (const int p = E.ph.P[j]; E.ph.bk[j] >= 0 && p >= C.beg && p < C.end) {
+                        const auto cover = C.covering(p, p + 1);
+                        double x = NEG;
+                        turns[i].push_back((float)std::clamp(E.turns(C, cover, p, p + 1), 1e-30, 1e30));
+                        E.snp_site(C, cover, p, 2, false, nullptr, nullptr, &x);
+                        if (x > NEG) late[i].push_back((float)std::exp(std::clamp(x, -60.0, 60.0)));
+                    }
                 cl[i] = std::move(E.calls);
             });
+        auto all = [](const std::vector<std::vector<float>>& v) {
+            std::vector<float> x;
+            for (auto& y : v) x.insert(x.end(), y.begin(), y.end());
+            return x;
+        };
+        md.amiss = share_of(all(turns), 0.02);  // the phase of the reads does not hold (see Phaser::lost)
+        md.late = share_of(all(late), 1e-3);
         for (size_t i = 0; i < cj.size(); ++i) {
             for (auto& x : sl[i]) {
                 if (x.call >= 0) x.call += (int)cc.size();
@@ -1278,7 +1494,7 @@ inline void learn(Source& S, const std::vector<Job>& all, Learned& know) {
             if (SL[i].call >= 0) tiles[cof[i]].add(cc[SL[i].call], SL[i].w);
         {
             std::vector<int> v;
-            for (auto& j : cj) v.push_back(j.tid);
+            for (auto& j : cj) v.push_back(S.rank[j.tid]);
             CN.fit(tiles, v);
         }
         // share of foreign calls in the median stretch, and one in a hundred
@@ -1300,6 +1516,7 @@ inline void learn(Source& S, const std::vector<Job>& all, Learned& know) {
         n3.fill(0);
         for (size_t i = 0; i < cj.size(); ++i) {
             double s = t[i] > 0 ? f[i] / t[i] : 0;
+            crowded[i] = s > 0.5;
             f[i] = std::pow(typ / (typ + s), 2.0);
             covn += f[i] * cvn[i];
             for (int k = 0; k < 32; ++k) n3[k] += f[i] * n3c[i][k];
@@ -1337,6 +1554,48 @@ inline void learn(Source& S, const std::vector<Job>& all, Learned& know) {
         age.sight(now[0], now[1]);
     }
     fit_slip(loci, md, gp);
+    md.laws += md.words.known();
+    // The rate of insertions and deletions outside repeats above rests on what single reads show at one place. The caller itself knows more, by the
+    // phase of the reads and what they show beside it. Where the machine errs a lot, it finds that most of these changes are none, and the fewer the
+    // rarer they are: twenty usual stretches are called with the rate that the last round has found, until it stands
+    {
+        std::vector<Job> usual, some;
+        for (size_t i = 0; i < cj.size(); ++i)
+            if (!crowded[i]) usual.push_back(cj[i]);
+        if (usual.empty()) usual = cj;
+        const size_t st = std::max<size_t>(1, usual.size() / 20);
+        for (size_t i = st / 2; i < usual.size(); i += st) some.push_back(usual[i]);
+        for (int round = 0; round < 4; ++round) {
+            std::vector<std::vector<std::array<double, 2>>> found(some.size());  // odds and weight of every change
+            std::vector<double> n(some.size(), 0.0);                             // places
+            each_chunk(
+                S, some, pad, md, gp, [&](Engine& E) { E.age = &age; },
+                [&](int i, ChunkData& C, Engine& E) {
+                    E.judge = [&](std::vector<Call>& v) {
+                        if (!v.empty()) score_origin(v.data(), v.size(), origin, (int)md.span);
+                    };
+                    E.calls.clear();
+                    E.run(C, CN.haploid ? 1 : 2);
+                    std::stable_sort(E.calls.begin(), E.calls.end(), [](const Call& a, const Call& b) { return a.pos < b.pos; });
+                    E.judge(E.calls);
+                    for (auto& c : E.calls)
+                        for (auto& e : Engine::changes_in(c))
+                            if (!e.snp() && (!e.rl || e.alt.empty()) && e.pos >= C.beg && e.pos < C.end && C.tract_of(e) < 0)
+                                found[i].push_back({std::pow(10.0, 0.1 * std::min<double>(c.qual, 300)) - 1, 1 - sigm(c.origin)});
+                    for (int p = C.beg - C.wb; p < std::min(C.end, C.we) - C.wb; ++p) n[i] += E.pl[p].n >= 4 && C.tr_of[p] < 0;
+                });
+            // the odds of a change go with the rate
+            const double was = md.pi_indel, m = std::accumulate(n.begin(), n.end(), 1 / 1.2e-4);
+            for (double last = 0; std::fabs(std::log(md.pi_indel / std::max(last, 1e-12))) > 1e-3;) {
+                last = md.pi_indel;
+                double k = 1;
+                for (auto& v : found)
+                    for (auto& x : v) k += x[1] * x[0] * last / (was + x[0] * last);
+                md.pi_indel = k / m;
+            }
+            if (std::fabs(std::log(md.pi_indel / was)) < 0.1) break;
+        }
+    }
     know.stretches = cj.size();
 }
 // The substitutions and the short insertions and deletions of a stretch as they look in two copies, for its copy number; differences of the home copy
@@ -1670,7 +1929,7 @@ inline std::vector<std::vector<Call>> call(Source& S, const std::vector<Job>& jo
 inline void collect_germline(const Options& O, std::vector<Call>& out, std::vector<std::pair<std::string, int64_t>>& contigs,
                              PloidyMap* out_ploidy = nullptr,
                              const std::function<void(int)>& consume = {},
-                             bool ploidy_only = false) {
+                             bool ploidy_only = false, bool physical = false) {
 #ifdef _OPENMP
     omp_set_num_threads(std::max(1, O.threads));
 #endif
@@ -1694,6 +1953,15 @@ inline void collect_germline(const Options& O, std::vector<Call>& out, std::vect
     // the grid is anchored at contig starts, so a call never depends on which region was asked for
     // filled: chunks that may hold reads, as far as the index tells; that of a CRAM file holds no counts
     std::vector<Job> all, jobs;
+    std::vector<Frame> frames(F.hdr->n_targets);
+    auto source = std::make_shared<const Frame::Source>(Frame::Source{O.bam, O.ref});
+    std::vector<int> order(frames.size()), rank(order.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::vector<CoordinateName> keys;
+    keys.reserve(order.size());
+    for (int t : order) keys.emplace_back(F.hdr->target_name[t]);
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return keys[a] < keys[b]; });
+    for (size_t i = 0; i < order.size(); ++i) rank[order[i]] = int(i);
     size_t filled = 0;
     {
         const bool cram = F.fp->format.format == ::cram;
@@ -1701,23 +1969,32 @@ inline void collect_germline(const Options& O, std::vector<Call>& out, std::vect
             uint64_t mp = 0, um = 0;
             const bool none = !cram && hts_idx_get_stat(F.idx, t, &mp, &um) == 0 && mp == 0;
             const int L = F.length(t);
+            if (!none && L) frames[t] = chart(F, t, L);
+            else frames[t].length = L;
+            frames[t].source = source;
+            const Frame frame = frames[t];
             for (int b = 0; b < L; b += CH) {
                 const Job j{t, b, std::min(L, b + CH)};
                 all.push_back(j);
                 bool any = cram;
                 if (!cram && !none)
-                    if (hts_itr_t* it = sam_itr_queryi(F.idx, t, j.b, j.e)) {
+                    if (hts_itr_t* it = sam_itr_queryi(F.idx, t, frame.start(j.b, j.e), frame.stop(j.b, j.e))) {
                         any = it->n_off > 0;
                         hts_itr_destroy(it);
                     }
                 filled += any;
-                if (any && (rt < 0 || (t == rt && b < re && j.e > rb))) jobs.push_back(j);
+                if (any && (rt < 0 || t == rt)) jobs.push_back(j);
             }
         }
     }
+    if (out_ploidy) out_ploidy->frames = frames;
     if (jobs.empty()) return;
-    Source S{O, filled <= (size_t)std::max(1, O.threads), {}};
-    Learned know;
+    std::sort(all.begin(), all.end(), [&](const Job& a, const Job& b) {
+        return a.tid != b.tid ? rank[a.tid] < rank[b.tid] : a.b < b.b;
+    });
+    Source S{O, frames, rank, filled <= (size_t)std::max(1, O.threads), {}};
+    const auto own = std::make_unique<Learned>();  // some megabytes, too much for the stack
+    Learned& know = *own;
     learn(S, all, know);
     copies(S, all, jobs, know);
     if (out_ploidy) {
@@ -1736,6 +2013,14 @@ inline void collect_germline(const Options& O, std::vector<Call>& out, std::vect
                 "%s genome\n",
                 know.stretches, seconds() - T0, know.md.depth, know.md.span, know.md.pi_snp, know.md.pi_indel, know.CN.haploid ? "single-copy" : "diploid");
     if (ploidy_only) return;
+    if (rt >= 0) {
+        const auto axis = frames.at(rt);
+        const int hi = axis.tail(F.fai, F.hdr->target_name[rt], re);
+        const int lo = std::max(0, rb - 1);
+        const int b = axis.start(lo, hi), e = axis.stop(lo, hi);
+        std::erase_if(jobs, [&](const Job& j) { return j.e < b - know.pad || j.b > int64_t(e) + know.pad; });
+    }
+    OutputFrame output;
     // Batched whole-contig calling: bounds intermediate call memory by one complete contig while packing sparse contigs together.
     size_t capacity = std::max(1, O.threads);
     for (const auto& [name, len] : contigs)
@@ -1750,13 +2035,19 @@ inline void collect_germline(const Options& O, std::vector<Call>& out, std::vect
         for (const auto& v : res) n += v.size();
         if (consume) out.reserve(n);
         for (auto& v : res)
-            for (auto& c : v)
-                if (rt < 0 || (c.pos >= rb && c.pos < re)) out.push_back(std::move(c));
+            for (auto& c : v) {
+                if (!physical) output.restore(c, frames.at(c.tid), F.fai, F.hdr->target_name[c.tid]);
+                if (physical || rt < 0 || (c.pos >= rb && c.pos < re)) out.push_back(std::move(c));
+            }
+        if (!physical) std::stable_sort(out.begin(), out.end(), [](const Call& a, const Call& b) {
+            return std::tie(a.tid, a.pos, a.ref, a.alt) < std::tie(b.tid, b.pos, b.ref, b.alt);
+        });
         if (consume) {
             decltype(res)().swap(res);
             consume(batch.back().tid);
             out.clear();
         }
+        if (!physical && source && source->endpoints) source->endpoints->evict(batch.back().tid);
     }
     if (O.verbose) fprintf(stderr, "chiasm: %zu regions called in %.0f s\n", jobs.size(), seconds() - T0);
 }

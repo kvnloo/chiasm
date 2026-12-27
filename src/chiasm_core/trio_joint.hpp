@@ -871,6 +871,10 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
                     het_bias_use = cm.indel_het_bias(signed_len);
                 }
 
+                if (cm.reflected_length.contains(rv.chrom)) {
+                    std::swap(e0, e1);
+                    std::swap(kap0, kap1);
+                }
                 int s_ploidy = cm.ploidy_at(rv.chrom, rv.pos0);
                 AlleleScore sc = score_biallelic_locus(
                     k0, n0, k1, n1, e0, kap0, e1, kap1,
@@ -1328,7 +1332,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
         int s_delta = (int)rv.alt.size() - (int)rv.ref.size();
         if (s_delta == 0) s_delta = 1;
         double e_ch = is_indel
-            ? prob_col.cm.indel_err(0, tr_l, s_delta, pure_hp_l)
+            ? prob_col.cm.indel_err(prob_col.cm.reflected_length.contains(rv.chrom), tr_l, s_delta, pure_hp_l)
             : 0.5 * (prob_col.cm.e_sub_mean[0] + prob_col.cm.e_sub_mean[1]);
         double e_asm = std::clamp(std::max(1e-3, 0.5 * e_ch), 1e-3, 0.15);
         double w_asm_loc = std::log((1.0 - e_asm) / e_asm);
@@ -1771,7 +1775,8 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
             }
             int ma_dl = static_cast<int>(rv.alt.size()) - static_cast<int>(rv.ref.size());
             if (ma_dl == 0) ma_dl = 1;
-            double e_ma = ma_is_snp ? prob_col.cm.e_sub_mean[0] : prob_col.cm.indel_err(0, ma_tr_l, ma_dl, ma_php);
+            const int direction = prob_col.cm.reflected_length.contains(rv.chrom);
+            double e_ma = ma_is_snp ? prob_col.cm.e_sub_mean[direction] : prob_col.cm.indel_err(direction, ma_tr_l, ma_dl, ma_php);
             auto mpl = compute_multiallelic_pl(ma_ref, ma_a1, ma_a2, e_ma, prob_col.cm.e_hom_sub_emp, 0.0, prob_col.cm.k_het_emp);
             // Guarantee PL[1/2] == 0 strictly on coalesced multiallelics
             if (mpl.pl[4] != 0) {
@@ -1800,7 +1805,8 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
                 int dp = std::max(g1.dp, g2.dp);
                 int a1 = g1.ad_alt, a2 = g2.ad_alt;
                 int rf = std::max(0, dp - a1 - a2);
-                double e_p = ma_is_snp ? pcm.e_sub_mean[0] : pcm.indel_err(0, ma_tr_l, ma_dl, ma_php);
+                const int direction = pcm.reflected_length.contains(rv.chrom);
+                double e_p = ma_is_snp ? pcm.e_sub_mean[direction] : pcm.indel_err(direction, ma_tr_l, ma_dl, ma_php);
                 auto pm = compute_multiallelic_pl(rf, a1, a2, e_p, pcm.e_hom_sub_emp, 0.0, pcm.k_het_emp);
                 // Select GT strictly from argmin(pm.pl) so PL[GT] == 0 always holds!
                 static const char* MA_GTS[6] = {"0/0", "0/1", "1/1", "0/2", "1/2", "2/2"};

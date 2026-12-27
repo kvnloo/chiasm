@@ -134,7 +134,7 @@ public:
 inline std::optional<Evidence> molecular_evidence(samFile* fp, hts_idx_t* idx, int tid, int64_t lo,
                                    const std::string& ref, const std::vector<Edit>& paths,
                                    double error, double chimera, bool haploid, double target,
-                                   std::set<Edit> ordinary) {
+                                   std::set<Edit> ordinary, Axis axis) {
     // A read sequence has one placement distribution. The end's mapping
     // confidence and strand belong to the observation, not the sequence.
     struct Profile {
@@ -159,13 +159,13 @@ inline std::optional<Evidence> molecular_evidence(samFile* fp, hts_idx_t* idx, i
         valid = std::max(valid,span);
     }
     {
-        HtsItrPtr it(sam_itr_queryi(idx, tid, lo, lo+static_cast<int64_t>(ref.size())));
+        ReadRange it(idx, tid, lo, lo+static_cast<int64_t>(ref.size()), axis);
         Bam1Ptr b(bam_init1());
-        if (!it || !b) throw std::runtime_error("Cannot read variant component");
+        if (!b) throw std::runtime_error("Cannot read variant component");
         std::unordered_map<std::string,size_t> names;
         Ordinary competing(lo,ref.size());
         int ret;
-        while ((ret = sam_itr_next(fp, it.get(), b.get())) >= 0) {
+        while ((ret = it.next(fp, b.get())) >= 0) {
             const auto& x = b->core;
             if ((x.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FQCFAIL | BAM_FDUP)) ||
                 !x.qual || x.pos < 0 || x.l_qseq <= 0 || static_cast<size_t>(x.l_qseq) > valid) continue;

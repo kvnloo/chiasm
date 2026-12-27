@@ -261,15 +261,18 @@ public:
         }
         reads.push_back({0,std::int64_t(bases.size()),name,std::move(bases),false,missing});
     }
-    double collect(double prior) {
-        double exposure=0.;
+    double exposure(double prior) const {
+        double out=0.;
         for(auto t:templates) if(t.quality) {
             double error=std::pow(10.,-.1*t.quality);
-            exposure+=t.bases*((1.-error)/(1.-error+error*std::exp(prior)));
+            out+=t.bases*((1.-error)/(1.-error+error*std::exp(prior)));
         }
+        return out;
+    }
+    double collect(double prior) {
         for(size_t i=0;i<reads.size();++i)
             if(templates[reads[i].molecule].quality) ids.push_back(i);
-        return exposure;
+        return exposure(prior);
     }
     Walks assemble(std::string_view text,int& a,int& b,const ChannelModel& cm,
                    bool haploid,int k,double limit) const {

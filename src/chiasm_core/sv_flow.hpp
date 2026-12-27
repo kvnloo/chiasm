@@ -173,7 +173,7 @@ inline void extract_sa_sv_signatures(
     int64_t chunk_beg,
     int64_t chunk_end,
     uint32_t read_id,
-    std::vector<SvSignature>& out_sigs
+    std::vector<SvSignature>& out_sigs, Axis axis
 ) {
     uint8_t* sa_ptr = bam_aux_get(b, "SA");
     if (!sa_ptr) return;
@@ -248,6 +248,11 @@ inline void extract_sa_sv_signatures(
         if (last_op == 'S' || last_op == 'H') s_rclip = last_len;
         int sq_beg = static_cast<int>(std::clamp<int64_t>(s_rev ? s_rclip : s_lclip, 0, qlen));
         int sq_end = static_cast<int>(std::clamp<int64_t>(qlen - (s_rev ? s_lclip : s_rclip), sq_beg, qlen));
+        if (s_rspan > axis.length || s_pos > axis.length - s_rspan) continue;
+        if (axis.flip) {
+            s_pos = axis.length - (s_pos + s_rspan);
+            s_rev ^= 1;
+        }
         segs.push_back({s_pos, s_pos + s_rspan, sq_beg, sq_end, s_rev, static_cast<uint8_t>(s_mq_64), false});
     }
     if (segs.size() < 2) return;
@@ -336,22 +341,32 @@ inline void extract_sa_sv_signatures(
     }
 }
 
-inline std::vector<SvCall> call_structural_variants(
+struct LocalCluster {
+    SvType type;
+    std::int8_t forced_phase;
+    std::int64_t pos0, end0, best_ps;
+    int dp_loc, abs_len, bp_s0, bp_s1, n_bp_sig, n_pe_sig;
+    int h0_sup, h1_sup, s0_sup, s1_sup, sup;
+    double sum_mq, w_mq_sum, local_depth;
+    std::vector<std::string> iseqs;
+    bool integral;
+    junction::DepthContrast contrast{};
+};
+
+inline std::vector<LocalCluster> collect_support(
     std::vector<SvSignature>& sigs,
     const std::string& chrom_ref,
     int64_t chunk_beg,
     int64_t chrom_len,
     const std::vector<uint32_t>& total_dp,
-    junction::DepthGrid& depth,
     const std::vector<float>& read_p_h0,
     const std::vector<int64_t>& read_ps_id,
     const ChannelModel& cm,
     bool enable_flow_kirchhoff,
-    bool enable_cavity_split,
-    int chrom_ploidy = 2,
-    const std::string& chrom_name = ""
+    bool enable_cavity_split
 ) {
-    std::vector<SvCall> calls;
+    (void)chrom_ref;
+    std::vector<LocalCluster> calls;
     if (sigs.empty()) return calls;
 
     for (auto& s : sigs) {
@@ -513,6 +528,80 @@ inline std::vector<SvCall> call_structural_variants(
             std::sort(dps.begin(), dps.end());
             dp_loc = dps[dps.size() / 2];
         }
+        int64_t best_ps = -1;
+        int best_ps_cnt = 0;
+        for (const auto& kv : ps_votes) {
+            if (kv.second > best_ps_cnt) { best_ps_cnt = kv.second; best_ps = kv.first; }
+        }
+        const bool integral = enable_flow_kirchhoff && type != SvType::INS && end0 - pos0 >= 2 * cm.depth_bin_size;
+        const double local_depth = (enable_flow_kirchhoff && type == SvType::DEL && !integral)
+            ? base_level_del_depth_ratio(total_dp, chunk_beg, pos0, end0) : 1.0;
+        calls.push_back({type, forced_phase, pos0, end0, best_ps, dp_loc, abs_len, bp_s0, bp_s1, n_bp_sig, n_pe_sig,
+                         h0_sup, h1_sup, s0_sup, s1_sup, sup, sum_mq, w_mq_sum, local_depth, std::move(iseqs), integral, {}});
+    };
+
+    for (const auto& c : clusters) {
+        if (enable_cavity_split && (c.type == SvType::INS || c.type == SvType::DEL) && c.idxs.size() >= 6) {
+            std::vector<size_t> h0_idx, h1_idx;
+            std::vector<int> h0_lens, h1_lens;
+            for (size_t idx : c.idxs) {
+                if (sigs[idx].hap_p0 > 0.72f) { h0_idx.push_back(idx); h0_lens.push_back(std::abs(sigs[idx].svlen)); }
+                else if (sigs[idx].hap_p0 < 0.28f) { h1_idx.push_back(idx); h1_lens.push_back(std::abs(sigs[idx].svlen)); }
+            }
+            if (h0_idx.size() >= 3 && h1_idx.size() >= 3) {
+                std::sort(h0_lens.begin(), h0_lens.end());
+                std::sort(h1_lens.begin(), h1_lens.end());
+                int m0 = h0_lens[h0_lens.size() / 2];
+                int m1 = h1_lens[h1_lens.size() / 2];
+                if (std::abs(m0 - m1) >= std::max(20, static_cast<int>(0.15 * std::max(m0, m1)))) {
+                    emit_cluster(c.type, h0_idx, +1);
+                    emit_cluster(c.type, h1_idx, -1);
+                    continue;
+                }
+            } else if (c.idxs.size() >= 10) {
+                std::vector<std::pair<int, size_t>> sl;
+                for (size_t idx : c.idxs) sl.push_back({std::abs(sigs[idx].svlen), idx});
+                std::sort(sl.begin(), sl.end());
+                size_t best_k = 0; int best_gap = 0;
+                for (size_t k = 4; k + 4 <= sl.size(); ++k) {
+                    int gap = sl[k].first - sl[k - 1].first;
+                    if (gap > best_gap) { best_gap = gap; best_k = k; }
+                }
+                if (best_k >= 4) {
+                    int m0 = sl[best_k / 2].first;
+                    int m1 = sl[best_k + (sl.size() - best_k) / 2].first;
+                    if (best_gap >= std::max(25, static_cast<int>(0.22 * m1)) &&
+                        (m1 - m0) >= std::max(30, static_cast<int>(0.25 * m1))) {
+                        std::vector<size_t> g0, g1;
+                        for (size_t k = 0; k < best_k; ++k) g0.push_back(sl[k].second);
+                        for (size_t k = best_k; k < sl.size(); ++k) g1.push_back(sl[k].second);
+                        emit_cluster(c.type, g0, 0);
+                        emit_cluster(c.type, g1, 0);
+                        continue;
+                    }
+                }
+            }
+        }
+        emit_cluster(c.type, c.idxs, 0);
+    }
+    return calls;
+}
+
+inline std::vector<SvCall> score_support(
+    const std::vector<LocalCluster>& support,
+    const std::string& chrom_ref,
+    int64_t chunk_beg,
+    int64_t chrom_len,
+    const ChannelModel& cm,
+    bool enable_flow_kirchhoff,
+    bool enable_cavity_split,
+    int chrom_ploidy = 2,
+    const std::string& chrom_name = ""
+) {
+    std::vector<SvCall> calls;
+    auto emit = [&](const LocalCluster& cluster) {
+        const auto& [type, forced_phase, pos0, end0, best_ps, dp_loc, abs_len, bp_s0, bp_s1, n_bp_sig, n_pe_sig,
+                     h0_sup, h1_sup, s0_sup, s1_sup, sup, sum_mq, w_mq_sum, local_depth, iseqs, integral, d] = cluster;
         int n_eff = std::max(sup, dp_loc);
         int n0 = std::max(s0_sup, n_eff / 2);
         int n1 = std::max(s1_sup, n_eff - (n_eff / 2));
@@ -531,8 +620,7 @@ inline std::vector<SvCall> call_structural_variants(
         // breakpoint cells from the interior at that scale.
         double depth_lr_het = 0.0, depth_lr_hom = 0.0, depth_ratio = 1.0;
         if (enable_flow_kirchhoff && type != SvType::INS) {
-            if (end0 - pos0 >= 2 * cm.depth_bin_size) {
-                auto d = depth.measure(pos0 + 1, end0 + 1, cm);
+            if (integral) {
                 depth_ratio = d.ratio();
                 if (type == SvType::DEL) {
                     depth_lr_het = d.log_profile(0.50, cm.eps_chim);
@@ -542,7 +630,7 @@ inline std::vector<SvCall> call_structural_variants(
                     depth_lr_hom = d.log_profile(2.00, cm.eps_chim);
                 }
             } else if (type == SvType::DEL) {
-                depth_ratio = base_level_del_depth_ratio(total_dp, chunk_beg, pos0, end0);
+                depth_ratio = local_depth;
                 depth_lr_het = base_level_del_copy_loglr(depth_ratio, 0.50, cm.phi_depth, std::max<double>(10., dp_loc));
                 depth_lr_hom = base_level_del_copy_loglr(depth_ratio, 0.05, cm.phi_depth, std::max<double>(10., dp_loc));
             }
@@ -591,11 +679,6 @@ inline std::vector<SvCall> call_structural_variants(
         // Single unified continuous SV acceptance: depth-coupled log-BF directly integrates two-sided depth LLR!
         if (log_bf_tot < 6.5) return;
 
-        int64_t best_ps = -1;
-        int best_ps_cnt = 0;
-        for (const auto& kv : ps_votes) {
-            if (kv.second > best_ps_cnt) { best_ps_cnt = kv.second; best_ps = kv.first; }
-        }
         int8_t ph = forced_phase;
         if (enable_cavity_split && best_ps > 0 && (h0_sup + h1_sup) >= 4) {
             if (h0_sup >= 3 && h1_sup == 0) ph = +1;
@@ -677,51 +760,7 @@ inline std::vector<SvCall> call_structural_variants(
         calls.push_back(std::move(vc));
     };
 
-    for (const auto& c : clusters) {
-        if (enable_cavity_split && (c.type == SvType::INS || c.type == SvType::DEL) && c.idxs.size() >= 6) {
-            std::vector<size_t> h0_idx, h1_idx;
-            std::vector<int> h0_lens, h1_lens;
-            for (size_t idx : c.idxs) {
-                if (sigs[idx].hap_p0 > 0.72f) { h0_idx.push_back(idx); h0_lens.push_back(std::abs(sigs[idx].svlen)); }
-                else if (sigs[idx].hap_p0 < 0.28f) { h1_idx.push_back(idx); h1_lens.push_back(std::abs(sigs[idx].svlen)); }
-            }
-            if (h0_idx.size() >= 3 && h1_idx.size() >= 3) {
-                std::sort(h0_lens.begin(), h0_lens.end());
-                std::sort(h1_lens.begin(), h1_lens.end());
-                int m0 = h0_lens[h0_lens.size() / 2];
-                int m1 = h1_lens[h1_lens.size() / 2];
-                if (std::abs(m0 - m1) >= std::max(20, static_cast<int>(0.15 * std::max(m0, m1)))) {
-                    emit_cluster(c.type, h0_idx, +1);
-                    emit_cluster(c.type, h1_idx, -1);
-                    continue;
-                }
-            } else if (c.idxs.size() >= 10) {
-                // Unphased tight bimodal length split (compound-het VNTR alleles separated by >= 25%)
-                std::vector<std::pair<int, size_t>> sl;
-                for (size_t idx : c.idxs) sl.push_back({std::abs(sigs[idx].svlen), idx});
-                std::sort(sl.begin(), sl.end());
-                size_t best_k = 0; int best_gap = 0;
-                for (size_t k = 4; k + 4 <= sl.size(); ++k) {
-                    int gap = sl[k].first - sl[k - 1].first;
-                    if (gap > best_gap) { best_gap = gap; best_k = k; }
-                }
-                if (best_k >= 4) {
-                    int m0 = sl[best_k / 2].first;
-                    int m1 = sl[best_k + (sl.size() - best_k) / 2].first;
-                    if (best_gap >= std::max(25, static_cast<int>(0.22 * m1)) &&
-                        (m1 - m0) >= std::max(30, static_cast<int>(0.25 * m1))) {
-                        std::vector<size_t> g0, g1;
-                        for (size_t k = 0; k < best_k; ++k) g0.push_back(sl[k].second);
-                        for (size_t k = best_k; k < sl.size(); ++k) g1.push_back(sl[k].second);
-                        emit_cluster(c.type, g0, 0);
-                        emit_cluster(c.type, g1, 0);
-                        continue;
-                    }
-                }
-            }
-        }
-        emit_cluster(c.type, c.idxs, 0);
-    }
+    for (const auto& cluster : support) emit(cluster);
 
     std::sort(calls.begin(), calls.end(), [](const SvCall& a, const SvCall& b) {
         if (a.pos0 != b.pos0) return a.pos0 < b.pos0;

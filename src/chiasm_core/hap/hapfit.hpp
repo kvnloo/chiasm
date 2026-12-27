@@ -21,12 +21,15 @@ struct Slice {
 class Fitter {
     static constexpr int PAD = 8;
     static constexpr double INIT = 1e140;
-    // repeats by start, and their order by end; rest: the bases from each column on, as a number
+    // repeats by start, and their order by end; rest: the bases from each column on, as a number. g: costs of gaps, by the strand of the read; near: the
+    // bases before and behind every edge
     struct Part {
         std::vector<uint8_t> b;
         std::vector<Tract> tr;
         std::vector<int> by_end;
         std::vector<uint64_t> rest;
+        std::array<Gaps, 2> g;
+        std::array<std::vector<uint8_t>, 2> near;
         int size() const { return (int)b.size(); }
     };
     // different parts, sorted; share: columns that each has in common with the one before; of: the part of each haplotype
@@ -40,7 +43,7 @@ class Fitter {
         int top = 0;
     };
     // chance that a repeat is read at its own length, by the row where the path leaves it
-    typedef std::array<Model::Row, NQB> Law;
+    typedef Model::Law Law;
     struct Whole {
         const Law* law;
         int len;
@@ -82,8 +85,10 @@ class Fitter {
     std::vector<State> done[2];
     std::vector<int> act, near, rep[2];
 
-    const Law& law(const Part& p, const Tract& t) const { return md.slip[slip_class(t.u, p.b[t.s], rev)][std::min(KC - 1, (t.e - t.s) / t.u)]; }
-    const double* whole(Turn& T, const Law& l, int len) {
+    static int copies(const Tract& t) { return std::min(KC - 1, (t.e - t.s) / t.u); }
+    const Law& law(const Part& p, const Tract& t) const { return md.shown[slip_class(t.u, unit_code(p.b.data(), t), rev)][copies(t)]; }
+    const double* whole(Turn& T, const Law& l, const Tract& t) {
+        const int len = t.e - t.s, cp = copies(t);
         for (size_t i = 0; i < T.nw; ++i)
             if (const Whole& w = T.whole[i]; w.law == &l && w.len == len) return w.v.data();
         if (T.nw == T.whole.size()) T.whole.emplace_back();
@@ -93,7 +98,7 @@ class Fitter {
         w.v.assign(n + 1, 1.0);
         for (int i = 1; i <= n; ++i) {
             const int k = std::min(i, len);
-            w.v[i] = l[md.qbin((T.pe[i] - T.pe[i - k]) / k)][KD];
+            w.v[i] = l[md.qbin((T.pe[i] - T.pe[i - k]) / k)][cp];
         }
         return w.v.data();
     }
@@ -136,27 +141,29 @@ class Fitter {
                 for (; i < x; ++i) pr *= y.T.E[y.p.b[R.e - 1 - (x - 1 - i) % u]][i];
                 double tl = 0;
                 const auto& q = l[md.qbin(y.T.pe[x] / x)];
-                for (int d = (x - len + u - 1) / u; d <= KD; ++d) tl += q[d + KD];
+                for (int d = (x - len + u - 1) / u; d <= KD; ++d) tl += q[d + copies(R)];
                 to[x] += pr * tl;
             }
         }
     }
+    // chance that a loss ends with the base before column j
+    double leave(const Way& y, int j) const { return j ? c.gx * y.p.g[rev].lose[j - 1] : c.gx; }
     // paths that enter repeat t in this column and read it at another length
     void enter(Way& y, int t, State& s, int lo, int hi, std::vector<double>& to) {
         const Tract& R = y.p.tr[t];
         const int len = R.e - R.s, u = R.u, cp = len / u, rem = len - cp * u;
         S.assign(hi - lo + 8, 0.0);
-        double* v = S.data() - lo;
-        for (int i = lo; i <= hi; ++i) v[i] = s.M[i] + (s.I[i] + s.D[i]) * c.gx;
+        const double xd = leave(y, R.s);
+        for (int i = lo; i <= hi; ++i) S[i - lo] = s.M[i] + s.I[i] * c.gx + s.D[i] * xd;
         // such a path passes the end of a repeat that began before and ends in this one: that one was read at its own length
         for (auto& q : y.pend)
             if (const Tract& o = y.p.tr[q.first]; o.s < R.s && o.e > R.s && o.e <= R.e) {
-                const double* w = whole(y.T, law(y.p, o), o.e - o.s);
-                for (int i = lo; i <= std::min(hi, n - (o.e - R.s)); ++i) v[i] *= w[i + o.e - R.s];
+                const double* w = whole(y.T, law(y.p, o), o);
+                for (int i = lo; i <= std::min(hi, n - (o.e - R.s)); ++i) S[i - lo] *= w[i + o.e - R.s];
             }
         const double* E[6];
         for (int k = 0; k < u; ++k) E[k] = y.T.E[y.p.b[R.s + k]];
-        s.fin += K.cross(v, {E, u, len, rem + u, 1 - cp, &law(y.p, R), y.T.pe.data(), md.qedge.data()}, lo, hi, n, to.data(), !y.T.tied1);
+        s.fin += K.cross(S.data(), {E, u, len, rem + u, 1 - cp, copies(R), &law(y.p, R), y.T.pe.data(), md.qedge.data()}, lo, hi, n, to.data(), !y.T.tied1);
     }
     // what starts and what ends in a column, and its insertions. An end that is not tied may be foreign: any number of random bases before the first
     // or behind the last one that belongs here. False if nothing can follow
@@ -170,20 +177,22 @@ class Fitter {
                 S.assign(ws.begin() + lo, ws.begin() + up + 1);
                 for (auto& q : y.pend) {
                     const Tract& o = y.p.tr[q.first];
-                    const double* w = whole(y.T, law(y.p, o), o.e - o.s) + o.e - j;
+                    const double* w = whole(y.T, law(y.p, o), o) + o.e - j;
                     for (int i = lo; i <= std::min(up, n - o.e + j); ++i) S[i - lo] /= w[i];
                 }
                 for (int i = lo; i <= up; ++i) s.M[i] += S[i - lo];
             }
         }
-        K.chain(s.M, s.I, lo, hi, c);
+        const Gaps& g = y.p.g[rev];
+        c.xd = leave(y, j);
+        K.chain(s.M, s.I, lo, hi, {md.go_base / 4, md.ge / 4, g.left[j], g.right[j], y.T.E[y.p.near[0][j]], y.T.E[y.p.near[1][j]]});
         s.top = std::max(s.top, hi + 4);
         if (!y.T.tied1) {
             s.fin += K.exits(s.M, s.I, s.D, we.data() + PAD, lo, hi, c);
             return true;
         }
         if (j != y.c1) return true;
-        if (hi == n) s.fin += s.M[n] + (s.I[n] + s.D[n]) * c.gx;
+        if (hi == n) s.fin += s.M[n] + s.I[n] * c.gx + s.D[n] * c.xd;
         return false;
     }
     // from column j to column `to`, up to what arrives there. False if nothing can follow
@@ -212,14 +221,15 @@ class Fitter {
                 if (!T.tied0 && lo == 0) begin_inside(y, (int)a, w);
                 enter(y, (int)a, s, lo, hi, w);
             }
-            K.step(s.M, s.I, s.D, T.E[y.p.b[j]], lo, hi, c);
+            const Gaps& g = y.p.g[rev];
+            K.step(s.M, s.I, s.D, T.E[y.p.b[j]], lo, hi, {g.stay[j], g.lose[j], g.on[j], c.gx, leave(y, j)});
             s.M[lo] = 0;
             if (low(T, j + 1) > lo) s.I[lo] = s.D[lo] = 0;
             if (e == be.size() || tr[be[e]].e != j + 1) continue;
             const int up = high(T, j + 1), dn = low(T, j + 1);
             for (; e < be.size() && tr[be[e]].e == j + 1; ++e) {
                 const Tract& t = tr[be[e]];
-                const double* w = whole(y.T, law(y.p, t), t.e - t.s);
+                const double* w = whole(y.T, law(y.p, t), t);
                 for (int i = dn; i <= up; ++i) {
                     s.M[i] *= w[i];
                     s.D[i] *= w[i];
@@ -328,16 +338,50 @@ class Fitter {
             for (auto& t : h.tr)
                 if (t.e < at || at == m) p.tr.push_back(t);
         }
+        for (int z : {0, 1}) {
+            const Gaps& a = h.g[z];
+            Gaps& o = p.g[z];
+            auto base = [&](const std::vector<double>& x, std::vector<double>& y) {
+                if (turned) y.assign(x.rbegin(), x.rend() - at);
+                else y.assign(x.begin(), x.begin() + at);
+            };
+            auto edge = [&](const std::vector<double>& x, std::vector<double>& y) {
+                if (turned) y.assign(x.rbegin(), x.rend() - at);
+                else y.assign(x.begin(), x.begin() + at + 1);
+            };
+            base(a.lose, o.lose);
+            base(a.stay, o.stay);
+            edge(a.on, o.on);
+            edge(turned ? a.right : a.left, o.left);
+            edge(turned ? a.left : a.right, o.right);
+        }
+        for (int i = 0; i <= (turned ? m - at : at); ++i) {
+            const int j = turned ? m - i : i;
+            const uint8_t before = j ? h.b[j - 1] : 4, behind = j < m ? h.b[j] : 4;
+            p.near[turned].push_back(before);
+            p.near[!turned].push_back(behind);
+        }
         p.by_end.resize(p.tr.size());
         for (size_t i = 0; i < p.tr.size(); ++i) p.by_end[i] = (int)i;
         std::stable_sort(p.by_end.begin(), p.by_end.end(), [&](int a, int b) { return p.tr[a].e < p.tr[b].e; });
         p.rest.assign(p.b.size() + 1, 1);
-        for (int i = p.size() - 1; i >= 0; --i) p.rest[i] = mix64(p.rest[i + 1] + p.b[i]);
+        auto bits = [](double x) { return std::bit_cast<uint64_t>(x); };
+        for (int i = p.size() - 1; i >= 0; --i) {
+            uint64_t x = p.b[i];
+            for (auto& g : p.g) x = mix64(x + bits(g.lose[i]) + 3 * bits(g.stay[i]) + 5 * bits(g.on[i]) + 7 * bits(g.left[i]) + 11 * bits(g.right[i]));
+            p.rest[i] = mix64(p.rest[i + 1] + x);
+        }
         return p;
     }
-    // number of columns for which one table serves two parts: they have the same bases there and the same repeats, and none of these goes on behind
+    // number of columns for which one table serves two parts: they have the same bases there, the same costs and the same repeats, and none of these goes on
+    // behind
     static int common(const Part& a, const Part& b) {
         int L = (int)(std::mismatch(a.b.begin(), a.b.begin() + std::min(a.b.size(), b.b.size()), b.b.begin()).first - a.b.begin());
+        for (int z : {0, 1})
+            for (auto x : {&Gaps::lose, &Gaps::stay, &Gaps::on, &Gaps::left, &Gaps::right}) {
+                const auto &u = a.g[z].*x, &v = b.g[z].*x;
+                L = (int)(std::mismatch(u.begin(), u.begin() + L, v.begin()).first - u.begin());
+            }
         size_t i = 0;
         auto same = [](const Tract& x, const Tract& y) { return x.s == y.s && x.e == y.e && x.u == y.u; };
         while (i < a.tr.size() && i < b.tr.size() && same(a.tr[i], b.tr[i])) ++i;
@@ -417,7 +461,7 @@ class Fitter {
             s.share.clear();
             s.of.assign(b - a, 0);
             for (auto& p : v) {
-                if (s.v.empty() || s.v.back().b != p.first.b) {
+                if (s.v.empty() || s.v.back().b != p.first.b || s.v.back().g != p.first.g) {
                     s.share.push_back(s.v.empty() ? 0 : common(s.v.back(), p.first));
                     s.v.push_back(std::move(p.first));
                 }
@@ -431,7 +475,7 @@ class Fitter {
         const auto& ER = err_table();
         n = sl.qe - sl.qs;
         rev = rd.rev;
-        c = {1 - 2 * md.go_base, md.go_base, md.ge, 1 - md.ge};
+        c = {1 - 2 * md.go_base, md.go_base, md.ge, 1 - md.ge, 1 - md.ge};
         const size_t W = n + 3 * PAD;
         if (W > width) {
             store.clear();
@@ -483,8 +527,8 @@ class Fitter {
             for (int k = 0; k < nh; ++k) {
                 const auto x = ends(k);
                 int gap = std::abs(x[0] - x[1]);
-                for (auto& t : (*H)[h0 + k].tr) gap -= KD * t.u;
-                if (gap > 0) most[k] = std::log(md.go_base) + gap * std::log(md.ge);
+                for (auto& t : (*H)[h0 + k].tr) gap -= std::max(KD * t.u, t.e - t.s);
+                if (gap > 0) most[k] = md.words.known() ? std::log(0.5) + gap * std::log(std::max(0.5, md.ge)) : std::log(md.go_base) + gap * std::log(md.ge);
             }
         // a read may lie anywhere in the band of any haplotype
         auto meet = [&](const std::vector<int>& hs) {
@@ -512,7 +556,9 @@ class Fitter {
                 const State &a = done[0][rep[0][side[0].of[k]]], &b = done[1][rep[1][side[1].of[k]]];
                 double p = (a.fin + b.fin) * INIT;
                 const int lo = std::max(low(turn[0], x), n - high(turn[1], y)), hi = std::min(high(turn[0], x), n - low(turn[1], y));
-                if (a.M && b.M && lo <= hi) p += this->K.meet(a.M, a.I, a.D, b.M, b.D, n, lo, hi, c);
+                const Part &u = side[0].v[side[0].of[k]], &v = side[1].v[side[1].of[k]];
+                auto end = [&](const Part& q) { return q.size() ? c.gx * q.g[rev].lose.back() : c.gx; };
+                if (a.M && b.M && lo <= hi) p += this->K.meet(a.M, a.I, a.D, b.M, b.D, n, lo, hi, {c.stay, c.gx, end(u), end(v), c.gx * u.g[rev].on.back()});
                 L[k] = p > 0 ? std::log(p) - 2 * std::log(INIT) : -1e9;
             }
             for (auto& d : done)

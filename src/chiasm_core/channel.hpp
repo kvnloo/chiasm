@@ -20,6 +20,7 @@
 #include <htslib/faidx.h>
 #include "sv_exposure.hpp"
 #include "sv_equivalent.hpp"
+#include "aligned.hpp"
 
 namespace chiasm {
 
@@ -245,6 +246,8 @@ inline int hp_ctx_id(int lb, int b, int rb) {
 }
 
 struct ChannelModel {
+    std::vector<Axis> axes;
+    std::unordered_map<std::string, int> reflected_length;
     double junction_log_odds = std::numeric_limits<double>::infinity();
     static constexpr int MAX_BQ = 61;
     static constexpr int N_HPB = 14;
@@ -623,11 +626,13 @@ inline double estimate_bb_dispersion_at_mu(const std::vector<std::pair<int, int>
     return std::clamp((1.0 - rho) / rho, k_lo, k_hi);
 }
 
-inline ChannelModel calibrate_channel(const std::string& bam_path,
+inline ChannelModel calibrate_channel(const std::vector<Axis>& frames,
+                                      const std::string& bam_path,
                                       const std::string& ref_path,
                                       const std::string& region_str = "",
                                       int threads = 1) {
     ChannelModel cm;
+    cm.axes = frames;
     SamFilePtr fp = open_alignment_file(bam_path, ref_path);
     BamHdrPtr hdr(sam_hdr_read(fp.get()));
     if (!hdr) throw std::runtime_error("Cannot read alignment header: " + bam_path);
@@ -635,6 +640,8 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
     if (!idx) throw std::runtime_error("Missing alignment index (.bai/.crai) for: " + bam_path);
     FaidxPtr fai(fai_load(ref_path.c_str()));
     if (!fai) throw std::runtime_error("Cannot load reference FASTA index (.fai): " + ref_path);
+    if (cm.axes.size() != size_t(hdr->n_targets)) throw std::logic_error("Frame and chromosome count differ");
+    for (int i = 0; i < hdr->n_targets; ++i) if (cm.axes[i].flip) cm.reflected_length.emplace(hdr->target_name[i], cm.axes[i].length);
 
     struct Win { std::string chrom; int tid; int64_t beg; int64_t end; };
     std::vector<Win> wins;
@@ -729,10 +736,10 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                 for (const auto& w0 : wins) {
                     if (w0.tid == ci.tid && s < w0.end && s + wlen > w0.beg) return false;
                 }
-                HtsItrPtr probe(sam_itr_queryi(idx.get(), ci.tid, s, s + wlen));
+                ReadRange probe(idx.get(), ci.tid, s, s + wlen, cm.axes[ci.tid]);
                 Bam1Ptr pb(bam_init1());
                 int n_good = 0, pr = 0;
-                while (probe && (pr = sam_itr_next(fp.get(), probe.get(), pb.get())) >= 0) {
+                while ((pr = probe.next(fp.get(), pb.get())) >= 0) {
                     if (!(pb->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) && pb->core.qual >= 20) {
                         if (++n_good >= 4) break;
                     }
@@ -769,12 +776,12 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                 int64_t ref_len = faidx_seq_len(fai.get(), cname.c_str());
                 int64_t clen = std::min<int64_t>(hdr->target_len[t], ref_len);
                 if (clen <= 0) continue;
-                HtsItrPtr it(sam_itr_queryi(idx.get(), t, 0, clen));
+                ReadRange it(idx.get(), t, 0, clen, cm.axes[t]);
                 Bam1Ptr pb(bam_init1());
                 int64_t min_p = clen, max_p = -1;
                 std::vector<int64_t> read_mids;
                 int pr = 0;
-                while (it && (pr = sam_itr_next(fp.get(), it.get(), pb.get())) >= 0) {
+                while ((pr = it.next(fp.get(), pb.get())) >= 0) {
                     if (pb->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) continue;
                     if (pb->core.qual < 20) continue;
                     int64_t rb = pb->core.pos;
@@ -868,11 +875,8 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
     auto scan_one_win = [&](size_t wi_loop, samFile* w_fp, hts_idx_t* w_idx, faidx_t* w_fai, bam1_t* w_b, Pass0WinAcc& wa) {
         const auto& w = wins[wi_loop];
         if (w.end <= w.beg) return;
-        int rlen_fetched = 0;
-        char* rseq_raw = faidx_fetch_seq(w_fai, w.chrom.c_str(), w.beg, w.end - 1, &rlen_fetched);
-        if (!rseq_raw || rlen_fetched <= 1) { free(rseq_raw); return; }
-        std::string ref(rseq_raw, rlen_fetched);
-        free(rseq_raw);
+        auto ref = read_ref(w_fai, w.chrom, w.beg, w.end, cm.axes[w.tid]);
+        if (ref.size() <= 1) return;
         size_t W = ref.size();
         // Strictly clamp effective window end to fetched FASTA length (prevents OOB on truncated FASTA!)
         int64_t w_end_eff = w.beg + static_cast<int64_t>(W);
@@ -888,9 +892,9 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
         // Per-anchor run-length shift counts on identical anchor set (consistent numerator & denominator!)
         std::vector<std::array<uint16_t, 7>> anchor_rl_s0(W), anchor_rl_s1(W);
 
-        HtsItrPtr it(sam_itr_queryi(w_idx, w.tid, w.beg, w_end_eff));
+        ReadRange it(w_idx, w.tid, w.beg, w_end_eff, cm.axes[w.tid]);
         int ret = 0;
-        while (it && (ret = sam_itr_next(w_fp, it.get(), w_b)) >= 0) {
+        while ((ret = it.next(w_fp, w_b)) >= 0) {
             if (w_b->core.qual == 0) continue;
             uint16_t flg = w_b->core.flag;
             if (flg & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) continue;
@@ -1214,9 +1218,9 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             }
         }
 
-        HtsItrPtr it2(sam_itr_queryi(w_idx, w.tid, w.beg, w_end_eff));
+        ReadRange it2(w_idx, w.tid, w.beg, w_end_eff, cm.axes[w.tid]);
         int ret2 = 0;
-        while (it2 && (ret2 = sam_itr_next(w_fp, it2.get(), w_b)) >= 0) {
+        while ((ret2 = it2.next(w_fp, w_b)) >= 0) {
             uint16_t flg = w_b->core.flag;
             if (flg & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) continue;
             int qlen = w_b->core.l_qseq;
@@ -1388,7 +1392,6 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
         if (converged) break;
     }
 
-    cm.junction_log_odds = jumps.log_odds();
     if (n_reads == 0) return cm; // Clean default channel on empty region/BAM
 
     cm.is_paired = (static_cast<double>(n_paired) / n_reads > 0.5);
@@ -1397,6 +1400,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
         cm.mean_rlen = std::accumulate(rlens.begin(), rlens.end(), 0.0) / rlens.size();
         cm.p99_rlen = rlens[static_cast<size_t>(0.99 * (rlens.size() - 1))];
     }
+    cm.junction_log_odds = jumps.log_odds(std::max<double>(junction::min_size, std::round(cm.mean_rlen)) + junction::min_size);
     if (!ins_sizes.empty()) {
         std::sort(ins_sizes.begin(), ins_sizes.end());
         double med = ins_sizes[ins_sizes.size() / 2];

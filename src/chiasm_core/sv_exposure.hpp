@@ -34,7 +34,7 @@ struct Exposure {
         bases += a.bases;
     }
 
-    double log_odds() const {
+    double log_odds(double trial_bases) const {
         double opportunities = 0., marked = 0., windows = 0.;
         for (const auto& [nk, w] : counts) {
             opportunities += static_cast<double>(nk.first) * w;
@@ -77,10 +77,9 @@ struct Exposure {
             if (mass + min_size < h * (windows + 2. * min_size)) high = h;
             else low = h;
         }
-        // A structural trial spans the existing 200-base opportunity unit.
-        // Convert the fitted no-change probability, retaining small tails.
-        constexpr double trial_bases = 200.;
-        double no_change = (trial_bases / min_size) * std::log1p(-low);
+        // Convert the fitted per-min_size no-change probability to the physical
+        // read-plus-aperture trial span (mean_rlen + min_size), retaining small tails.
+        double no_change = (std::max<double>(min_size, trial_bases) / min_size) * std::log1p(-low);
         return no_change - std::log(-std::expm1(no_change));
     }
 };
@@ -114,11 +113,22 @@ public:
     }
 
     void accumulate(Exposure& result) {
-        const int width = std::min(min_size, size);
+        // Restrict to the active covered span [lo, hi) so arbitrary uncovered/N flanks
+        // at contig or window edges never perturb exposure calibration or RC/padding parity.
+        int lo = size, hi = 0;
+        for (const auto& [name, f] : fragments)
+            for (const auto& v : f)
+                for (auto [a, b] : v) {
+                    if (a < lo) lo = a;
+                    if (b > hi) hi = b;
+                }
+        if (hi <= lo) return;
+        const int span = hi - lo;
+        const int width = std::min(min_size, span);
         if (!width) return;
-        const int starts = size - width + 1;
+        const int starts = span - width + 1;
         std::array<std::vector<int>, 4> deltas;
-        for (auto& v : deltas) v.assign(size + 1, 0);
+        for (auto& v : deltas) v.assign(span + 1, 0);
         // Union affected start positions inside each template. Its mates
         // may overlap, or sit on opposite sides of a single bin.
         for (auto& [name, f] : fragments) {
@@ -126,7 +136,8 @@ public:
                 auto& v = f[j];
                 std::sort(v.begin(), v.end(), [](Span a, Span b) { return a.first < b.first; });
                 int stop = 0;
-                for (auto [a, b] : v) {
+                for (auto [a0, b0] : v) {
+                    int a = a0 - lo, b = b0 - lo;
                     if (b <= stop) continue;
                     if (j == 0) {
                         ++deltas[3][std::max(stop, a)];
@@ -142,9 +153,9 @@ public:
             }
         }
         std::array<int, 4> active{};
-        for (int a = 0; a < size; ++a) {
+        for (int a = 0; a < span; ++a) {
             for (size_t j = 0; j < active.size(); ++j) active[j] += deltas[j][a];
-            int overlap = std::min({width, starts, a + 1, size - a});
+            int overlap = std::min({width, starts, a + 1, span - a});
             result.bases += static_cast<uint64_t>(overlap) * active[3];
             if (!active[0]) continue;
             for (int marked : {active[1], active[2]}) {

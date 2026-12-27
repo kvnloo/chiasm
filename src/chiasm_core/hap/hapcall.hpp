@@ -31,6 +31,7 @@ struct Feat {
 struct Call {
     int tid = 0;
     int32_t pos = 0;  // 0-based VCF position
+    int successor = INT32_MAX;  // next cut on a carrying chromosome
     std::string ref;
     std::vector<std::string> alt;
     int g0 = 0, g1 = 0;  // genotype allele indices
@@ -345,8 +346,10 @@ inline std::array<double, NART> confined(const std::vector<ObsR>& o, int span, d
             s += x.d;
         }
     }
+    constexpr float NO_ROW = std::numeric_limits<float>::lowest();
+    if (row) row->fill(NO_ROW);
+    if (cell) cell->clear();
     if (!(k > 0)) return t;
-    if (row) row->fill((float)NEG);
     // the reads of one strand show it, at a rate of its own at every place. How often each rate occurs is learned from the sample
     if ((np && nm) || np + nm < N) {
         std::array<double, NSTR> z;
@@ -372,7 +375,7 @@ inline std::array<double, NART> confined(const std::vector<ObsR>& o, int span, d
         for (int q = 0; q < NSTR; ++q) {
             z[q] -= std::log(2.0);
             t[0] = lse(t[0], z[q] + side[q]);
-            if (row) (*row)[q] = (float)z[q];
+            if (row && z[q] > NEG) (*row)[q] = (float)std::max(z[q], (double)NO_ROW);
         }
     }
     // Damage at read ends hits a read with chance c g(d), d bases from its end: g = 1 / (1 + (d / w)^4), with a strength c and a reach w of its own

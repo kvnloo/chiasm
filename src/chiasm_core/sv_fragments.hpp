@@ -1,5 +1,7 @@
 #pragma once
+#include <bit>
 #include <optional>
+#include "sv_incidence.hpp"
 #include "sv_thread_index.hpp"
 
 namespace chiasm::junction::fragment {
@@ -29,11 +31,25 @@ class Projection {
     std::set<Edit> aligned;
     Copies proposals;
 
+    static const std::array<double, 8192>& encode_lut() {
+        static const std::array<double, 8192> lut = []() {
+            std::array<double, 8192> t{};
+            t[0] = 0.;
+            for (int n = 1; n < 8192; ++n) t[n] = std::log(double(n)) + std::log1p(double(n));
+            return t;
+        }();
+        return lut;
+    }
     static Chain chain(const Chain& hits,double change) {
         // A nonempty positive length n has code length -log(1/n(n+1));
         // these probabilities telescope to one. Count overlapping exact
         // letters only once. A diagonal change pays the acquisition prior.
-        auto encode=[](int n){return n ? std::log(double(n))+std::log1p(double(n)) : 0.;};
+        const auto& elut = encode_lut();
+        auto encode = [&](int n) -> double {
+            if (n <= 0) return 0.;
+            if (n < 8192) return elut[n];
+            return std::log(double(n)) + std::log1p(double(n));
+        };
         const double unit=std::log(4.);
         const int n=int(hits.size());
         std::vector<double> best(n);
@@ -202,6 +218,8 @@ inline void windows(std::string_view s,int width,Visit visit) {
     }
 }
 
+// Membership queries use chiasm::junction::Incidence (transposed-word bitmask filter in sv_incidence.hpp).
+
 // Restrict the dictionary to words proposed by some assembled copy. A
 // read name contributes once even if both ends contain the word. Reference
 // words are uninformative about novelty. For a repeated *new* word, use
@@ -228,18 +246,17 @@ inline void nominate(const Occupancy& model,const Copies& proposed,
         spells.push_back(context(p.full));
         windows(spells.back(),h,[&](auto k){ pool.try_emplace(k); });
     }
-    windows(std::string_view(genome).substr(lo-origin,hi-lo),h,[&](auto k){
-        if(auto it=pool.find(k);it!=pool.end()) it->second.reference=true;
-    });
+    size_t bases = size_t(hi - lo);
+    for (auto id : ids) if (reads[id].quality) bases += reads[id].bases.size();
+    Incidence markers(pool, size_t(h), bases);
+    markers.scan(std::string_view(genome).substr(lo - origin, hi - lo),
+                 [](size_t, Word& v) { v.reference = true; });
     // ids are grouped by molecule before the region is assembled.
-    for(auto id:ids) {
-        const auto& r=reads[id];
-        if(!r.quality) continue;
-        windows(r.bases,h,[&](auto k){
-            if(auto it=pool.find(k);it!=pool.end()) {
-                auto& v=it->second;
-                if(v.last!=r.molecule) { ++v.count; v.last=r.molecule; }
-            }
+    for (auto id : ids) {
+        const auto& r = reads[id];
+        if (!r.quality) continue;
+        markers.scan(r.bases, [&](size_t, Word& v) {
+            if (v.last != r.molecule) { ++v.count; v.last = r.molecule; }
         });
     }
     size_t j=0;
@@ -430,9 +447,14 @@ class Stream {
         // Integrate the mapped footprint over a fragment's capture
         // interval. Include clipped letters at their aligned endpoint:
         // coverage precisely at a clipped cut can be arbitrarily low.
-        std::vector<int64_t> area(hi-lo+1),clipped(hi-lo+1);
+        thread_local std::vector<int64_t> area, clipped;
+        area.assign(size_t(hi-lo+1), 0);
+        clipped.assign(size_t(hi-lo+1), 0);
         constexpr auto none=std::numeric_limits<size_t>::max();
-        std::vector<size_t> heads(rows.size(),none),next(rows.size(),none);
+        thread_local std::vector<size_t> heads, next;
+        heads.assign(rows.size(), none);
+        next.assign(rows.size(), none);
+        size_t bases = 0;
         for(size_t j=rows.size();j-->0;) {
             const auto& r=rows[j];
             auto a=std::max(r.begin,lo),b=std::min(r.end,hi);
@@ -440,18 +462,22 @@ class Stream {
             ++area[a-lo]; --area[b-lo];
             if(a==r.begin) clipped[a-lo]+=r.leading;
             if(b==r.end) clipped[b-lo-1]+=r.trailing;
-            if(r.quality) { next[j]=heads.at(r.molecule); heads[r.molecule]=j; }
+            // Exact containment theorem: for any cut c in [r.begin-reach+1, r.end+reach),
+            // an exact reference read with r.end-r.begin <= pad-reach+1 lies completely
+            // inside [c-pad, c+pad), so it can never contain any key absent from local ref.
+            if(r.exact && r.end-r.begin<=pad-reach+1) continue;
+            if(r.quality) { next[j]=heads.at(r.molecule); heads[r.molecule]=j; bases+=r.bases.size(); }
         }
         int64_t total=0,depth=0;
         for(size_t j=0;j<area.size();++j) {
             depth+=area[j]; area[j]=total;
             total+=depth+clipped[j];
         }
+        Incidence queries(table, size_t(h), bases);
         for(auto i:heads) for(size_t id=i;id!=none;id=next[id]) {
             const auto& r=rows[id];
-            windows(r.bases,h,[&](auto word){
-                if(auto it=table.find(word);it!=table.end())
-                    it->second.vote(r.molecule,r.begin-reach+1,r.end+reach);
+            queries.scan(r.bases,[&](size_t,Census& v){
+                v.vote(r.molecule,r.begin-reach+1,r.end+reach);
             });
         }
         for(auto& [word,entry]:table) entry.finish();

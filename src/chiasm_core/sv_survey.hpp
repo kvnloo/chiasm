@@ -1,5 +1,6 @@
 #pragma once
 #include "sv_registration.hpp"
+#include "aligned.hpp"
 #include <htslib/sam.h>
 #include <span>
 
@@ -329,6 +330,30 @@ struct Registry {
         for(auto c:events) { c.id=remap[c.id]; all.push_back(c); }
     }
 };
+// Minimal containing intervals of surveyed SV events: a read that does not
+// span any minimal event interval can never contribute phase to any cut.
+class Footprints {
+    std::vector<Interval> ranges;
+public:
+    explicit Footprints(const std::vector<Event>& events) {
+        ranges.reserve(events.size());
+        for (const auto& e : events) ranges.push_back(e.range);
+        std::sort(ranges.begin(), ranges.end(), [](Interval a, Interval b) {
+            return a.first != b.first ? a.first < b.first : a.last > b.last;
+        });
+        size_t n = 0;
+        for (auto r : ranges) {
+            while (n && ranges[n - 1].last >= r.last) --n;
+            ranges[n++] = r;
+        }
+        ranges.resize(n);
+    }
+    bool spanned(std::int64_t start, std::int64_t end) const {
+        auto q = std::lower_bound(ranges.begin(), ranges.end(), start,
+                                  [](Interval r, std::int64_t x) { return r.first < x; });
+        return q != ranges.end() && q->last <= end;
+    }
+};
 class Survey {
     Registry data;
     std::vector<std::uint32_t> physical;
@@ -363,13 +388,15 @@ public:
         size_t id=data.names.try_emplace(bam_get_qname(b),data.names.size()).first->second;
         for(size_t i=before;i<valid;++i) data.events[i].id=id;
     }
-    Registry finish(const std::vector<std::int64_t>& block,const std::vector<float>& phase) && {
+    template<class Covers>
+    Registry finish(const std::vector<std::int64_t>& block,const std::vector<float>& phase,Covers covers) && {
         if(data.events.empty()) return {};
+        const Footprints events(data.events);
         data.rows=physical.size();
         if(data.rows>std::numeric_limits<std::uint32_t>::max()) throw std::length_error("Oversized alignment tile");
         for(size_t j=0;j<physical.size();++j) {
             const auto id=physical[j];
-            if(id<block.size() && block[id]>0 && id<phase.size() && phase[id]!=.5f)
+            if(id<block.size() && block[id]>0 && id<phase.size() && phase[id]!=.5f && covers(id,events))
                 data.marks.push_back({block[id],std::uint32_t(j),phase[id]});
         }
         return std::move(data);
@@ -380,17 +407,17 @@ public:
 // retrieve bases and update phase by ordinal instead of retaining all reads.
 inline std::vector<Active> measure(const Registry& registry,const std::vector<Interval>& queries,
                                    samFile* fp,hts_idx_t* index,int tid,Interval fetch,
-                                   std::string_view chart) {
+                                   std::string_view chart, Axis view) {
     std::vector<Active> out;
     for(auto r:queries) out.push_back({r,{}});
     if(out.empty()) return out;
-    HtsItrPtr itr(sam_itr_queryi(index,tid,fetch.first,fetch.last));
+    ReadRange itr(index,tid,fetch.first,fetch.last,view);
     Bam1Ptr b(bam_init1());
-    if(!itr || !b) throw std::runtime_error("No alignment iterator for homologs");
+    if(!b) throw std::bad_alloc();
     size_t row=0,mark=0;
     std::unordered_map<std::string,size_t> names;
     int ret=0;
-    while((ret=sam_itr_next(fp,itr.get(),b.get()))>=0) {
+    while((ret=itr.next(fp,b.get()))>=0) {
         if(!Survey::eligible(b.get())) continue;
         std::int64_t block=-1;
         double phase=.5;

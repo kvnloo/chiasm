@@ -357,7 +357,40 @@ struct Measurements {
             precision=shape+count;
             rate=precision/(shape/rate+2.*base);
         }
-        for(const auto& s:paths) offset.push_back(rate*(base-exposure(s)));
+        // Exact observable complete-pair exposure: a pair spanning [p, p + ins_mean) on path s
+        // appears as a locally-mapped complete pair (draws[j].b >= 0) iff BOTH its left and right
+        // reads contain at least one local-reference word from paths[0]. Identical to exposure(s)
+        // on deletions and local tandem repeats; eliminates spurious missing-pair penalties on novel
+        // or dispersed (Alu/SVA/LINE) insertions whose interior reads map outside [lo, hi).
+        const int kw = word_size(cm);
+        const int rlen = std::max(kw, int(std::llround(cm.mean_rlen)));
+        const int ispan = std::max(rlen, int(std::llround(cm.ins_mean)));
+        std::unordered_set<std::string_view> ref_words;
+        const std::string_view ref0 = paths.front();
+        if (int(ref0.size()) >= kw) {
+            ref_words.reserve(ref0.size());
+            for (size_t p = 0; p + size_t(kw) <= ref0.size(); ++p) ref_words.insert(ref0.substr(p, size_t(kw)));
+        }
+        auto obs_exposure = [&](const std::string& s) -> double {
+            const double raw = exposure(s);
+            if (s.size() <= ref0.size() || int(s.size()) < ispan || ref_words.empty()) return raw;
+            const int n = int(s.size());
+            // Prefix sum of local-reference word hits in s
+            std::vector<int> pref(n + 1, 0);
+            for (int p = 0; p + kw <= n; ++p)
+                pref[p + 1] = pref[p] + (ref_words.count(std::string_view(s).substr(size_t(p), size_t(kw))) ? 1 : 0);
+            for (int p = std::max(0, n - kw + 1); p < n; ++p) pref[p + 1] = pref[p];
+            // A read covering [q, q + rlen) is locally mappable iff pref[q + rlen - kw + 1] - pref[q] > 0
+            const int rw = rlen - kw + 1;
+            int obs = 0;
+            for (int p = 0; p + ispan <= n; ++p) {
+                const int r1 = p, r2 = p + ispan - rlen;
+                if (pref[r1 + rw] > pref[r1] && pref[r2 + rw] > pref[r2]) ++obs;
+            }
+            return double(obs);
+        };
+        const double base_obs = obs_exposure(paths.front());
+        for(const auto& s:paths) offset.push_back(rate*(base_obs - obs_exposure(s)));
     }
     double exposure(double shift) const {
         if(!std::isfinite(precision)) return shift;

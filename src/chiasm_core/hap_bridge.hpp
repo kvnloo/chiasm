@@ -28,7 +28,7 @@ inline void append_hap_records(const std::vector<hap::Call>& hcalls,
         // (which is emitted by junction::resolve).
         std::vector<size_t> keep_idx;
         for (size_t k = 0; k < c.alt.size(); ++k) {
-            if (std::abs(static_cast<int>(c.alt[k].size()) - static_cast<int>(c.ref.size())) < 50)
+            if (std::abs(static_cast<int>(c.alt[k].size()) - static_cast<int>(c.ref.size())) < hap::Frame::structural)
                 keep_idx.push_back(k);
         }
         if (keep_idx.empty()) continue;
@@ -50,6 +50,7 @@ inline void append_hap_records(const std::vector<hap::Call>& hcalls,
 
         VcfRecT r;
         r.tid = c.tid;
+        r.successor = c.successor;
         r.chrom = tid_names[c.tid];
         r.pos0 = static_cast<int64_t>(c.pos);
         r.end0 = r.pos0 + static_cast<int64_t>(rec_ref.size()) - 1;
@@ -215,7 +216,7 @@ inline void collect_hap_small_variants(
             consume(through);
             out_recs.clear();
         }
-    });
+    }, /*ploidy_only=*/false, /*physical=*/true);
 }
 
 }  // namespace chiasm

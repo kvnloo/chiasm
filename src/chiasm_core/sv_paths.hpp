@@ -717,10 +717,20 @@ class WalkIndex {
                     for (auto& v:pending) v.clear();
                     std::string_view stable;
                     size_t n=0;
-                    std::string reverse;
-                    if(reflected) reverse.assign(word.rbegin(),word.rend());
+                    char rev_stack[128];
+                    std::string rev_heap;
+                    std::string_view rev_view;
+                    if(reflected) {
+                        if(word.size() <= sizeof(rev_stack)) {
+                            for(size_t ri=0; ri<word.size(); ++ri) rev_stack[ri] = word[word.size()-1-ri];
+                            rev_view = std::string_view(rev_stack, word.size());
+                        } else {
+                            rev_heap.assign(word.rbegin(), word.rend());
+                            rev_view = rev_heap;
+                        }
+                    }
                     for(size_t lag=0;lag<period;++lag) {
-                        auto target=reflected ? std::string_view(reverse).substr(lag,width0)
+                        auto target=reflected ? rev_view.substr(lag,width0)
                                               : word.substr(period-1-lag,width0);
                         for(auto p=samples.find(target);p;++p) {
                             ++visits;
@@ -780,6 +790,7 @@ public:
     WalkIndex(const std::vector<Read>& r, const std::vector<size_t>& ids, size_t total, int k_, int64_t pad_)
         : reads(r), k(k_), pad(pad_), group(r.size(),nil) {
         std::unordered_map<std::string_view,Index> unique;
+        unique.reserve(ids.size());
         total=0;
         for(auto i:ids) {
             std::string_view s=reads[i].bases;

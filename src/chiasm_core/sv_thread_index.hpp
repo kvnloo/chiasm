@@ -10,9 +10,20 @@ namespace chiasm::junction::fragment {
 // each read and each unknown base, never adding a transition across it.
 // Propagating through suffix links gives both multiplicity and recurrence
 // on independent physical molecules. No read-to-read overlap matrix.
+inline constexpr std::array<int8_t, 256> ctx_b2i_table() {
+    std::array<int8_t, 256> t{};
+    t.fill(-1);
+    t['A']=0; t['a']=0; t['C']=1; t['c']=1;
+    t['G']=2; t['g']=2; t['T']=3; t['t']=3;
+    return t;
+}
+inline constexpr std::array<int8_t, 256> CTX_B2I = ctx_b2i_table();
+
 class Contexts {
     friend class Bridge;
     static constexpr int empty=-1, recurrent=-2, guide=-3;
+    static inline int fast_b2i(char ch) { return CTX_B2I[static_cast<unsigned char>(ch)]; }
+
     struct Node {
         int next[4]{};
         int parent=-1, length=0, count=0, owner=empty, supplied=0;
@@ -21,6 +32,13 @@ class Contexts {
             else if(id!=owner) owner=recurrent;
         }
     };
+    struct Scratch {
+        std::vector<int> counts, order;
+    };
+    static Scratch& scratch() {
+        thread_local Scratch s;
+        return s;
+    }
     std::vector<Node> states;
     size_t longest=0;
     int split(int v,int c,int u) {
@@ -38,7 +56,10 @@ class Contexts {
         return clone;
     }
     int add(int v,int c) {
-        if(int u=states[v].next[c]) return split(v,c,u);
+        if(int u=states[v].next[c]) {
+            if(states[u].length==states[v].length+1) return u;
+            return split(v,c,u);
+        }
         int u=int(states.size());
         states.emplace_back();
         states[u].length=states[v].length+1;
@@ -46,32 +67,82 @@ class Contexts {
             states[v].next[c]=u;
             v=states[v].parent;
         }
-        int p=v<0 ? 0 : split(v,c,states[v].next[c]);
+        int p=v<0 ? 0 : (states[states[v].next[c]].length==states[v].length+1
+                         ? states[v].next[c] : split(v,c,states[v].next[c]));
         states[u].parent=p;
         return u;
     }
     void append(std::string_view s,int id,bool reverse) {
-        longest=std::max(longest,s.size());
+        const size_t n=s.size();
+        if(!n) return;
+        longest=std::max(longest,n);
+        const char* p=s.data();
         int v=0;
-        for(size_t j=0;j<s.size();++j) {
-            int c=base2idx(s[reverse?s.size()-1-j:j]);
-            if(c<0) { v=0; continue; }
-            v=add(v,c);
-            // The reference provides a route across an ordinary gap in
-            // coverage. It is not an independent template, and never
-            // licenses an anchor in the absence of two actual molecules.
-            if(id==guide){ ++states[v].supplied; continue; }
-            states[v].observe(id==empty ? int(j) : id);
-            ++states[v].count;
+        if(!reverse) {
+            if(id==guide) {
+                for(size_t j=0;j<n;++j) {
+                    int c=fast_b2i(p[j]);
+                    if(c<0) { v=0; continue; }
+                    v=add(v,c);
+                    ++states[v].supplied;
+                }
+            } else if(id==empty) {
+                for(size_t j=0;j<n;++j) {
+                    int c=fast_b2i(p[j]);
+                    if(c<0) { v=0; continue; }
+                    v=add(v,c);
+                    states[v].observe(int(j));
+                    ++states[v].count;
+                }
+            } else {
+                for(size_t j=0;j<n;++j) {
+                    int c=fast_b2i(p[j]);
+                    if(c<0) { v=0; continue; }
+                    v=add(v,c);
+                    states[v].observe(id);
+                    ++states[v].count;
+                }
+            }
+        } else {
+            if(id==guide) {
+                for(size_t j=0;j<n;++j) {
+                    int c=fast_b2i(p[n-1-j]);
+                    if(c<0) { v=0; continue; }
+                    v=add(v,c);
+                    ++states[v].supplied;
+                }
+            } else if(id==empty) {
+                for(size_t j=0;j<n;++j) {
+                    int c=fast_b2i(p[n-1-j]);
+                    if(c<0) { v=0; continue; }
+                    v=add(v,c);
+                    states[v].observe(int(j));
+                    ++states[v].count;
+                }
+            } else {
+                for(size_t j=0;j<n;++j) {
+                    int c=fast_b2i(p[n-1-j]);
+                    if(c<0) { v=0; continue; }
+                    v=add(v,c);
+                    states[v].observe(id);
+                    ++states[v].count;
+                }
+            }
         }
     }
     void finish() {
-        std::vector<int> counts(longest+1),order(states.size());
-        for(const auto& v:states) ++counts[v.length];
-        std::partial_sum(counts.begin(),counts.end(),counts.begin());
-        for(int i=0;i<int(states.size());++i) order[--counts[states[i].length]]=i;
-        for(size_t i=order.size()-1;i>0;--i) {
-            const auto& u=states[order[i]];
+        auto& sc=scratch();
+        sc.counts.assign(longest+1,0);
+        sc.order.resize(states.size());
+        const int ns=int(states.size());
+        const Node* st=states.data();
+        int* cnt=sc.counts.data();
+        int* ord=sc.order.data();
+        for(int i=0;i<ns;++i) ++cnt[st[i].length];
+        for(size_t i=1;i<=longest;++i) cnt[i]+=cnt[i-1];
+        for(int i=0;i<ns;++i) ord[--cnt[st[i].length]]=i;
+        for(int i=ns-1;i>0;--i) {
+            const auto& u=states[ord[i]];
             auto& v=states[u.parent];
             v.count+=u.count;
             v.supplied+=u.supplied;
@@ -82,7 +153,8 @@ class Contexts {
         // A letter adds at most one fresh state and one clone.
         if(n>size_t((std::numeric_limits<int>::max()-1)/2))
             throw std::length_error("Too many bases for one fragment index");
-        states.reserve(2*n+1);
+        // Empirical state count is ~1.0x bases; reserve 1.25x to avoid both 2x over-allocation and repeated reallocations.
+        states.reserve(std::min<size_t>(2*n+1, n + (n >> 2) + 64));
         states.emplace_back();
     }
     int step(int v,int c,int& len,bool require_repeat) const {
@@ -188,14 +260,45 @@ public:
 inline std::set<std::string> assemble(const std::vector<Read>& reads,
         std::span<const size_t> ids,std::span<const Seed> cuts,
         std::string_view reference,int k,int length) {
-    std::unordered_map<std::string_view,int> positions;
-    for(size_t i=0;i+k<=reference.size();++i) {
-        auto [p,fresh]=positions.try_emplace(reference.substr(i,k),int(i));
-        if(!fresh) p->second=-1;
+    // Flat open-addressed reference k-mer index (reused thread-local buffer, zero node allocs!)
+    struct PosSlot { uint64_t h; int32_t off; int32_t val; };
+    thread_local std::vector<PosSlot> pos_tab;
+    const size_t nkm = reference.size() >= size_t(k) ? reference.size() - size_t(k) + 1 : 0;
+    size_t cap = 16;
+    while (cap < nkm * 2 + 8) cap <<= 1;
+    pos_tab.assign(cap, PosSlot{0, -1, -1});
+    const size_t mask = cap - 1;
+    auto hash_km = [](std::string_view s) -> uint64_t {
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : s) { h ^= c; h *= 1099511628211ULL; }
+        return h ? h : 1ULL;
+    };
+    for (size_t i = 0; i < nkm; ++i) {
+        std::string_view w = reference.substr(i, size_t(k));
+        uint64_t h = hash_km(w);
+        size_t sl = size_t(h) & mask;
+        for (;;) {
+            if (pos_tab[sl].off < 0) {
+                pos_tab[sl] = {h, int32_t(i), int32_t(i)};
+                break;
+            }
+            if (pos_tab[sl].h == h && reference.substr(size_t(pos_tab[sl].off), size_t(k)) == w) {
+                pos_tab[sl].val = -1;
+                break;
+            }
+            sl = (sl + 1) & mask;
+        }
     }
-    auto locate=[&](std::string_view s){
-        auto it=positions.find(s);
-        return it==positions.end() ? -1 : it->second;
+    auto locate = [&](std::string_view s) -> int {
+        if (!nkm) return -1;
+        uint64_t h = hash_km(s);
+        size_t sl = size_t(h) & mask;
+        for (;;) {
+            if (pos_tab[sl].off < 0) return -1;
+            if (pos_tab[sl].h == h && reference.substr(size_t(pos_tab[sl].off), size_t(k)) == s)
+                return pos_tab[sl].val;
+            sl = (sl + 1) & mask;
+        }
     };
     std::map<std::string,std::string> walks;
     {

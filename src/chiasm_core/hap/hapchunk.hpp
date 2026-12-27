@@ -1,37 +1,11 @@
 #pragma once
+#include "haplay.hpp"
 #include "happhase.hpp"
 #include "hapfit.hpp"
+#include "../aligned.hpp"
 #include <bit>
 #include <functional>
 namespace hap {
-
-struct Files {
-    // length of a contig as far as both the reads' file and the reference know it; 0: not in the reference
-    int length(int t) const {
-        return faidx_has_seq(fai, hdr->target_name[t]) ? (int)std::min<int64_t>(hdr->target_len[t], faidx_seq_len(fai, hdr->target_name[t])) : 0;
-    }
-    samFile* fp = nullptr;
-    bam_hdr_t* hdr = nullptr;
-    hts_idx_t* idx = nullptr;
-    faidx_t* fai = nullptr;
-    void open(const std::string& bam, const std::string& ref) {
-        fp = sam_open(bam.c_str(), "r");
-        if (!fp) throw std::runtime_error("cannot open " + bam);
-        hts_set_fai_filename(fp, ref.c_str());
-        hdr = sam_hdr_read(fp);
-        if (!hdr) throw std::runtime_error("cannot read the header of " + bam);
-        idx = sam_index_load(fp, bam.c_str());
-        if (!idx) throw std::runtime_error("no index for " + bam);
-        fai = fai_load(ref.c_str());
-        if (!fai) throw std::runtime_error("no fasta index for " + ref);
-    }
-    ~Files() {
-        if (idx) hts_idx_destroy(idx);
-        if (hdr) bam_hdr_destroy(hdr);
-        if (fp) sam_close(fp);
-        if (fai) fai_destroy(fai);
-    }
-};
 
 // Number of other places of the reference that a read fits as well as the one where it lies, from the tag XA (contig, position, CIGAR and number of
 // differences of every other place), which aligners write if they are few
@@ -131,7 +105,53 @@ inline std::vector<Shared> shared_places(const ChunkData& C, double depth, doubl
     return out;
 }
 
-inline bool load_chunk(Files& F, int tid, int beg, int end, int pad, ChunkData& C) {
+inline void order_molecules(std::vector<Rd>& reads, int count) {
+    auto key = [](const Rd& r) {
+        return std::tuple(r.pos, r.end, r.rev, r.nh, r.mapq, r.places, r.paired,
+                          r.fam, r.qb, r.qe, r.lclip, r.rclip, r.s.size(), r.m.size());
+    };
+    auto less = [&](const Rd& a, const Rd& b) {
+        if (key(a) != key(b)) return key(a) < key(b);
+        for (size_t i = 0; i < a.s.size(); ++i) {
+            const int x = a.s[i] + 5 * a.q[i], y = b.s[i] + 5 * b.q[i];
+            if (x != y) return x < y;
+        }
+        auto block = [](const Blk& x) { return std::tie(x.r, x.q, x.len); };
+        for (size_t i = 0; i < a.m.size(); ++i)
+            if (block(a.m[i]) != block(b.m[i])) return block(a.m[i]) < block(b.m[i]);
+        return false;
+    };
+    std::sort(reads.begin(), reads.end(), less);
+    std::vector<int> rank(reads.size()), next(reads.size()), first(count, -1), label(count, -1);
+    for (size_t i = 1; i < reads.size(); ++i)
+        rank[i] = less(reads[i - 1], reads[i]) ? int(i) : rank[i - 1];
+    for (size_t i = reads.size(); i--;) {
+        auto& head = first[reads[i].frag];
+        next[i] = head;
+        head = int(i);
+    }
+    auto by_molecule = [&](const Rd& a, const Rd& b) {
+        int i = first[a.frag], j = first[b.frag];
+        while (i >= 0 && j >= 0) {
+            if (rank[i] != rank[j]) return rank[i] < rank[j];
+            i = next[i];
+            j = next[j];
+        }
+        return (i < 0) != (j < 0) ? i < 0 : a.frag < b.frag;
+    };
+    int n = 0;
+    for (size_t i = 0, j; i < reads.size(); i = j) {
+        for (j = i + 1; j < reads.size() && rank[i] == rank[j]; ++j) {}
+        if (j > i + 1) std::sort(reads.begin() + i, reads.begin() + j, by_molecule);
+        for (size_t p = i; p < j; ++p) {
+            auto& f = reads[p].frag;
+            if (label[f] < 0) label[f] = n++;
+            f = label[f];
+        }
+    }
+}
+
+inline bool load_chunk(Files& F, int tid, int beg, int end, int pad, ChunkData& C, Frame frame) {
     C.tid = tid;
     C.chrom = F.hdr->target_name[tid];
     const int cl = C.len = F.length(tid);
@@ -148,13 +168,13 @@ inline bool load_chunk(Files& F, int tid, int beg, int end, int pad, ChunkData& 
         return t;
     }();
     std::vector<Blk> m;
-    hts_itr_t* it = sam_itr_queryi(F.idx, tid, C.wb, C.we);
-    if (!it) return false;
-    bam1_t* b = bam_init1();
+    chiasm::ReadRange it(F.idx, tid, C.wb, C.we, frame);
+    std::unique_ptr<bam1_t, decltype(&bam_destroy1)> read(bam_init1(), &bam_destroy1);
+    if (!read) throw std::bad_alloc();
+    auto* b = read.get();
     std::unordered_map<std::string, int> fr;
     int nf = 0;
-    int more;
-    while ((more = sam_itr_next(F.fp, it, b)) >= 0) {
+    while (it.next(F.fp, b) >= 0) {
         int fl = b->core.flag;
         if (fl & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) continue;
         if (b->core.l_qseq <= 0) continue;
@@ -241,16 +261,8 @@ inline bool load_chunk(Files& F, int tid, int beg, int end, int pad, ChunkData& 
         } else r.frag = nf++;
         C.rd.push_back(std::move(r));
     }
-    bam_destroy1(b);
-    hts_itr_destroy(it);
-    if (more < -1) throw std::runtime_error("cannot read the alignments of " + C.chrom + ": the file is damaged or truncated");
     if (C.rd.empty()) return false;
-    std::sort(C.rd.begin(), C.rd.end(), [](const Rd& a, const Rd& b) {
-        if (a.pos != b.pos) return a.pos < b.pos;
-        if (a.end != b.end) return a.end < b.end;
-        if (a.rev != b.rev) return a.rev < b.rev;
-        return a.nh < b.nh;
-    });
+    order_molecules(C.rd, nf);
     const int W = C.we - C.wb;
     C.on.clear();
     C.cov.clear();
@@ -274,10 +286,14 @@ inline bool load_chunk(Files& F, int tid, int beg, int end, int pad, ChunkData& 
     for (auto& w : C.on) {
         const int a = std::max(0, w[0] - 1000), b = std::min(W, w[1] + 1000);
         int l = 0;
-        char* s = faidx_fetch_seq(F.fai, C.chrom.c_str(), C.wb + a, C.wb + b - 1, &l);
-        if (!s) return false;
-        for (int k = 0; k < std::min(l, b - a); ++k) {
-            const uint8_t c = CODE[(uint8_t)s[k]];
+        const int x = frame.start(C.wb + a, C.wb + b);
+        char* s = faidx_fetch_seq(F.fai, C.chrom.c_str(), x, x + (b - a) - 1, &l);
+        if (!s || l != b - a) {
+            std::free(s);
+            throw std::runtime_error("Incomplete reference: " + C.chrom);
+        }
+        for (int k = 0; k < l; ++k) {
+            const uint8_t c = frame.flip ? Frame::comp(CODE[(uint8_t)s[l - 1 - k]]) : CODE[(uint8_t)s[k]];
             C.rb[a + k] = c;
             C.ref[a + k] = "ACGTN"[c];
         }
@@ -342,6 +358,7 @@ inline bool load_chunk(Files& F, int tid, int beg, int end, int pad, ChunkData& 
             if (o < 0 || C.tr[i].e - C.tr[i].s > C.tr[o].e - C.tr[o].s) o = i;
         }
     C.nfrag = nf;
+    C.laid = 0;
     C.index();
     return true;
 }
@@ -366,7 +383,6 @@ struct Item {
     int kind;
     int idx;
     double llr;
-    double k = 0;
 };  // kind 0 SNP 1 indel 2 clip
 
 struct Mers;
@@ -391,7 +407,7 @@ struct Engine {
     Engine(const Model& m, const GPrior& g) : md(m), gp(g), fitter(m) {}
     static double stay(const Model& md, int cls, int c) {
         double x = 0;
-        for (int b = 0; b < NQB; ++b) x += md.slip[cls][c][b][KD];
+        for (int b = 0; b < NQB; ++b) x += md.shown[cls][c][b][c];
         return x / NQB;
     }
 
@@ -498,11 +514,13 @@ struct Engine {
             std::vector<Tract> k;
             for (auto& T : h.tr) {
                 int c = std::min(KC - 1, (T.e - T.s) / T.u);
-                if (1 - std::min(stay(md, slip_class(T.u, h.b[T.s]), c), stay(md, slip_class(T.u, h.b[T.s], true), c)) > 3 * md.go_base * (T.e - T.s))
+                const int code = unit_code(h.b.data(), T);
+                if (1 - std::min(stay(md, slip_class(T.u, code), c), stay(md, slip_class(T.u, code, true), c)) > 3 * md.go_base * (T.e - T.s))
                     k.push_back(T);
             }
             h.tr.swap(k);
         }
+        price(md, h.b, h.tr, h.g);
         h.lp = 0;
         for (auto& e : ev) h.lp += ev_lp(C, e);
         return true;
@@ -558,11 +576,12 @@ struct Engine {
     static constexpr int BEYOND = 200;
     bool here(const ChunkData& C, int pos) const { return wide || (pos >= C.beg - BEYOND && pos < C.end + BEYOND); }
     void emit(const ChunkData& C, int pos, const std::string& r, const std::vector<std::string>& alts, int g0, int g1, double q, double gq, int dp,
-              const Feat& ft, std::vector<int> pl) {
+              const Feat& ft, std::vector<int> pl, int successor = INT32_MAX) {
         if (!here(C, pos)) return;
         Call c;
         c.tid = C.tid;
         c.pos = pos;
+        c.successor = successor;
         c.ref = r;
         c.alt = alts;
         c.g0 = g0;
@@ -676,6 +695,105 @@ struct Engine {
         z.clip = (R.lclip > 5 && !cl) || (R.rclip > 5 && !cr);
         return z;
     }
+    typedef std::array<double, 2> Two;
+    // Chance that a read of either strand shows this change where the sample has the sequence b of n bases: `gone` bases lost at p, or `in` gained before
+    // it, in their leftmost placement; places: at how many places they can be
+    std::array<double, 2> slips(const uint8_t* b, int n, int p, int gone, const std::string& in, int places) const {
+        const int L = gone ? gone : (int)in.size();
+        const double gx = 1 - md.ge, g = md.go_base * gx * std::pow(md.ge, L - 1) * (places + (gone ? L : 0)) * (gone ? 1 : std::exp2(-2.0 * L));
+        std::array<double, 2> r{g, g};
+        if (!md.words.known() || p < 1 || p + gone + 1 >= n) return r;
+        auto run = [&](int q) {
+            std::array<int, 2> x{q, q + 1};
+            while (x[0] > 0 && b[x[0] - 1] == b[q]) --x[0];
+            while (x[1] < n && b[x[1]] == b[q]) ++x[1];
+            return x;
+        };
+        // a unit less or more of the run at q; longer runs follow the law of repeats
+        auto unit = [&](int q, bool more, int z) {
+            const auto [s, e] = run(q);
+            const int m = e - s;
+            if (b[q] > 3) return -1.0;
+            if (m > Words::RUN) {
+                const auto& K = md.shown[slip_class(1, b[q], z)][std::min(m, KC - 1)][NQB / 2];
+                return K[std::min(m, KC - 1) + (more ? 1 : -1)];
+            }
+            const int w = Words::at(b, n, s, e, 1, z);
+            return w < 0 ? -1.0 : (double)md.words.rate[more][w];
+        };
+        for (int z = 0; z < 2; ++z) {
+            double x = -1;
+            if (gone) {
+                const auto [s, e] = run(p);
+                if (p + gone <= e) x = unit(p, false, z) * std::pow(md.ge, gone - 1);
+                else if (gone == 2 && p + 3 < n && b[p] == b[p + 2] && b[p + 1] == b[p + 3]) {
+                    int f = p + 4;
+                    while (f < n && b[f] == b[f - 2]) ++f;
+                    if (const int w = f - p < 6 ? Words::at(b, n, p, f, 2, z) : -1; w >= 0) x = md.words.rate[0][w];
+                }
+                if (x < 0) {
+                    // the bases at either end tell how readily a loss begins and ends there
+                    auto root = [&](int q) {
+                        const auto [s, e] = run(q);
+                        const double y = e - s > Words::RUN ? -1 : unit(q, false, z);
+                        return y < 0 ? md.go_base : std::min(0.5, y / ((e - s) * gx));
+                    };
+                    x = std::sqrt(root(p) * root(p + gone - 1)) * gx * std::pow(md.ge, gone - 1) * places;
+                }
+            } else if (L == 1) {
+                const int c = b2i(in[0]);
+                if (b[p] == c) x = unit(p, true, z);
+                else if (b[p - 1] == c) x = unit(p - 1, true, z);
+            }
+            if (x >= 0) r[z] = x;
+        }
+        return r;
+    }
+    // the same for a change of the reference, and for the way back from it
+    std::array<std::array<double, 2>, 2> machine(const ChunkData& C, const Ev& e) const {
+        const int L = e.rl ? e.rl : (int)e.alt.size(), p = e.pos - C.wb, W = (int)C.rb.size(), places = right_ext(C.ref, C.wb, e) - e.pos - e.rl + 1,
+                  a = std::max(0, p - 12), z = std::min(W, p + e.rl + places + 12);
+        std::array<std::array<double, 2>, 2> r;
+        r[0] = slips(C.rb.data(), W, p, e.rl, e.alt, places);
+        static thread_local std::vector<uint8_t> v;
+        v.assign(C.rb.begin() + a, C.rb.begin() + p);
+        for (char c : e.alt) v.push_back(b2i(c));
+        v.insert(v.end(), C.rb.begin() + p + e.rl, C.rb.begin() + z);
+        r[1] = e.rl ? slips(v.data(), (int)v.size(), p - a, 0, C.ref.substr(p, L), places) : slips(v.data(), (int)v.size(), p - a, L, "", places);
+        return r;
+    }
+    // log-odds of a hidden substitution against the change of length e that k reads of either strand show, as far as these reads tell
+    double hides(const ChunkData& C, const Ev& e, const Hidden& h, const Two& k) const {
+        const int a = std::max(C.wb, std::min({e.pos, h.sub.pos, h.slip.pos}) - 45),
+                  z = std::min(C.wb + (int)C.ref.size(), std::max({right_ext(C.ref, C.wb, e), h.sub.pos, h.slip.pos + h.slip.rl}) + 45);
+        std::string t = C.ref.substr(a - C.wb, z - a);
+        t[h.sub.pos - a] = h.sub.alt[0];
+        Ev d = h.slip;
+        left_norm(t, a, d, a);
+        const int places = right_ext(t, a, d) - d.pos - d.rl + 1;
+        std::vector<uint8_t> v;
+        for (char c : t) v.push_back(b2i(c));
+        const auto p = slips(v.data(), (int)v.size(), d.pos - a, d.rl, d.alt, places);
+        // the repeat as those reads show it
+        v.clear();
+        for (char c : t.substr(0, d.pos - a) + d.alt + t.substr(d.pos - a + d.rl)) v.push_back(b2i(c));
+        const int n = (int)v.size(), at = d.pos - a;
+        double l = ev_lp(C, h.sub) - ev_lp(C, e);
+        for (int r = 0; r < 2; ++r) {
+            double keep = 1;
+            if (at >= 0 && at < n && (d.rl ? d.rl : (int)d.alt.size()) == 1 && v[at] < 4 && v[at] == b2i(d.rl ? t[at] : d.alt[0])) {
+                const int c = v[at];
+                int s = at, f = at + 1;
+                while (s > 0 && v[s - 1] == c) --s;
+                while (f < n && v[f] == c) ++f;
+                const int m = std::min(f - s, KC - 1);
+                if (m > Words::RUN) keep = md.shown[slip_class(1, c, r)][m][NQB / 2][m];
+                else if (const int w = md.words.known() ? Words::at(v.data(), n, s, f, 1, r) : -1; w >= 0) keep = 1 - md.words.rate[0][w] - md.words.rate[1][w];
+            }
+            l += k[r] * std::log(std::clamp(p[r], 1e-12, 1.0) / std::clamp(keep, 0.05, 1.0));
+        }
+        return l;
+    }
     // insertions and deletions in the alignments, each under its leftmost placement, with the reads that show it
     typedef std::map<Ev, std::vector<int>> Changes;
     static void changes_of(const ChunkData& C, int i, Changes& evs) {
@@ -712,16 +830,27 @@ struct Engine {
             if (e.pos < C.beg || e.pos >= C.end || C.tract_of(e) >= 0) continue;
             const int L = e.rl ? e.rl : (int)e.alt.size(), a = e.pos - 4, b = right_ext(C.ref, C.wb, e) + 4;
             // chance that the machine makes this change, or the opposite one
-            const double g = md.go_base * (1 - md.ge) * std::pow(md.ge, L - 1) * (b - a - 7), c = std::exp2(-2.0 * L),
-                         pm = std::clamp(e.rl ? g : g * c, 1e-12, 0.45), pb = std::clamp(e.rl ? g * c : g, 1e-12, 0.45);
+            std::array<double, 2> pm, pb;
+            if (md.words.known()) {
+                const auto x = machine(C, e);
+                for (int z = 0; z < 2; ++z) {
+                    pm[z] = std::clamp(x[0][z], 1e-12, 0.8);
+                    pb[z] = std::clamp(x[1][z], 1e-12, 0.8);
+                }
+            } else {
+                const double g = md.go_base * (1 - md.ge) * std::pow(md.ge, L - 1) * (b - a - 7), c = std::exp2(-2.0 * L);
+                pm.fill(std::clamp(e.rl ? g : g * c, 1e-12, 0.45));
+                pb.fill(std::clamp(e.rl ? g * c : g, 1e-12, 0.45));
+            }
             SiteL s{};
             std::vector<ObsR> o;
             // d: what a read says about the change. Those that show it come first: every other read counts against it, and most changes can be
             // dropped after a few
             auto says = [&](const Rd& r, bool alt) {
                 const double w = std::min<double>(r.w, 1 - md.eps_map);
-                return alt ? std::log((w * (1 - pb) + (1 - w) * 0.3) / (w * pm + (1 - w) * 0.3))
-                           : std::log((w * pb + (1 - w) * 0.9) / (w * (1 - pm) + (1 - w) * 0.9));
+                const double m = pm[r.rev], k = pb[r.rev];
+                return alt ? std::log((w * (1 - k) + (1 - w) * 0.3) / (w * m + (1 - w) * 0.3))
+                           : std::log((w * k + (1 - w) * 0.9) / (w * (1 - m) + (1 - w) * 0.9));
             };
             double het = 0, hom = 0;
             for (int i : kv.second) {
@@ -800,9 +929,9 @@ struct Engine {
                                       : (c == 4 ? x.sa + drawn(x.ka, x.n, x.fam, md.apart, 1, md.b_stray) : x.hot.lr(md.b_ghot)) + x.err));
         return std::exp(het - all);
     }
-    // returns 1 variant, 0 no variant, -1 errors of one strand
+    // returns 1 variant, 0 no variant, -1 errors of one strand. late: how much likelier the bases are if the change arose after the zygote
     int snp_site(const ChunkData& C, const std::vector<int>& cover, int p, int ploidy, bool do_emit = true, int* altb = nullptr,
-                 int* hetb = nullptr) {
+                 int* hetb = nullptr, double* late = nullptr) {
         int rb = C.rb[p - C.wb];
         if (rb > 3) return 0;
         std::vector<std::pair<int, ObsR>> ob;
@@ -869,6 +998,7 @@ struct Engine {
         if (n < 1) return 0;
         const auto nb = around(p, p + 1);
         const double q1 = phd ? urn(ph.share(p, p + 1, blk, md.turn), 1, 0) : 0, q2 = phd ? std::log(2 - std::exp(q1)) : 0;
+        const double lost = phd ? md.misphased(turns(C, who, p, p + 1)) : 1;
         double ls[4];
         for (int b = 0; b < 4; ++b) ls[b] = b == rb ? 0 : snp_lp(C, p, b);
         const double lrh = std::log(md.r_hom), l0 = std::log1p(-md.phi_hom), l1 = std::log(md.phi_hom);
@@ -879,7 +1009,7 @@ struct Engine {
             cn[ob[i].first] += ob[i].second.w;
             nw += ob[i].second.w;
         }
-        double hs_[4] = {NEG, NEG, NEG, NEG};
+        double hs_[4] = {NEG, NEG, NEG, NEG}, odd[4] = {NEG, NEG, NEG, NEG}, few = NEG;
         // likelihood of the bases of all reads, given the two copies
         const auto fams = families(n, [&](int i) { return ob[i].second.fam; });
         auto pair = [&](int a, int b) {
@@ -900,15 +1030,37 @@ struct Engine {
                 t2 += paid(fams, like, [&](int i) { return 1 - pr_[i]; }, md.apart);
             }
             const bool x = b == rb, y = a == rb;
-            return phase_mix(lse(t + (x ? q1 : y ? q2 : 0), t2 + (x ? q2 : y ? q1 : 0)) - std::log(2.0), s);
+            const double all = phase_mix(lse(t + (x ? q1 : y ? q2 : 0), t2 + (x ? q2 : y ? q1 : 0)) - std::log(2.0), s, lost);
+            const int c = x ? a : b;
+            if ((!x && !y) || !fams.empty() || cn[c] <= 0) return all;
+            // A change that arose after the zygote stands on one copy, but only in a share of the molecules (Jeffreys' law). The genotype is that of
+            // most cells: if fewer than half of them have the change, it is that of the reference
+            double most = NEG;
+            few = NEG;
+            for (const double f : jeffreys())
+                for (int z = 0; z < 2; ++z) {
+                    double v = 0, m = 1;
+                    for (int i = 0; i < n; ++i) {
+                        m *= P[i][rb] + (z ? pr_[i] : 1 - pr_[i]) * f * (P[i][c] - P[i][rb]);
+                        if (i % 32 == 31 || i + 1 == n) v += std::log(m), m = 1;
+                    }
+                    (f > 0.5 ? most : few) = lse(f > 0.5 ? most : few, v);
+                }
+            const double u = std::log(2.0 * NJF);
+            odd[c] = lse(most, few) - u - all;
+            few += std::log(md.late) - u;
+            return lse(all + std::log1p(-md.late), most + std::log(md.late) - u);
         };
+        double part = NEG;  // some cells have a change, but not most
         for (int a = 0; a < 4; ++a)
             for (int b = a; b < 4; ++b) {
                 if (ploidy == 1 && a != b) {
                     lp[a][b] = NEG;
                     continue;
                 }
+                few = NEG;
                 double s = pair(a, b);
+                if (few > NEG) part = lse(part, few + ls[a == rb ? b : a] + nb[0]);
                 if (a == b && a != rb) {
                     double k = 0, t = 0;
                     for (int i = 0; i < n; ++i)
@@ -933,6 +1085,7 @@ struct Engine {
                     b2 = b;
                 }
             }
+        if (late) *late = b1 != b2 && (b1 == rb || b2 == rb) ? odd[b1 == rb ? b2 : b1] : NEG;
         // the strongest non-reference base, for the artefact competitors
         int c1 = b1, c2 = b2;
         if (c1 == rb && c2 == rb) {
@@ -962,6 +1115,7 @@ struct Engine {
         }
         std::vector<float> cell;
         std::array<float, NSTR> row;
+        row.fill(std::numeric_limits<float>::lowest());
         auto cf = confined(o, (int)md.span, md.b_stray, md.b_hot, md.apart, md.lend, md.side, sites ? &cell : nullptr, &row);
         double art = l00 + md.art(cf), sp = l00 + lse(cf[0] + std::log(md.pi_art[0] / 3), cf[5] + std::log(md.pi_art[5] / 3));
         if (sites) {
@@ -981,16 +1135,16 @@ struct Engine {
         }
         if (b1 == rb && b2 == rb) {
             if (altb) *altb = c1;
-            return (sp > l00 && sp > art - 0.7) ? -1 : 0;
+            return (sp > std::max(l00, part) && sp > art - 0.7) ? -1 : 0;
         }
         double pnr = NEG;
         for (int a = 0; a < 4; ++a)
             for (int b = a; b < 4; ++b)
                 if (!(a == rb && b == rb)) pnr = lse(pnr, lp[a][b]);
-        double pr0 = lse(lp[rb][rb], art), all = lse(pr0, pnr), post_v = std::exp(pnr - all), post_g = std::exp(best - all);
+        double pr0 = lse(lse(lp[rb][rb], art), part), all = lse(pr0, pnr), post_v = std::exp(pnr - all), post_g = std::exp(best - all);
         if (post_v < 0.5) {
             if (altb) *altb = b1 == rb ? b2 : b1;
-            return (art > pnr && sp > art - 0.7) ? -1 : 0;
+            return (art > std::max(pnr, part) && sp > art - 0.7) ? -1 : 0;
         }
         if (hetb && (b1 == rb) != (b2 == rb)) *hetb = b1 == rb ? b2 : b1;
         if (!do_emit) return 1;
@@ -1064,8 +1218,13 @@ struct Engine {
         f.ld = std::log2(std::max(0.5, (double)cova[std::clamp(p - C.wb, 0, (int)cova.size() - 1)]) / md.depth);
         return f;
     }
-    // the phase of a neighbourhood is wrong now and then; the unphased likelihood then still holds
-    static double phase_mix(double phased, double unphased) { return lse(phased + std::log(0.9), unphased + std::log(0.1)); }
+    // The phase of a neighbourhood is wrong now and then (lost: chance of that here); the unphased likelihood then still holds
+    static double phase_mix(double phased, double unphased, double lost) { return lse(phased + std::log1p(-lost), unphased + std::log(lost)); }
+    double turns(const ChunkData& C, const std::vector<int>& cover, int a, int b) const {
+        std::vector<int> f;
+        for (int i : cover) f.push_back(C.rd[i].frag);
+        return ph.lost(std::move(f), ph.block_at(a, b), a, b);
+    }
 
     struct Reg {
         size_t i, j;
@@ -1175,6 +1334,36 @@ struct Engine {
             std::sort(k.begin(), k.end());
             cand[k] += sup;
         };
+        // and with every change of length that a slip makes of a substitution, the substitution
+        std::map<Ev, std::vector<Ev>> behind;
+        std::map<Ev, Two> shows;  // reads of either strand that show a change of length
+        auto propose = [&](const std::vector<Ev>& v, double sup) {
+            add(v, sup);
+            std::vector<Ev> all = v;
+            int n = 0;
+            for (size_t i = 0; i < v.size(); ++i) {
+                if (v[i].rl && !v[i].alt.empty()) continue;
+                auto x = behind.try_emplace(v[i]);
+                if (x.second) {
+                    Ev e = v[i];
+                    left_norm(C.ref, C.wb, e, C.wb + 1);
+                    const auto k = shows.find(e);
+                    if (k != shows.end())
+                        for (auto& h : hidden(C.ref, C.wb, e))
+                            if (hides(C, e, h, k->second) > -6) x.first->second.push_back(h.sub);
+                }
+                for (auto& e : x.first->second) {
+                    auto w = v;
+                    w[i] = e;
+                    add(w, sup);
+                }
+                if (!x.first->second.empty()) {
+                    all[i] = x.first->second[0];
+                    ++n;
+                }
+            }
+            if (n > 1) add(all, sup);
+        };
         std::vector<Hap> H;
         const int P = 25;
         std::vector<Slice> S, twin;
@@ -1228,17 +1417,6 @@ struct Engine {
                 }
                 if (cur.size() > 20) fr.push_back(cur);
             }
-            for (int k = 21; k <= 91; k += 10) {
-                std::vector<std::string> hs;
-                if (!assemble(rs, fr, k, minw, 48, hs)) continue;
-                double sc = 5;
-                for (auto& h : hs) {
-                    auto cv = canon(C, As, Ae, h);
-                    add(cv, sc);
-                    sc *= 0.95;
-                }
-                break;
-            }
             // differences of the reads. A length change is counted under its leftmost placement; the read's own sequence is built from its alignment as
             // it stands, for a change may only be moved along the reference, not across another difference of the read
             struct Own {
@@ -1278,15 +1456,34 @@ struct Engine {
                         if (dl > 0) put({b.r + b.len, dl, ""});
                     }
                 }
-                for (auto& e : v) sup[e.key]++;
+                for (auto& e : v) {
+                    sup[e.key]++;
+                    if (!(e.key.rl && !e.key.alt.empty())) shows.try_emplace(e.key, Two{0, 0}).first->second[r.rev] += 1;
+                }
                 own.push_back(std::move(v));
             }
+            for (int k = 21; k <= 91; k += 10) {
+                std::vector<std::string> hs;
+                if (!assemble(rs, fr, k, minw, 48, hs)) continue;
+                double sc = 5;
+                for (auto& h : hs) {
+                    propose(canon(C, As, Ae, h), sc);
+                    sc *= 0.95;
+                }
+                break;
+            }
+            std::map<Ev, bool> judged;
+            auto fits = [&](const Ev& e) {
+                auto x = judged.try_emplace(e, false);
+                if (x.second) x.first->second = plausible(C, e);
+                return x.first->second;
+            };
             std::map<std::string, std::vector<Ev>> form;
             for (auto& v : own) {
                 std::vector<Ev> at, key;
                 bool len = false;
                 for (auto& e : v)
-                    if (sup[e.key] >= minw) {
+                    if (sup[e.key] >= minw && fits(e.key)) {
                         at.push_back(e.at);
                         key.push_back(e.key);
                         len |= !(e.at.rl && !e.at.alt.empty());
@@ -1294,7 +1491,7 @@ struct Engine {
                 if (key.empty()) continue;
                 std::sort(key.begin(), key.end());
                 if (key.size() == 1 || !len) {
-                    add(key, 1);
+                    propose(key, 1);
                     continue;
                 }
                 std::string q;
@@ -1313,10 +1510,10 @@ struct Engine {
                 q.append(C.ref, p - C.wb, Ae - p);
                 auto it = form.find(q);
                 if (it == form.end()) it = form.emplace(q, canon(C, As, Ae, q)).first;
-                add(it->second, 1);
+                propose(it->second, 1);
             }
             for (auto& kv : sup)
-                if (kv.second >= minw) add({kv.first}, 0.5);
+                if (kv.second >= minw && fits(kv.first)) propose({kv.first}, 0.5);
             for (auto& e : active) add({e}, 0.5);
         }
         // ---- build haplotypes
@@ -1550,6 +1747,12 @@ struct Engine {
                 pr_[r] = ph.p(C.rd[S[r].ri].frag, blk, ca - 2, cb + 2);
                 if (std::fabs(pr_[r] - 0.5) > 1e-6) phd = true;
             }
+            double loose = 1;  // chance that the phase does not hold here
+            if (phd) {
+                std::vector<int> f;
+                for (auto& x : S) f.push_back(C.rd[x.ri].frag);
+                loose = md.misphased(ph.lost(std::move(f), blk, ca - 2, cb + 2));
+            }
             // top: log-likelihood of every read on the haplotype that fits it best
             std::vector<double> top(nr);
             Lm.assign(nr * nh, 0.0);
@@ -1641,7 +1844,7 @@ struct Engine {
                             t1 += paid(fams, like, [&](int r) { return pr_[r]; }, md.apart);
                             t2 += paid(fams, like, [&](int r) { return 1 - pr_[r]; }, md.apart);
                         }
-                        l = phase_mix(lse(t1 + urn(old, p.na, p.nz), t2 + urn(old, p.nz, p.na)) - std::log(2.0), l);
+                        l = phase_mix(lse(t1 + urn(old, p.na, p.nz), t2 + urn(old, p.nz, p.na)) - std::log(2.0), l, loose);
                     }
                 }
                 // a few reads of another origin, showing the reference, may sit on two non-reference copies
@@ -1820,8 +2023,8 @@ struct Engine {
             for (auto& x : S) n += over(x, a, b);
             return n;
         };
-        // The reads of either allele, by their fit to the haplotypes. What is written counts those over the change; the test for foreign copies takes
-        // in those that tell by another change of the window
+        // The reads of either allele, by their fit to the two haplotypes of the answer and to the reference. What is written counts those over the
+        // change; the test for foreign copies takes in those that tell by another change of the window
         auto reads = [&](const Ev& e, const Ev* f, int h) {
             const int i = id(e), j = f ? id(*f) : -1, end = std::max(reach(e), f ? reach(*f) : 0), mid = (e.pos + reach(e)) / 2;
             std::vector<int> v[3], u[3];
@@ -1829,11 +2032,10 @@ struct Engine {
             for (auto& z : H[h].ev) self += z.snp();
             for (int r = 0; r < nr; ++r) {
                 double m[3] = {0, 0, 0};
-                for (int x = 0; x < nh; ++x)
-                    if (alive[x]) {
-                        double& y = m[allele(x, i, j)];
-                        y = std::max(y, Y[r * nh + x]);
-                    }
+                for (int x : {0, best.a, best.b}) {
+                    double& y = m[allele(x, i, j)];
+                    y = std::max(y, Y[r * nh + x]);
+                }
                 for (int k = 0; k < 3; ++k)
                     if (m[k] > 3 * std::max(m[(k + 1) % 3], m[(k + 2) % 3])) {
                         v[k].push_back(S[r].ri);
@@ -1864,6 +2066,17 @@ struct Engine {
             outs.push_back({e, gt, has(best.a, e), has(best.b, e), std::min(990.0, -10 / LN10 * (nul - all)),
                             std::min(99.0, -10 / LN10 * std::log(std::max(1e-10, 1 - pg))), ar});
         }
+        auto successor = [&](const Out& o) {
+            int stop = INT32_MAX;
+            auto visit = [&](int h) {
+                const auto& edits = H[h].ev;
+                auto at = std::find(edits.begin(), edits.end(), o.e);
+                if (at != edits.end() && ++at != edits.end()) stop = std::min(stop, at->pos);
+            };
+            if (o.ha) visit(best.a);
+            if (o.hb) visit(best.b);
+            return stop;
+        };
         // ---- VCF representation: length changes include the base before them, or the one behind them at the start of a contig; same-anchor alleles
         // merged
         struct V {
@@ -1907,13 +2120,14 @@ struct Engine {
                 }
                 const Ev &e = vs[i].o->e, &f = vs[i + 1].o->e;
                 emit(C, p0, R, {x, y}, 1, 2, std::max(vs[i].o->q, vs[i + 1].o->q), std::min(vs[i].o->gq, vs[i + 1].o->gq),
-                     depth(e.pos, std::max(reach(e), reach(f))), reads(e, &f, best.a), likes(e, &f, NEG));
+                     depth(e.pos, std::max(reach(e), reach(f))), reads(e, &f, best.a), likes(e, &f, NEG),
+                     std::min(successor(*vs[i].o), successor(*vs[i + 1].o)));
                 ++i;
                 continue;
             }
             const Out& o = *vs[i].o;
             emit(C, vs[i].pos, vs[i].r, {vs[i].a}, o.gt == 2 || ploidy == 1 ? 1 : 0, 1, o.q, o.gq, depth(o.e.pos, reach(o.e)),
-                 reads(o.e, nullptr, o.ha ? best.a : best.b), likes(o.e, nullptr, o.ar));
+                 reads(o.e, nullptr, o.ha ? best.a : best.b), likes(o.e, nullptr, o.ar), successor(o));
         }
     }
 
@@ -1970,7 +2184,8 @@ struct Engine {
         if (!here(C, a - left)) return;
         const int lo = std::max(C.wb, a - 5), hi = std::min(C.we, b + 5), blk = ph.block_at(a, b);
         std::vector<TO> o;
-        for (int i : C.covering(a - 5, b + 5)) {
+        const auto cv = C.covering(a - 5, b + 5);
+        for (int i : cv) {
             const Rd& r = C.rd[i];
             if (r.w <= 0 || r.from() > lo || r.to() < hi) continue;
             int x = 0;
@@ -1988,7 +2203,7 @@ struct Engine {
             o.push_back(t);
         }
         if (o.empty()) return;
-        const TR r = score_long(gp, o, (b - a) / u, ploidy, branches(a, b));
+        const TR r = score_long(gp, o, (b - a) / u, ploidy, branches(a, b), md.misphased(turns(C, cv, a - 2, b + 2)));
         if ((!r.s1 && !r.s2) || r.pv < 0.5) return;
         const auto c = changes(r);
         std::vector<int> v[3];
@@ -1999,10 +2214,22 @@ struct Engine {
         write_repeat(C, s, b - C.wb, u, r, v, (int)o.size(), ploidy);
     }
 
+    // what the reads say about the length of a repeat
+    TLoc locus(const ChunkData& C, const Tract& T, const std::vector<int>& cover) const {
+        const int a = T.s + C.wb, b = T.e + C.wb;
+        TLoc L;
+        L.u = T.u;
+        L.base = unit_code(C.rb.data(), T);
+        L.cp = std::min((T.e - T.s) / T.u, KC - 1);
+        L.cx = C.flanks(T);
+        L.br = branches(a, b);
+        L.turns = turns(C, cover, a - 2, b + 2);
+        tract_obs(C, md, &ph, T, cover, L.o);
+        return L;
+    }
     // pure repeat-length evidence is genotyped in closed form; anything mixed stays with the haplotype engine
     void tract_stage(const ChunkData& C, std::vector<Item>& it, const std::vector<Ev>& el, int ploidy) {
         std::vector<char> used(it.size(), 0);
-        std::vector<TO> o;
         std::map<int, std::vector<int>> byT;
         for (size_t i = 0; i < it.size(); ++i)
             if (it[i].kind == 1) {
@@ -2030,18 +2257,11 @@ struct Engine {
             solved.insert(kv.first);
             const bool left = T.s > 0;
             if (!here(C, gs - left)) continue;
-            tract_obs(C, md, &ph, T, cv, o);
+            const TLoc Q = locus(C, T, cv);
+            const auto& o = Q.o;
             if (o.empty()) continue;
-            int cp = (T.e - T.s) / T.u;
-            TLoc Q;
-            Q.u = T.u;
-            Q.base = C.rb[T.s];
-            Q.cp = std::min(cp, KC - 1);
-            Q.cx = C.flanks(T);
-            Q.br = branches(gs, ge);
-            Q.o.swap(o);
-            TR r = score_loc(md, gp, Q, ploidy);
-            Q.o.swap(o);
+            const int cp = (T.e - T.s) / T.u;
+            const TR r = score_loc(md, gp, Q, ploidy);
             const double cm[2] = {md.context(T.u, C.rb[T.s], Q.cp, Q.cx.data(), false), md.context(T.u, C.rb[T.s], Q.cp, Q.cx.data(), true)};
             if ((!r.s1 && !r.s2) || r.pv < 0.5) continue;
             const auto a = changes(r);
@@ -2051,7 +2271,7 @@ struct Engine {
                     double l[3];
                     for (int k = 0; k < 3; ++k) {
                         const int s = k ? a[k - 1] : 0;
-                        l[k] = kern(md, x.cls, cp + s, x.qb, x.d - s, false, cm[x.st]);
+                        l[k] = kern(md, x.cls, cp + s, x.qb, x.d - s, false, std::exp(-cm[x.st]));
                     }
                     v[a[1] && l[2] > std::max(l[0], l[1]) ? 2 : l[1] > l[0]].push_back(x.ri);
                 }
@@ -2252,18 +2472,14 @@ struct Engine {
             int cp = (T.e - T.s) / T.u;
             if (cp >= KC) continue;
             if (C.rb[T.s] > 3) continue;
-            TLoc L;
-            L.u = T.u;
-            L.base = C.rb[T.s];
-            L.cp = cp;
-            L.cx = C.flanks(T);
+            TLoc L = locus(C, T, C.covering(gs - 5, ge + 5));
+            if (L.o.size() < 4 || L.o.size() >= 400) continue;
             L.pos = (gs + ge) / 2;
             for (int t = 0; t < NTURN; ++t) {
                 const auto z = ph.share(gs, ge, ph.block_at(gs, ge), TURN[t]);
                 L.qg[t] = (float)(z[0] / (z[0] + z[1]));
             }
-            tract_obs(C, md, &ph, T, C.covering(gs - 5, ge + 5), L.o);
-            if (L.o.size() >= 4 && L.o.size() < 400) out.push_back(std::move(L));
+            out.push_back(std::move(L));
         }
     }
     // a substitution that is heterozygous without any help from phase and balanced enough to separate the two copies
@@ -2488,6 +2704,20 @@ struct Engine {
         calls.swap(k);
     }
     std::set<int> solved;  // tracts of this chunk that the closed-form genotyper has taken
+    std::set<Ev> likely;   // insertions and deletions that the reads of this chunk show more often than the machine alone would make them
+    // log Bayes factor of "any share of the reads shows it" against "the machine makes it with chance p in a read": k of n reads show it
+    static double any_share(double k, double n, double p) { return lbeta(k + 1, n - k + 1) - k * std::log(p) - (n - k) * std::log1p(-p); }
+    // Can this change of single reads be more than an error? Only such changes make up haplotypes
+    bool plausible(const ChunkData& C, const Ev& e) const {
+        if (e.snp()) {
+            const Pile& P = pl[e.pos - C.wb];
+            const int c = b2i(e.alt[0]);
+            if (c > 3 || !P.c[c]) return false;
+            const double k = P.c[c], n = P.n;
+            return std::max({(double)P.A[c] + P.R, (double)P.H[c] + P.HR, lbeta(k + 1, n - k + 1) + P.H[c]}) + std::log(md.pi_snp / 3) > -6;
+        }
+        return (e.rl && !e.alt.empty()) || likely.count(e);
+    }
     void run(ChunkData& C, int ploidy) {
         const int W = C.we - C.wb;
         std::vector<Item> it;
@@ -2498,13 +2728,15 @@ struct Engine {
         // where reads begin and end
         Changes evs;
         std::map<int, int> clipL, clipR;
-        std::vector<int> from, to;
+        std::vector<int> from, to, from2[2], to2[2];
         auto upto = [](const std::vector<int>& v, int x) { return (int)(std::upper_bound(v.begin(), v.end(), x) - v.begin()); };
         for (int i = 0; i < (int)C.rd.size(); ++i) {
             const Rd& r = C.rd[i];
             if (r.w <= 0) continue;
             from.push_back(std::max(0, r.pos - C.wb));
             to.push_back(std::clamp(r.end - C.wb, 0, W));
+            from2[r.rev].push_back(from.back());
+            to2[r.rev].push_back(to.back());
             changes_of(C, i, evs);
             auto good = [&](int a, int b) {
                 double s = 0;
@@ -2516,8 +2748,7 @@ struct Engine {
                 if (r.rclip >= 10 && good(r.qe - r.rclip, r.qe)) clipR[r.end]++;
             }
         }
-        std::sort(from.begin(), from.end());
-        std::sort(to.begin(), to.end());
+        for (auto* v : {&from, &to, &from2[0], &from2[1], &to2[0], &to2[1]}) std::sort(v->begin(), v->end());
         auto spanning = [&](int a, int b) {
             int x = std::clamp(a - 4 - C.wb, 0, W), y = std::clamp(b + 3 - C.wb, 0, W);
             return std::max(0, upto(from, x) - upto(to, y));
@@ -2528,7 +2759,7 @@ struct Engine {
             std::vector<std::pair<Ev, std::vector<int>>> L(evs.begin(), evs.end());
             std::vector<int> re(L.size()), tof(L.size(), -1);
             auto test = [&](double k, int n, double e) {
-                e = std::clamp(e, 1e-6, 0.45);
+                e = std::clamp(e, 1e-6, 0.97);
                 n = std::max(n, (int)std::ceil(k));
                 double het = ploidy == 1 ? NEG : k * std::log(0.5 / e + 0.5) + (n - k) * std::log(0.5 + 0.5 * e),
                        hom = k * std::log(0.97 / e) + (n - k) * std::log(0.03 / (1 - e));
@@ -2539,11 +2770,11 @@ struct Engine {
                 for (int y : v) k += C.rd[y].w;
                 return k;
             };
-            auto push = [&](size_t x, int a, int b, double llr) {
-                it.push_back(
-                    {std::min(a, L[x].first.pos), std::max({b, re[x], L[x].first.pos + L[x].first.rl}), 1, (int)elist.size(), llr, wt(L[x].second)});
-                elist.push_back(L[x].first);
+            auto push = [&](const Ev& e, int a, int b, double llr) {
+                it.push_back({std::min(a, e.pos), std::max({b, right_ext(C.ref, C.wb, e), e.pos + e.rl}), 1, (int)elist.size(), llr});
+                elist.push_back(e);
             };
+            likely.clear();
             std::map<int, std::vector<size_t>> byT;
             std::vector<size_t> big;
             for (size_t i = 0; i < L.size(); ++i) {
@@ -2554,24 +2785,56 @@ struct Engine {
                     tof[i] = t;
                     byT[t].push_back(i);
                 }
-                if (len >= 5) big.push_back(i);
+                if (len >= 5 && (t < 0 || len > TG * C.tr[t].u)) big.push_back(i);
             }
             for (auto& kv : byT) {
                 const Tract& T = C.tr[kv.first];
-                int a = T.s + C.wb, b = T.e + C.wb, c = std::min(KC - 1, (T.e - T.s) / T.u), sc = slip_class(T.u, C.rb[T.s]);
+                int a = T.s + C.wb, b = T.e + C.wb, c = std::min(KC - 1, (T.e - T.s) / T.u), sc = slip_class(T.u, unit_code(C.rb.data(), T));
                 double k = 0;
                 for (size_t x : kv.second) k += wt(L[x].second);
-                double llr = test(k, spanning(a, b), 1 - 0.5 * (stay(md, sc, c) + stay(md, slip_class(T.u, C.rb[T.s], true), c)));
-                if (llr + std::log(md.pi_rep[sc][c]) > -6 && llr > -3)
-                    for (size_t x : kv.second) push(x, a, b, llr);
+                double llr = test(k, spanning(a, b), 1 - 0.5 * (stay(md, sc, c) + stay(md, slip_class(T.u, unit_code(C.rb.data(), T), true), c)));
+                if (llr + std::log(md.pi_rep[sc][c]) > -6 && llr > -3) {
+                    // Whether a repeat has changed is for its own law to say, which knows about its site and how alike its reads are; a window judges
+                    // what stands around it. It is changed if that is more likely than not, and every length that this law leaves possible is tried,
+                    // also one that no alignment has written: where two repeats meet, an aligner may give the gain of one to the other
+                    const TLoc Q = locus(C, T, C.covering(a - 1, b + 1));
+                    if (Q.o.empty()) continue;
+                    const TR R = score_loc(md, gp, Q, ploidy);
+                    if (R.pv < 0.5) continue;
+                    const auto each = R.each();
+                    for (int d = -TG; d <= TG; ++d) {
+                        if (!d || each[d + TG] < sigm(-6)) continue;
+                        Ev e{a, d < 0 ? -d * T.u : 0, ""};
+                        for (int x = 0; x < d * T.u; ++x) e.alt.push_back(i2b(C.rb[T.s + x % T.u]));
+                        left_norm(C.ref, C.wb, e, C.wb + 1);
+                        push(e, a, b, llr);
+                        likely.insert(e);
+                    }
+                }
             }
             for (size_t i = 0; i < L.size(); ++i)
                 if (tof[i] < 0) {
                     const Ev& e = L[i].first;
                     int len = e.rl ? e.rl : (int)e.alt.size();
-                    double r = md.go_base * std::pow(md.ge, len - 1) * (re[i] - e.pos + 1);
-                    double llr = test(wt(L[i].second), spanning(e.pos, re[i]), r);
-                    if (llr + std::log(md.pi_indel) > -6) push(i, e.pos, re[i], llr);
+                    double llr;
+                    if (md.words.known()) {
+                        // by strand, against what the machine makes of this very place
+                        const auto p = machine(C, e)[0];
+                        double het = 0, hom = 0, any = 0;
+                        Two k{0, 0}, m{0, 0};
+                        for (int y : L[i].second) k[C.rd[y].rev] += C.rd[y].w;
+                        const int x = std::clamp(e.pos - 4 - C.wb, 0, W), y = std::clamp(re[i] + 3 - C.wb, 0, W);
+                        for (int z = 0; z < 2; ++z) {
+                            const double r = std::clamp(p[z], 1e-6, 0.8), n = std::max(k[z], (double)(upto(from2[z], x) - upto(to2[z], y)));
+                            het += k[z] * std::log(0.5 / r + 0.5) + (n - k[z]) * std::log(0.5 + 0.5 * r);
+                            hom += k[z] * std::log(std::max(1.0, 0.97 / r)) + (n - k[z]) * std::log(0.03 / (1 - r));
+                            m[z] = n;
+                            if (n > 0) any += any_share(k[z], n, r);
+                        }
+                        llr = ploidy == 1 ? hom : std::max(het, hom);
+                        if (std::max(llr, any) + std::log(md.pi_indel) > -6) likely.insert(e);
+                    } else llr = test(wt(L[i].second), spanning(e.pos, re[i]), md.go_base * std::pow(md.ge, len - 1) * (re[i] - e.pos + 1));
+                    if (llr + std::log(md.pi_indel) > -6) push(e, e.pos, re[i], llr);
                 }
             for (size_t i = 0; i < big.size();) {
                 size_t j = i;
@@ -2583,9 +2846,25 @@ struct Engine {
                     ++j;
                 }
                 double r = md.go_base * std::pow(md.ge, 4.0) * (b - a + 10);
+                // a repeat that has changed by more than its own law covers: how often does the machine itself show that?
+                for (size_t x = i; x < j; ++x)
+                    if (const int t = tof[big[x]]; t >= 0) {
+                        const Tract& T = C.tr[t];
+                        const int c = std::min(KC - 1, (T.e - T.s) / T.u);
+                        for (bool z : {false, true}) {
+                            const auto& p = md.shown[slip_class(T.u, unit_code(C.rb.data(), T), z)][c][NQB / 2];
+                            double s = 0;
+                            for (int n = 0; n < KC + KD; ++n)
+                                if (std::abs(n - c) > TG && (n < c) == (L[big[x]].first.rl > 0)) s += p[n];
+                            r = std::max(r, s);
+                        }
+                    }
                 double llr = test(k, spanning(a, b), r);
                 if (llr + std::log(md.pi_indel) > -6)
-                    for (size_t x = i; x < j; ++x) push(big[x], a, b, llr);
+                    for (size_t x = i; x < j; ++x) {
+                        push(L[big[x]].first, a, b, llr);
+                        likely.insert(L[big[x]].first);
+                    }
                 i = j;
             }
         }
@@ -2608,6 +2887,24 @@ struct Engine {
                     auto cv = covering(x.a, x.a + 1);
                     int ab = -1;
                     if (snp_site(C, cv, x.a, ploidy, false, &ab) < 0 && ab >= 0) {
+                        // One change can often be written in two ways, as a gap before a new base or behind it, say, and the reads of either strand may
+                        // prefer different ones. So a base that most of its reads show beside the same change of length is not judged by itself
+                        std::vector<int> with;
+                        for (int y : cv) {
+                            int rp;
+                            const int q = q_ge(C.rd[y], x.a, rp);
+                            if (q >= 0 && rp == x.a && C.rd[y].s[q] == ab) with.push_back(y);
+                        }
+                        const bool beside = std::any_of(it.begin(), it.end(), [&](const Item& g) {
+                            if (g.kind != 1 || g.a > x.a + 10 || g.b < x.a - 10) return false;
+                            const auto v = evs.find(elist[g.idx]);
+                            auto has = [&](int y) { return v != evs.end() && std::binary_search(v->second.begin(), v->second.end(), y); };
+                            return 2 * std::count_if(with.begin(), with.end(), has) > (long)with.size();
+                        });
+                        if (beside) {
+                            keep.push_back(x);
+                            continue;
+                        }
                         for (int y : cv) {
                             Rd& r = C.rd[y];
                             int rp;
