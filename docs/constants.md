@@ -63,3 +63,26 @@ Every new numeric literal introduced in `v2.3.0`'s repeat bias-map, one-sided ga
 | Phred alphabet / homopolymer width | `hapcore.hpp`, `hapengine.hpp` | `94` (`0..93`), `m <= 4` | Standard SAM/FASTQ Phred range and max non-repeat homopolymer placement (`tract_min_len(1) == 4`) | Structural format / mathematical bound | Derived (`DERIVED`) |
 
 Zero new high-sensitivity constants were introduced in `v2.3.0`.
+
+---
+
+## v2.4.0 Added Constants & 0.5x / 2.0x Sensitivity Audit
+
+In v2.4.0, one previously hardcoded heuristic constant was **retired**: the fixed `0.6` `hom:het` ratio in `CopyNumber::Tile::add` (`hapengine.hpp`). The `5000`-bp limit on flagged pairs (`channel.hpp`) stays, but insert sizes are now learned from all facing pairs up to `50000` bp when flagged pairs are scarce. The `0.08`/`0.12` caps on the paired-end tail rate (`channel.hpp`, `sv_flow.hpp`) were raised to `0.49`. Seven of the new numerical constants in `family.hpp`, `happost.hpp`, `hapchunk.hpp`, and `hapengine.hpp` were perturbed by `0.5x` and `2.0x` (`seg_cn_mq` upward to `50`, 1.67x, and `cn_rel_mq` to `0.95`, 1.36x) across 2-Mb real slices of Illumina 35x, PacBio HiFi 36x, ONT R10.4.1 SUP, and ONT R9.4.1 plus the pure-reference Illumina null (one baseline and 14 perturbed arms, uniform `AMD EPYC 9B14`): **every arm produced `0.000 pp` SNP/INDEL delta and `0` null false positives**. The sweep calls one person at a time, so it never reaches `family_phase`, and its slices were not picked for copy gains. Not swept yet: the focal copy-number prior (`0.99` / `0.0025`), its depth-spread floor (`0.18`), the `0.49` tail-rate cap, and the rule that switches insert-size learning away from flagged pairs (`200` pairs, 85%).
+
+| Perturbation Arm | Illumina 2 Mb (SNP / INDEL pp) | HiFi 2 Mb (SNP / INDEL pp) | ONT R10 2 Mb (SNP / INDEL pp) | ONT R9 2 Mb (SNP / INDEL pp) | Null FPs | Classification |
+|---|---|---|---|---|---:|---|
+| `cn_err_floor_0.5x` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `0` | `HARMLESS_FLAT` |
+| `cn_err_floor_2.0x` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `0` | `HARMLESS_FLAT` |
+| `cn_rel_mq_0.5x` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `0` | `HARMLESS_FLAT` |
+| `cn_rel_mq_2.0x` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `0` | `HARMLESS_FLAT` |
+| `cn_roh_mix_0.5x` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `0` | `HARMLESS_FLAT` |
+| `cn_roh_mix_2.0x` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `0` | `HARMLESS_FLAT` |
+| `family_phase_0.5x` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `0` | Not reached by this sweep |
+| `family_phase_2.0x` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `0` | Not reached by this sweep |
+| `seg_cn_clip_0.5x` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `0` | `HARMLESS_FLAT` |
+| `seg_cn_clip_2.0x` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `0` | `HARMLESS_FLAT` |
+| `seg_cn_len_0.5x` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `0` | `HARMLESS_FLAT` |
+| `seg_cn_len_2.0x` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `0` | `HARMLESS_FLAT` |
+| `seg_cn_mq_0.5x` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `0` | `HARMLESS_FLAT` |
+| `seg_cn_mq_2.0x` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `+0.000 / +0.000` | `0` | `HARMLESS_FLAT` |

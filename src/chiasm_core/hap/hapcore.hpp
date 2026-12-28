@@ -381,7 +381,17 @@ struct Balance {
         return std::exp(t);
     }
 };
+// classes of mapping quality
+inline int mapq_class(double x) {
+    static const double e[] = {10, 20, 30, 40, 50, 57};
+    int i = 0;
+    while (i < 6 && x >= e[i]) ++i;
+    return i;
+}
 struct Model {
+    // Where several machines have read a sample: how often all that one of them shows at a place comes from elsewhere, so that it tells nothing of the
+    // sample there, by the mapping quality of its reads. One machine alone cannot know
+    std::array<double, 7> astray{};
     // repeats: how much the curves of slippage (by quality stratum, and for all reads) and of length changes may bend from one copy number to the
     // next (precision, learned); chance of a slip before learning
     std::array<std::array<double, NQB + 1>, NCL> bend = [] {
@@ -405,7 +415,11 @@ struct Model {
         for (auto& x : b) x.fill(100);
         return b;
     }();
-    std::array<std::array<double, KC>, NCL> slip0{}, scatter{};  // the usual one, and what the reads of a typical repeat show
+    std::array<std::array<double, KC>, NCL> slip0{};  // the usual one
+    struct Scatter {
+        double least = 0, most = 1;
+    };
+    std::array<std::array<Scatter, KC>, NCL> scatter{};  // what the reads of a typical repeat show
     std::array<std::array<int, KC>, NCL> bias{};  // change that the machine shows at a typical repeat, before learning
     double turn = 0.2;  // breaks per difference as far as they change which copy is the older branch
     // e[q] = probability that a base of quality q is wrong
@@ -649,6 +663,7 @@ struct Rd {
     int32_t pos = 0, end = 0, mpos = -1, tlen = 0;
     // places: how many other places of the reference the read fits as well, if the aligner tells
     uint8_t mapq = 0, rev = 0, first = 1, places = 0;
+    uint8_t mc = 0;  // the machine that has read it
     bool paired = false;
     int32_t frag = -1, mate = -1;  // molecule, and the other read of it, if both lie over the same stretch
     int32_t qb = 0, qe = 0;        // usable query range (adapter-trimmed)
@@ -788,10 +803,14 @@ inline std::vector<Hidden> hidden(const std::string& ref, int off, Ev e) {
 
 struct Hap {
     std::vector<Ev> ev;
-    std::vector<uint8_t> b;  // sequence over the assembly region
-    std::vector<Tract> tr;
+    std::vector<uint8_t> b;    // sequence over the assembly region
     std::vector<int32_t> r2h;  // region ref offset -> hap column (for anchors)
-    std::array<Gaps, 2> g;     // costs of gaps, by the strand of the read
+    // for every machine: repeats that it reads by a law of their own, and costs of gaps, by the strand of the read
+    struct Costs {
+        std::vector<Tract> tr;
+        std::array<Gaps, 2> g;
+    };
+    std::vector<Costs> by;
     double lp = 0;             // log prior
     double sup = 0;
 };

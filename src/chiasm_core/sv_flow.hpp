@@ -610,7 +610,7 @@ inline std::vector<SvCall> score_support(
         double e_mq_sv = std::pow(10.0, -0.1 * std::clamp(mean_mq_sv, 0.0, 60.0));
         double e_sv_bp = std::clamp(cm.eps_chim * 0.05 + 0.1 * e_mq_sv, 5e-5, 0.05);
         double kappa_sv_bp = std::clamp(500.0 / (1.0 + 30.0 * cm.total_err_rate), 120.0, 500.0);
-        double e_sv_pe = std::clamp(cm.eps_pe_tail + 0.1 * e_mq_sv, 0.008, 0.12);
+        double e_sv_pe = std::clamp(cm.eps_pe_tail + 0.1 * e_mq_sv, 0.008, 0.49);
         double kappa_sv_pe = std::clamp(cm.kappa_pe_tail, 15.0, 120.0);
         bool strictly_pe_only = (n_bp_sig == 0 && n_pe_sig > 0);
 

@@ -54,6 +54,7 @@ enum class Paradigm { UNIFIED = 0, MDL = 1, FLOW = 2, CAVITY = 3 };
 
 struct CallConfig {
     std::string bam_path;
+    std::vector<std::string> more_bams;  // further files with reads of the same person: small variants are called from all of them together
     std::string ref_path;
     std::string out_vcf;
     std::string region;
@@ -2284,7 +2285,8 @@ inline ChunkResult process_chunk(
                 // Paired-end template spans both forward and reverse mates -> balanced template strand!
                 uint8_t tpl_strand = static_cast<uint8_t>(strand);
                 if (aln_pos < mpos && (mpos - aln_pos) <= 50000000) {
-                    int64_t span = (mpos + qlen) - aln_pos;
+                    const int64_t tlen_abs = std::llabs(static_cast<int64_t>(b->core.isize));
+                    int64_t span = (tlen_abs > 0 && tlen_abs <= 50000000) ? tlen_abs : ((mpos + qlen) - aln_pos);
                     if (!rev && mrev) {
                         double del_thresh = std::max(cm.ins_p995, cm.ins_mean + 2.5 * cm.ins_sd);
                         if (span > del_thresh) {
@@ -2295,9 +2297,10 @@ inline ChunkResult process_chunk(
                             }
                         }
                     } else if (rev && !mrev) {
-                        int32_t dlen = static_cast<int32_t>(mpos + qlen - aln_pos);
+                        int64_t m_end = (tlen_abs > 0 && tlen_abs <= 50000000) ? (aln_pos + tlen_abs) : (mpos + qlen);
+                        int32_t dlen = static_cast<int32_t>(m_end - aln_pos);
                         if (dlen >= 200 && dlen <= 50000000 && aln_pos >= win_beg && aln_pos < win_end) {
-                            sv_sigs.push_back({SvType::DUP, aln_pos, mpos + qlen, dlen, rid, tpl_strand, mapq, 2, 0.5f, ""});
+                            sv_sigs.push_back({SvType::DUP, aln_pos, m_end, dlen, rid, tpl_strand, mapq, 2, 0.5f, ""});
                         }
                     } else if (rev == mrev) {
                         int32_t ilen = static_cast<int32_t>(mpos - aln_pos);
@@ -3356,12 +3359,14 @@ public:
     }
 };
 
+// known: copies of every contig, if small variants have been called elsewhere
 template <typename Emit>
-inline void visit_chiasm_calls(const CallConfig& cfg, CollectedCalls& col, bool pass_only, Emit emit) {
+inline void visit_chiasm_calls(const CallConfig& cfg, CollectedCalls& col, bool pass_only, Emit emit, const hap::PloidyMap* known = nullptr) {
     Reporting report(cfg);
     std::vector<VcfRecord> small, structural;
     std::vector<std::pair<std::string, int64_t>> small_contigs;
     hap::PloidyMap ploidy;
+    if (known) ploidy = *known;
     bool started = false;
     size_t next = 0;
     auto finish = [&](int through) {
@@ -3393,13 +3398,13 @@ inline void visit_chiasm_calls(const CallConfig& cfg, CollectedCalls& col, bool 
     if (col.contigs.empty()) col.contigs = std::move(small_contigs);
 }
 
-inline CollectedCalls collect_chiasm_calls(const CallConfig& cfg) {
+inline CollectedCalls collect_chiasm_calls(const CallConfig& cfg, const hap::PloidyMap* known = nullptr) {
     CollectedCalls col;
     const double t0 = omp_get_wtime();
     visit_chiasm_calls(cfg, col, true, [&](std::vector<VcfRecord>& rows) {
         if (col.calls.empty()) col.calls.swap(rows);
         else col.calls.insert(col.calls.end(), std::make_move_iterator(rows.begin()), std::make_move_iterator(rows.end()));
-    });
+    }, known);
     col.elapsed_s = omp_get_wtime() - t0;
     return col;
 }

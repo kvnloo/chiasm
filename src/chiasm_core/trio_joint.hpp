@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -45,6 +46,7 @@ static inline int omp_get_thread_num() { return 0; }
 
 #include "caller.hpp"
 #include "chiasm_version.hpp"
+#include "family.hpp"
 #include "native_align.hpp"
 
 namespace chiasm {
@@ -61,6 +63,7 @@ struct TrioJointConfig {
     std::string proband_name = "PROBAND";
     std::string maternal_name = "MATERNAL";
     std::string paternal_name = "PATERNAL";
+    std::array<std::vector<std::string>, 3> more;  // further files with reads of the proband, the mother and the father, each of a machine of its own
     bool assembly_is_trio_binned = false;
     int threads = 8;
     bool verbose = true;
@@ -964,33 +967,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
         }
     }
 
-    // 2. Run CHIASM's native zero-flag read-backed caller on Proband (and Parents if supplied)
-    CallConfig pcfg;
-    pcfg.bam_path = cfg.proband_bam;
-    pcfg.ref_path = cfg.ref_path;
-    pcfg.region = cfg.region;
-    pcfg.sample_name = cfg.proband_name;
-    pcfg.threads = nt;
-    pcfg.verbose = cfg.verbose;
-    CollectedCalls prob_col = collect_chiasm_calls(pcfg);
-
-    CollectedCalls mat_col, pat_col;
-    if (has_mat) {
-        CallConfig mcfg = pcfg;
-        mcfg.bam_path = cfg.maternal_bam;
-        mcfg.sample_name = cfg.maternal_name;
-        mcfg.verbose = false;
-        mat_col = collect_chiasm_calls(mcfg);
-    }
-    if (has_pat) {
-        CallConfig fcfg = pcfg;
-        fcfg.bam_path = cfg.paternal_bam;
-        fcfg.sample_name = cfg.paternal_name;
-        fcfg.verbose = false;
-        pat_col = collect_chiasm_calls(fcfg);
-    }
-
-    // 3. Extract exact assembly variants & diploid coverage maps from lifted hap1_bam and hap2_bam
+    // 2. Exact assembly variants & diploid coverage maps from lifted hap1_bam and hap2_bam
     HapCovMap cov_h1, cov_h2;
     std::vector<RawVariant> asm_vars;
     if (!cfg.hap1_bam.empty()) {
@@ -1000,6 +977,91 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
         extract_hap_bam_variants(cfg.hap2_bam, cfg.ref_path, 1, ref_tid_map, ref_store, reg_flt, cov_h2, asm_vars);
     }
     ref_store.clear_cache();
+
+    // 3. Reads. The small variants of a family are called for all its members together by the haplotype engine, and stand as they are; those of a proband
+    //    alone, and the structural variants of everybody, are candidates for the steps below
+    const bool family = has_mat || has_pat;
+    std::map<int, kin::Lines> small;  // lines of the output, by contig of the reference
+    std::vector<double> small_lbf;    // how sure those of the proband are
+    kin::Counts small_counts;
+    std::array<hap::PloidyMap, 3> copies;  // of the proband, and of its parents in the order in which they are given
+    if (family) {
+        hap::Options o;
+        o.bam = cfg.proband_bam;
+        o.more = cfg.more[0];
+        o.ref = cfg.ref_path;
+        o.region = cfg.region;
+        o.threads = nt;
+        o.verbose = cfg.verbose;
+        for (int z : {1, 2})
+            if (z == 1 ? has_mat : has_pat) {
+                (z == 1 ? o.mother : o.father) = 1 + (int)o.relatives.size();
+                hap::Options::Relative r{{z == 1 ? cfg.maternal_bam : cfg.paternal_bam}};
+                r.files.insert(r.files.end(), cfg.more[z].begin(), cfg.more[z].end());
+                o.relatives.push_back(std::move(r));
+            }
+        // what the assembly shows, by its normal form
+        std::map<std::tuple<int, int64_t, std::string, std::string>, std::vector<size_t>> shown;
+        for (size_t i = 0; i < asm_vars.size(); ++i)
+            if (const auto& v = asm_vars[i]; !v.is_sv) shown[{v.tid, v.pos0, v.ref, v.alt}].push_back(i);
+        std::vector<char> known(asm_vars.size(), 0);
+        hap::Files names;
+        names.open(cfg.proband_bam, cfg.ref_path);
+        std::vector<std::vector<hap::Call>> joint;
+        std::vector<hap::Call> none;
+        std::vector<std::pair<std::string, int64_t>> contigs;
+        hap::collect_germline(o, none, contigs, copies.data(), [&](int) {
+            for (auto& r : joint) {
+                const std::string chrom = names.hdr->target_name[r[0].tid];
+                const auto t = ref_tid_map.find(chrom);
+                if (t == ref_tid_map.end()) continue;
+                std::vector<int> on(r[0].alt.size(), 0);
+                for (size_t k = 0; k < on.size() && !shown.empty(); ++k) {
+                    int64_t p = r[0].pos;
+                    std::string x = r[0].ref, y = r[0].alt[k];
+                    const int64_t lb = std::max<int64_t>(0, p - 512);
+                    p -= lb;
+                    left_normalize_variant(ref_store.fetch_slice(t->second, lb, lb + p + (int64_t)x.size() + 64), p, x, y);
+                    if (const auto v = shown.find({t->second, lb + p, x, y}); v != shown.end())
+                        for (size_t i : v->second) {
+                            known[i] = 1;
+                            on[k] |= asm_vars[i].asm_h1 | asm_vars[i].asm_h2 << 1;
+                        }
+                }
+                const std::string l = kin::line(chrom, r[0], has_mat ? &r[o.mother] : nullptr, has_pat ? &r[o.father] : nullptr, on,
+                                                cfg.assembly_is_trio_binned, small_counts);
+                if (l.empty()) continue;
+                auto& out = small[t->second];
+                out.at.push_back({r[0].pos, out.text.size()});
+                out.text += l;
+                if (r[0].g0 > 0 || r[0].g1 > 0) small_lbf.push_back(r[0].qual * std::log(10.0) / 10);
+            }
+            joint.clear();
+        }, /*ploidy_only=*/false, /*physical=*/false, &joint);
+        size_t k = 0;
+        for (size_t i = 0; i < asm_vars.size(); ++i)
+            if (!known[i]) {
+                if (i != k) asm_vars[k] = std::move(asm_vars[i]);
+                ++k;
+            }
+        asm_vars.resize(k);
+    }
+    ref_store.clear_cache();
+    auto collect = [&](const std::string& bam, const std::string& name, int z, const hap::PloidyMap& known) {
+        CallConfig c;
+        c.bam_path = bam;
+        c.more_bams = cfg.more[z];
+        c.ref_path = cfg.ref_path;
+        c.region = cfg.region;
+        c.sample_name = name;
+        c.threads = nt;
+        c.verbose = cfg.verbose && !z;
+        c.sv_only = family;
+        return collect_chiasm_calls(c, family ? &known : nullptr);
+    };
+    CollectedCalls prob_col = collect(cfg.proband_bam, cfg.proband_name, 0, copies[0]), mat_col, pat_col;
+    if (has_mat) mat_col = collect(cfg.maternal_bam, cfg.maternal_name, 1, copies[1]);
+    if (has_pat) pat_col = collect(cfg.paternal_bam, cfg.paternal_name, 2, copies[has_mat ? 2 : 1]);
 
     // 4. Unified deduplicated candidate union (Assembly + Proband Germline/SV Reads + Parent Reads)
     struct VarKey {
@@ -1120,8 +1182,22 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
 
     ingest_chiasm_records(prob_col.calls, true);
     { std::vector<VcfRecord>().swap(prob_col.calls); }
-    if (has_mat) { ingest_chiasm_records(mat_col.calls, false); std::vector<VcfRecord>().swap(mat_col.calls); }
-    if (has_pat) { ingest_chiasm_records(pat_col.calls, false); std::vector<VcfRecord>().swap(pat_col.calls); }
+    {
+        std::vector<VcfRecord> parent_calls;
+        if (has_mat) {
+            parent_calls.insert(parent_calls.end(), std::make_move_iterator(mat_col.calls.begin()), std::make_move_iterator(mat_col.calls.end()));
+            std::vector<VcfRecord>().swap(mat_col.calls);
+        }
+        if (has_pat) {
+            parent_calls.insert(parent_calls.end(), std::make_move_iterator(pat_col.calls.begin()), std::make_move_iterator(pat_col.calls.end()));
+            std::vector<VcfRecord>().swap(pat_col.calls);
+        }
+        std::sort(parent_calls.begin(), parent_calls.end(), [](const VcfRecord& a, const VcfRecord& b) {
+            return std::tie(a.chrom, a.pos0, a.is_sv, a.svtype, a.end0, a.svlen, a.ref, a.alt) <
+                   std::tie(b.chrom, b.pos0, b.is_sv, b.svtype, b.end0, b.svlen, b.ref, b.alt);
+        });
+        ingest_chiasm_records(parent_calls, false);
+    }
 
     std::vector<RawVariant> cands;
     cands.reserve(small_map.size() + sv_list.size());
@@ -1261,6 +1337,15 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
     const double q_alt_hap = std::clamp(0.5 * pi_par[1] + pi_par[2], 1e-4, 1.0 - 1e-4);
     const std::array<double, 3> LOG_PI_PAR_HAP = {std::log(1.0 - q_alt_hap), -1e30, std::log(q_alt_hap)};
     auto log_pi_for = [&](int pl, int g) -> double { return (pl == 1) ? LOG_PI_PAR_HAP[g] : LOG_PI_PAR[g]; };
+    // Unconditional genome-wide polymorphism rate theta so parental priors and LOG_MU share the exact same probability scale
+    const double n_poly_est = static_cast<double>(cands.size() + small_lbf.size());
+    const double theta_gw = std::clamp((n_poly_est + 1.0) / std::max<double>(1000.0, static_cast<double>(prob_col.total_cov_bases)), 1e-5, 0.1);
+    const double LOG_THETA = std::log(theta_gw);
+    auto log_pi_pair = [&](int plp, int gp_g, int plm, int gm_g) -> double {
+        const double l_poly = LOG_THETA + log_pi_for(plp, gp_g) + log_pi_for(plm, gm_g);
+        if (gp_g == 0 && gm_g == 0) return log_sum_exp(std::log1p(-theta_gw), l_poly);
+        return l_poly;
+    };
 
     auto log_trans = [&](int a, int pg) -> double {
         if (pg == 0) return (a == 0) ? LOG_1_MU : LOG_MU;
@@ -1276,6 +1361,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
             all_prob_lbfs.push_back(gl_prob[i].log_bf_net);
         }
     }
+    all_prob_lbfs.insert(all_prob_lbfs.end(), small_lbf.begin(), small_lbf.end());
     int64_t cov_bp = std::max<int64_t>(1000, prob_col.total_cov_bases);
     auto unified_gate = CalibrationGate::fit(all_prob_lbfs, cov_bp, 1e-3, 1e-7);
 
@@ -1361,6 +1447,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
         std::array<double, 3> post_p = {-1e30, -1e30, -1e30};
         std::array<double, 3> post_m = {-1e30, -1e30, -1e30};
         double post_c_01 = -1e30, post_c_10 = -1e30;
+        double post_dnm = -1e30, post_tot = -1e30;
         int map_p = 0, map_m = 0;
 
         int pl_c = prob_col.cm.ploidy_at(rv.chrom, rv.pos0);
@@ -1387,8 +1474,10 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
                         else if (male_chrY) l_tr = log_trans(a, g_p);
                         else                l_tr = log_trans(a, g_p) + log_trans(b, g_m);
                         double lp = ll_c[gc] + gpat.ll[g_p] + gmat.ll[g_m] + l_tr
-                                  + log_pi_for(pl_p, g_p) + log_pi_for(pl_m, g_m);
+                                  + log_pi_pair(pl_p, g_p, pl_m, g_m);
                         if (lp > best_lp) { best_lp = lp; map_p = g_p; map_m = g_m; }
+                        post_tot = log_sum_exp(post_tot, lp);
+                        if (uc > 0 && g_p == 0 && g_m == 0) post_dnm = log_sum_exp(post_dnm, lp);
                         post_c_unphased[uc] = log_sum_exp(post_c_unphased[uc], lp);
                         if (gc == 1) post_c_01 = log_sum_exp(post_c_01, lp);
                         if (gc == 2) post_c_10 = log_sum_exp(post_c_10, lp);
@@ -1546,8 +1635,9 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
                     else if (best_c_dos == 2) mendelian_ok = (best_p >= 1 && best_m >= 1);
                     else mendelian_ok = !((best_p == 0 && best_m == 0) || (best_p == 2 && best_m == 2));
 
+                    const double p_dnm = (post_tot > -1e29) ? std::exp(post_dnm - post_tot) : 0.0;
                     if (!mendelian_ok) {
-                        if (best_c_dos == 1 && best_p == 0 && best_m == 0 && map_p == 0 && map_m == 0 &&
+                        if (best_c_dos == 1 && best_p == 0 && best_m == 0 && p_dnm > 0.5 &&
                             gl_pat[i].dp > 0 && gl_mat[i].dp > 0) {
                             fs.inheritance = "DE_NOVO";
                         } else {
@@ -1708,12 +1798,14 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
     hdr_ss << "##INFO=<ID=EVIDENCE,Number=1,Type=String,Description=\"Supporting evidence source (ASM+READ,ASM,READ)\">\n";
     if (has_mat || has_pat) {
         hdr_ss << "##INFO=<ID=INHERITANCE,Number=1,Type=String,Description=\"Mendelian inheritance class (PATERNAL,MATERNAL,BOTH,DE_NOVO,MENDELIAN_VIOLATION,UNTRANSMITTED)\">\n";
+        hdr_ss << "##INFO=<ID=DNQ,Number=1,Type=Float,Description=\"Phred-scaled probability that a small variant called DE_NOVO is not new in the proband\">\n";
     }
     hdr_ss << "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype (phased paternal|maternal when parental evidence available)\">\n";
     hdr_ss << "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype Quality\">\n";
     hdr_ss << "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read Depth\">\n";
     hdr_ss << "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allelic depths for the ref and alt alleles\">\n";
     hdr_ss << "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Normalized Phred-scaled likelihoods for genotypes\">\n";
+    if (family) hdr_ss << "##FORMAT=<ID=FT,Number=1,Type=String,Description=\"Filter of the genotype of this sample, where any does not pass\">\n";
     hdr_ss << "##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase set identifier\">\n";
     hdr_ss << "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" << cfg.proband_name;
     if (has_mat) hdr_ss << "\t" << cfg.maternal_name;
@@ -1723,12 +1815,42 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
 
     std::string buf_out;
     buf_out.reserve(1 << 20);
+    // the small variants of a family that come before a place
+    auto at = small.begin();
+    size_t next = 0;
+    auto small_until = [&](int tid, int64_t pos) {
+        for (; at != small.end() && at->first <= tid; ++at, next = 0) {
+            const auto& [where, text] = at->second;
+            const size_t from = next;
+            while (next < where.size() && (at->first < tid || where[next].pos < pos)) ++next;
+            const size_t a = from < where.size() ? where[from].start : text.size(), b = next < where.size() ? where[next].start : text.size();
+            if (b > a) {
+                emit_str(buf_out);
+                buf_out.clear();
+                emit_str(text.substr(a, b - a));
+            }
+            if (next < where.size()) break;
+        }
+    };
+    summary.n_snp += small_counts.snp;
+    summary.n_mnv += small_counts.mnv;
+    summary.n_indel += small_counts.indel;
+    summary.n_total_calls += small_counts.snp + small_counts.mnv + small_counts.indel;
+    summary.n_asm_and_read += small_counts.both_evidence;
+    summary.n_read_only += small_counts.reads_only;
+    summary.n_paternal += small_counts.heritage["PATERNAL"];
+    summary.n_maternal += small_counts.heritage["MATERNAL"];
+    summary.n_both += small_counts.heritage["BOTH"];
+    summary.n_denovo += small_counts.heritage["DE_NOVO"];
+    summary.n_mendelian_violation += small_counts.heritage["MENDELIAN_VIOLATION"];
+    summary.n_untransmitted += small_counts.heritage["UNTRANSMITTED"];
     std::vector<uint8_t> consumed_ma(finals.size(), 0);
     for (size_t i = 0; i < finals.size(); ++i) {
         if (consumed_ma[i] || !finals[i].keep) continue;
         const auto& fs = finals[i];
         const auto& rv = cands[i];
         const auto& gp = gl_prob[i];
+        small_until(rv.tid, rv.pos0);
 
         // Merge complementary phased biallelic alleles sharing exact (tid, pos0, ref) into one 1|2 / 2|1 record
         size_t ma_j = SIZE_MAX;
@@ -1873,6 +1995,8 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
         }
     }
     if (!buf_out.empty()) emit_str(buf_out);
+    buf_out.clear();
+    small_until(std::numeric_limits<int>::max(), 0);
 
     if (write_bgzf) {
         if (bgzf_close(bgz.release()) != 0) throw std::runtime_error("bgzf_close failed on " + cfg.out_vcf);

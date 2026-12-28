@@ -69,6 +69,7 @@ class Fitter {
     };
 
     const Model& md;
+    const int mc;  // the number of this machine
     const Loops& K = loops();
     Costs c;
     const std::vector<Hap>* H = nullptr;
@@ -337,21 +338,22 @@ class Fitter {
     }
 
     // ---- parts
-    static Part part(const Hap& h, int at, bool turned) {
+    Part part(const Hap& h, int at, bool turned) const {
         Part p;
+        const Hap::Costs& own = h.by[mc];
         const int m = (int)h.b.size();
         if (turned) {
             p.b.assign(h.b.rbegin(), h.b.rend() - at);
-            for (auto& t : h.tr)
+            for (auto& t : own.tr)
                 if (t.s > at) p.tr.push_back({m - t.e, m - t.s, t.u});
             std::sort(p.tr.begin(), p.tr.end(), [](const Tract& a, const Tract& b) { return a.s != b.s ? a.s < b.s : a.u < b.u; });
         } else {
             p.b.assign(h.b.begin(), h.b.begin() + at);
-            for (auto& t : h.tr)
+            for (auto& t : own.tr)
                 if (t.e < at || at == m) p.tr.push_back(t);
         }
         for (int z : {0, 1}) {
-            const Gaps& a = h.g[z];
+            const Gaps& a = own.g[z];
             Gaps& o = p.g[z];
             auto base = [&](const std::vector<double>& x, std::vector<double>& y) {
                 if (turned) y.assign(x.rbegin(), x.rend() - at);
@@ -433,7 +435,7 @@ class Fitter {
         }
         for (int h = h0; h < h1; ++h) {
             const auto& q = (*H)[h].r2h;
-            for (auto& t : (*H)[h].tr) {
+            for (auto& t : (*H)[h].by[mc].tr) {
                 ++bad[std::lower_bound(q.begin(), q.end(), t.s) - q.begin()];
                 --bad[std::upper_bound(q.begin(), q.end(), t.e) - q.begin()];
             }
@@ -455,7 +457,7 @@ class Fitter {
 
   public:
     int cut_at = 0;  // where the haplotypes are cut
-    explicit Fitter(const Model& m) : md(m) {}
+    explicit Fitter(const Model& m, int mc = 0) : md(m), mc(mc) {}
     // haplotypes a to b - 1 of a window. at: where to cut them (tests)
     void set(const std::vector<Hap>& hs, int a, int b, int at = -1) {
         H = &hs;
@@ -545,8 +547,10 @@ class Fitter {
             for (int k = 0; k < nh; ++k) {
                 const auto x = ends(k);
                 int gap = std::abs(x[0] - x[1]);
-                for (auto& t : (*H)[h0 + k].tr) gap -= std::max(KD * t.u, t.e - t.s);
-                if (gap > 0) most[k] = std::log(sure) + (md.words.known() ? std::log(0.5) + gap * std::log(std::max(0.5, md.ge)) : std::log(md.go_base) + gap * std::log(md.ge));
+                for (auto& t : (*H)[h0 + k].by[mc].tr) gap -= std::max(KD * t.u, t.e - t.s);
+                if (gap > 0)
+                    most[k] = std::log(sure) + (md.words.known() ? std::log(0.5) + gap * std::log(std::max(0.5, md.ge))
+                                                                 : std::log(md.go_base) + gap * std::log(md.ge));
             }
         }
         // a read may lie anywhere in the band of any haplotype
@@ -577,7 +581,9 @@ class Fitter {
                 const int lo = std::max(low(turn[0], x), n - high(turn[1], y)), hi = std::min(high(turn[0], x), n - low(turn[1], y));
                 const Part &u = side[0].v[side[0].of[k]], &v = side[1].v[side[1].of[k]];
                 auto end = [&](const Part& q) { return q.size() ? c.gx * q.g[rev].lose.back() : c.gx; };
-                if (a.M && b.M && lo <= hi) p += this->K.meet(a.M, a.I, a.D, b.M, b.D, n, lo, hi, {c.stay, c.gx, end(u), end(v), c.gx * u.g[rev].on.back(), turn[0].gap.data() + PAD});
+                if (a.M && b.M && lo <= hi)
+                    p += this->K.meet(a.M, a.I, a.D, b.M, b.D, n, lo, hi,
+                                      {c.stay, c.gx, end(u), end(v), c.gx * u.g[rev].on.back(), turn[0].gap.data() + PAD});
                 L[k] = p > 0 ? std::log(p) - 2 * std::log(INIT) : -1e9;
             }
             for (auto& d : done)

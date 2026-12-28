@@ -583,7 +583,7 @@ HAP_IN PairSums pair_(const double* ya, const double* yb, const double* y0, cons
         }
         if (strays) {
             const V4 c = HAP_OF(y0 + r), y = HAP_MAX(a, b), h = HAP_OF(w + r) * (HAP_MAX(c, y) * 2 / (c + y) - 1.0);
-            const L4 n = c > y;
+            const L4 n = c > y * (1 + 1e-9);  // a read that fits both alike is no stray, whatever is left of it by rounding
             mr += h;
             kr += (V4)((L4)h & n);
             x *= (V4)(((L4)(c / g) & n) | ((L4)one & ~n));

@@ -194,6 +194,7 @@ inline void collect_hap_small_variants(
 
     hap::Options hop;
     hop.bam = cfg.bam_path;
+    hop.more = cfg.more_bams;
     hop.ref = cfg.ref_path;
     hop.out = cfg.out_vcf;
     hop.region = cfg.region;

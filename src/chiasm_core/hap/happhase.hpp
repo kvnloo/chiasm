@@ -508,6 +508,22 @@ struct TR {
         const double x = t[(a + TG) * TS + b + TG], y = t[(b + TG) * TS + a + TG];
         return a == b ? x : lse(x, y);
     }
+    // the most likely genotype by these weights, whichever copy carries which length, and how certain it is
+    void settle() {
+        double tot = NEG, best = NEG;
+        for (double x : t) tot = lse(tot, x);
+        for (int a = -TG; a <= TG; ++a)
+            for (int b = a; b <= TG; ++b)
+                if (const double l = lp(a, b); l > best) {
+                    best = l;
+                    s1 = a;
+                    s2 = b;
+                }
+        if (t[(s2 + TG) * TS + s1 + TG] > t[(s1 + TG) * TS + s2 + TG]) std::swap(s1, s2);
+        post = std::exp(best - tot);
+        l0 = lp(0, 0) - tot;
+        pv = 1 - std::exp(l0);
+    }
     // an artefact, too, can explain what the reads show although neither copy has changed: x: its log-odds against the genotype of the answer
     void doubt(double x) {
         double& none = t[TG * TS + TG];
@@ -762,10 +778,28 @@ class Drawn {
         return f.data();
     }
 };
+// does a read that shows the change d speak for a change by k?
+inline bool speaks(const TO& x, int k) { return x.cens ? (x.d - k >= 0 && x.d - k <= 1 && x.d > 0) : std::abs(x.d - k) <= 1; }
+// What the reads of one machine say of every pair of lengths of copy A and copy B, and the log-chance of each pair by itself; by: how well the reads
+// of either strand fit each effect that the site can have there (see SHN), relative to all effects by their law, for the pairs that count (at: their
+// number, or -1)
+struct Told {
+    typedef std::array<std::array<double, NSH>, 2> Strands;
+    std::vector<double> like, prior;
+    std::vector<Strands> by;
+    std::vector<int> at;
+};
+// What other machines say of every pair of lengths (like), and how likely each is by their word and before any (post); own: chance that the reads at
+// hand belong here
+struct Others {
+    std::vector<double> like, post;
+    double own = 1;
+};
 // cm: expected site effect on each strand from the flanking bases; br: lengths of the branches A, B and common, in substitutions per base; yz: summed
-// standardized residuals and counts per strand
+// standardized residuals and counts per strand; also: further changes to consider, which other machines show; told: see there
 inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& o, int u, int base, int cp, int ploidy, const double* cm,
-                      const std::array<double, 3>& br, double lost, EMAcc* acc = nullptr, double lw_ = 1, double many = 1, double* yz = nullptr) {
+                      const std::array<double, 3>& br, double lost, EMAcc* acc = nullptr, double lw_ = 1, double many = 1, double* yz = nullptr,
+                      const std::array<bool, TS>* also = nullptr, Told* told = nullptr, const Others* others = nullptr) {
     TR R;
     if (!acc) R.t.assign(TS * TS, NEG);
     const int n = (int)o.size(), pc = pair_class(u, base);
@@ -796,12 +830,8 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
     // changes of length that a read shows, or nearly shows, and the place of each in the tables
     int can[TS], at[TS], nc = 0;
     for (int a = 0; a < TS; ++a) {
-        bool c = a == TG;
-        for (auto& x : o)
-            if (x.cens ? (x.d - (a - TG) >= 0 && x.d - (a - TG) <= 1 && x.d > 0) : std::abs(x.d - (a - TG)) <= 1) {
-                c = true;
-                break;
-            }
+        bool c = a == TG || (also && (*also)[a]);
+        for (size_t i = 0; i < o.size() && !c; ++i) c = speaks(o[i], a - TG);
         at[a] = nc;
         if (c) can[nc++] = a;
     }
@@ -953,6 +983,8 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
         on[1][2 * TG - k] = tr.on(1, k);
     }
     auto tree = [&](int sa, int sb) { return K.triple(on[2], on[0] + TG - sa, on[1] + TG - sb, TS); };
+    // what other machines say of the pair, relative to the best one
+    auto heard = [&](int sa, int sb) { return others ? std::exp(others->like[(sa + TG) * TS + sb + TG]) : 1.0; };
     // For every pair of lengths, the products over the reads of either strand by the effect there (LS), brought to one, and their logarithms. joint:
     // likelihood, summed over the effects; optionally the posterior of every pair of effects (P) and of the effect on each strand (p0, p1)
     LS.assign((size_t)nc * nc * 2 * Q, 0.0);
@@ -982,7 +1014,7 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
         for (int j = phased ? 0 : i; j < nc; ++j) {
             const int sa = can[i] - TG, sb = can[j] - TG;
             if ((ploidy == 1 && i != j) || cp + sa < 0 || cp + sb < 0) continue;
-            const double pr = tree(sa, sb) + (phased || sa == sb ? 0.0 : tree(sb, sa));
+            const double pr = tree(sa, sb) * heard(sa, sb) + (phased || sa == sb ? 0.0 : tree(sb, sa) * heard(sb, sa));
             if (pr <= 1e-200) continue;
             Pair x{0, NEG, std::log(pr), i, j};
             if (i == j) {
@@ -1023,9 +1055,27 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
         l = joint(X,s) + x.pr;
         if (phased) {
             l += std::log1p(-lost);
-            if(both)l=lse(l,joint(U,alt[0]+alt[1])+std::log(lost)+x.pr);
+            if (both) {
+                const double e = joint(U, alt[0] + alt[1]) + std::log(lost) + x.pr;
+                if (told && e > l) std::copy(U, U + 2 * Q, X);
+                l = lse(l, e);
+            }
         }
         top = std::max(top, l);
+    }
+    if (told) {
+        told->at.assign(TS * TS, -1);
+        told->by.clear();
+        for (auto& x : pairs)
+            if (lp[(size_t)x.i * nc + x.j] > top - FAR) {
+                const double *X = &LS[((size_t)x.i * nc + x.j) * 2 * Q], c = 1 / std::sqrt(K.form(J, X, X + Q, Q) + 1e-300);
+                Told::Strands t{};
+                for (int z = 0; z < 2; ++z)
+                    for (int q = 0; q < nq; ++q) t[z][nd[q]] = X[z * Q + q] * c;
+                told->at[can[x.i] * TS + can[x.j]] = (int)told->by.size();
+                if (!phased) told->at[can[x.j] * TS + can[x.i]] = (int)told->by.size();
+                told->by.push_back(t);
+            }
     }
     // two changed copies, and a few reads of another origin that show the reference
     for (auto& x : pairs)
@@ -1048,7 +1098,7 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
     // errors that pile up on one strand: at a few repeats a share c of its reads, of any size (Jeffreys' law), shows another length, and the other
     // strand none
     if (double& l = lp[(size_t)zero * nc + zero]; l > NEG && ns[0] && ns[1]) {
-        const double pr = std::log(tree(0, 0)), l1 = l + std::log1p(-md.pi_one[pc]);
+        const double pr = std::log(tree(0, 0) * heard(0, 0) + 1e-300), l1 = l + std::log1p(-md.pi_one[pc]);
         const double* X = &LS[((size_t)zero * nc + zero) * 2 * Q];
         double v = NEG;
         for (int z = 0; z < 2; ++z) {
@@ -1074,6 +1124,18 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
             if (!acc) R.t[can[x.i] * TS + can[x.j]] = l;
             tot = lse(tot, l);
         }
+    if (told) {
+        told->like.assign(TS * TS, NEG);
+        told->prior.assign(TS * TS, NEG);
+        for (auto& x : pairs) {
+            const double l = lp[(size_t)x.i * nc + x.j], v = (l > NEG ? l : std::max(x.top, x.even)) - x.pr;  // hopeless pairs: their bound
+            for (auto [a, b] : {std::pair{can[x.i], can[x.j]}, std::pair{can[x.j], can[x.i]}}) {
+                told->like[a * TS + b] = v;
+                told->prior[a * TS + b] = std::log(tree(a - TG, b - TG) + 1e-300);
+                if (phased) break;
+            }
+        }
+    }
     // the most likely genotype, whichever copy carries which length
     {
         int b1 = zero, b2 = zero;
@@ -1117,12 +1179,13 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
                 if (w <= 1e-3) continue;
                 w *= lw_;
                 const int a = can[i], b = can[j], sa = a - TG, sb = b - TG;
-                const double z = tree(sa, sb) + (phased || sa == sb ? 0.0 : tree(sb, sa));
+                const double z = tree(sa, sb) * heard(sa, sb) + (phased || sa == sb ? 0.0 : tree(sb, sa) * heard(sb, sa));
                 auto& H = acc->H[pc][cp];
                 for (int o2 = 0; o2 < (phased || sa == sb ? 1 : 2); ++o2) {
                     const int s = o2 ? sb : sa, t = o2 ? sa : sb;
+                    const double share = heard(s, t);
                     for (int h = -TG; h <= TG; ++h) {
-                        const double v = w * many * on[2][h + TG] * on[0][2 * TG - s + h] * on[1][2 * TG - t + h] / z;
+                        const double v = share * w * many * on[2][h + TG] * on[0][2 * TG - s + h] * on[1][2 * TG - t + h] / z;
                         if (v < 1e-9) continue;
                         auto on_branch = [&](int b, int k) {
                             if (!k) return;
@@ -1136,6 +1199,7 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
                     }
                 }
                 if (a == b) w *= clean[a];
+                if (others) w *= others->own;
                 const double* X = &LS[((size_t)i * nc + j) * 2 * Q];
                 const double t = K.form(J, X, X + Q, Q) + 1e-300;
                 double pz[2][LQ] = {};
@@ -1199,6 +1263,7 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
                         }
                         acc->D[pc][cp][2] += many * w;
                     }
+                if (first.empty()) continue;  // this machine has not read the place
                 C.assign(first.size() * 2 * Q, 0.0);
                 K.share(&lk[i * Q], &lk[j * Q], step, ph_.data(), wt.data(), kind.data(), n, Q, C.data());
                 // reads by strand, by what they show and by copy
@@ -1219,8 +1284,9 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
                             const double e = md.lose[r.cls][c2][r.qb], g = e * md.lost[r.cls][m];
                             // What the machine shows of a length is learned from the repeats that have it in the reference, and from copies that have
                             // changed to it while the other copy has not. That both copies have changed in the same way is known by this law only: they
-                            // teach it as far as the reference has no repeats of that length
-                            const double say = a == b && a != TG ? gp.rare[pc][c2] : 1.0;
+                            // teach it as far as the reference has no repeats of that length, or other machines tell the same
+                            double say = 1;
+                            if (a == b && a != TG) say = others ? std::max(gp.rare[pc][c2], others->post[a * TS + b]) : gp.rare[pc][c2];
                             if (say < 1e-3 || c2 * u < tract_min_len(u)) continue;
                             double out = 0, in = 0;
                             auto& E = acc->W[r.cls][c2][r.qb];
@@ -1255,8 +1321,9 @@ inline TR score_tract(const Model& md, const GPrior& gp, const std::vector<TO>& 
             }
     const double p0 = std::exp(lp[(size_t)zero * nc + zero] - tot);
     if (ns[0] && ns[1]) {
-        acc->one[pc] += lw_ * p0 * (1 - clean[TG]);
-        acc->sites[pc] += lw_;
+        const double w = others ? lw_ * others->own : lw_;
+        acc->one[pc] += w * p0 * (1 - clean[TG]);
+        acc->sites[pc] += w;
     }
     acc->ll += lw_ * (tot + level);
     for (int k = 0; k < 3; ++k) {
@@ -1334,10 +1401,75 @@ struct TLoc {
     std::vector<TO> o;
     std::array<uint8_t, 24> cx{};
     std::array<double, 4> yz{};
+    uint8_t mq = 6;  // class of the mapping quality of the reads
 };
-inline TR score_loc(const Model& md, const GPrior& gp, const TLoc& L, int ploidy, EMAcc* acc = nullptr, double* yz = nullptr) {
+inline TR score_loc(const Model& md, const GPrior& gp, const TLoc& L, int ploidy, EMAcc* acc = nullptr, double* yz = nullptr,
+                    const std::array<bool, TS>* also = nullptr, const Others* others = nullptr) {
     const double cm[2] = {md.context(L.u, L.base, L.cp, L.cx.data(), false), md.context(L.u, L.base, L.cp, L.cx.data(), true)};
-    return score_tract(md, gp, L.o, L.u, L.base, L.cp, ploidy, cm, L.br, md.misphased(L.turns), acc, L.w, L.many, yz);
+    return score_tract(md, gp, L.o, L.u, L.base, L.cp, ploidy, cm, L.br, md.misphased(L.turns), acc, L.w, L.many, yz, also, nullptr, others);
+}
+// What several machines say of every pair of lengths of a repeat, each by its own law and with the chance that its reads belong elsewhere (lost: how
+// likely that is for each pair); L: what each has read; prior: log-chance of every pair before any read; also: changes that some machine shows
+struct Heard {
+    std::vector<std::vector<double>> like, lost;
+    std::vector<Told> told;
+    std::vector<double> prior;
+    std::array<bool, TS> also{};
+    Heard(const std::vector<const Model*>& lab, const GPrior& gp, const std::vector<const TLoc*>& L, int ploidy, const std::array<bool, TS>* more = nullptr)
+        : like(L.size()), lost(L.size()), told(L.size()) {
+        if (more) also = *more;
+        for (auto* l : L)
+            for (auto& x : l->o)
+                for (int a = 0; a < TS; ++a) also[a] |= speaks(x, a - TG);
+        for (size_t m = 0; m < L.size(); ++m) {
+            const TLoc& l = *L[m];
+            if (l.o.empty()) continue;
+            const Model& md = *lab[m];
+            const double cm[2] = {md.context(l.u, l.base, l.cp, l.cx.data(), false), md.context(l.u, l.base, l.cp, l.cx.data(), true)};
+            Told& t = told[m];
+            score_tract(md, gp, l.o, l.u, l.base, l.cp, ploidy, cm, l.br, md.misphased(l.turns), nullptr, 1, 1, nullptr, &also, &t);
+            if (prior.empty()) prior = t.prior;
+            if (const double p = md.astray[l.mq]; p > 0) {
+                double any = NEG;
+                for (int i = 0; i < TS * TS; ++i)
+                    if (t.like[i] > NEG) any = lse(any, t.like[i] + t.prior[i]);
+                const double on = std::log1p(-p), off = std::log(p) + any;
+                lost[m].assign(TS * TS, 0.0);
+                for (int i = 0; i < TS * TS; ++i)
+                    if (t.like[i] > NEG) {
+                        const double x = lse(t.like[i] + on, off);
+                        lost[m][i] = std::exp(off - x);
+                        t.like[i] = x;
+                    }
+            }
+            like[m] = std::move(t.like);
+        }
+    }
+    // log-weights of all pairs by all machines but one, and their sum
+    std::vector<double> all(int but, double& tot) const {
+        std::vector<double> t = prior;
+        for (size_t m = 0; m < like.size(); ++m)
+            if ((int)m != but && !like[m].empty())
+                for (int i = 0; i < TS * TS; ++i) t[i] = like[m][i] > NEG && t[i] > NEG ? t[i] + like[m][i] : NEG;
+        tot = NEG;
+        for (double x : t) tot = lse(tot, x);
+        return t;
+    }
+};
+// The length of a repeat as several machines tell it: L holds what each has read. What they say of a pair of lengths adds up. more: further changes to
+// be considered
+inline TR score_locs(const std::vector<const Model*>& lab, const GPrior& gp, const std::vector<TLoc>& L, int ploidy, const std::array<bool, TS>* more = nullptr,
+                     std::vector<Told>* told = nullptr) {
+    if (L.size() == 1 && !more) return score_loc(*lab[0], gp, L[0], ploidy);
+    std::vector<const TLoc*> l;
+    for (auto& x : L) l.push_back(&x);
+    double tot;
+    TR R;
+    Heard H(lab, gp, l, ploidy, more);
+    R.t = H.all(-1, tot);
+    R.settle();
+    if (told) *told = std::move(H.told);
+    return R;
 }
 // Effects of single sites around the average behaviour of a repeat class: x(strand) = shared + own(strand). The shared part looks like a heterozygote
 // when reads cannot be assigned to the two copies, so its law is the plainest one: normal, with one width that the bulk of the sites settles; it has
@@ -1504,10 +1636,10 @@ inline void fit_context(const std::vector<TLoc>& L, Model& md) {
 // A rate as a smooth function of the number of copies. x events in y trials at every copy number (odds: the curve is the log-odds, else the log of a
 // Poisson rate); the curve bends as little as the data allow: from one copy number to the next its slope keeps three quarters of its value (so that
 // it levels off where there are no data) and changes by a normal deviate of precision tau, which is learned along with it. th: the curve, start and
-// result
+// result. Returns the log-chance of such a curve before any data, with the width that the data leave it (Laplace's approximation)
 typedef std::array<double, KC> Curve;
 template <class F>
-void smooth_by(F see, Curve& th, double& tau) {
+double smooth_by(F see, Curve& th, double& tau) {
     const int n = KC - 1;
     static thread_local std::vector<double> H, B;
     auto h = [&](int i, int j) -> double& { return H[(size_t)i * n + j]; };
@@ -1557,10 +1689,12 @@ void smooth_by(F see, Curve& th, double& tau) {
         if (top < 1e-6) break;
     }
     factor();
-    double q = 0;
+    double q = 0, e = 0.5 * (n - 2) * std::log(tau);
+    for (int i = 0; i < n; ++i) e -= std::log(h(i, i));
     for (int k = 0; k + 2 < n; ++k) {
         const double d = D[0] * th[k + 1] + D[1] * th[k + 2] + th[k + 3];
         q += d * d;
+        e -= 0.5 * tau * d * d;
         B.assign(n, 0.0);
         for (int a = 0; a < 3; ++a) B[k + a] = D[a];
         solve(B);
@@ -1568,10 +1702,11 @@ void smooth_by(F see, Curve& th, double& tau) {
     }
     tau = std::clamp((n - 2) / q, 1.0, 1e5);
     th[0] = th[1];
+    return e;
 }
 // see: slope and curvature of the log-likelihood at one copy number; here for x events in y trials
-inline void smooth_curve(const Curve& x, const Curve& y, bool odds, Curve& th, double& tau) {
-    smooth_by([&](int c, double t) {
+inline double smooth_curve(const Curve& x, const Curve& y, bool odds, Curve& th, double& tau) {
+    return smooth_by([&](int c, double t) {
         const double r = odds ? sigm(t) : std::exp(t);
         return std::array<double, 2>{x[c] - y[c] * r, y[c] * (odds ? r * (1 - r) : r)};
     }, th, tau);
@@ -1585,7 +1720,8 @@ inline double A_far(const EMAcc& A, int s, int c, int k) {
 }
 // The law of what a read shows, at an average site: the log-odds that it shows at most c + t copies of c are one smooth function of c for every t, for
 // all reads and then for each quality stratum; the effects at the sites of the reads are known and enter as they are
-inline void odds_rows(const EMAcc& A, Model& md) {
+inline double odds_rows(const EMAcc& A, Model& md) {
+    std::array<double, NCL> sum{};
     static const std::array<double, NEF> EX = [] {
         std::array<double, NEF> x;
         for (int i = 0; i < NEF; ++i) x[i] = std::exp((i - NEF / 2) * EFW);
@@ -1615,7 +1751,7 @@ inline void odds_rows(const EMAcc& A, Model& md) {
             const int t = k - KL;
             // n reads more, at average sites, with chance p; no read shows less than nothing
             auto fit = [&](int b, const Curve& p, const Curve& n) {
-                smooth_by([&](int c, double z) {
+                sum[s] += smooth_by([&](int c, double z) {
                     std::array<double, 2> g{0, 0};
                     if (c + t < 0) return g;
                     const double f = std::exp(-z);
@@ -1665,12 +1801,14 @@ inline void odds_rows(const EMAcc& A, Model& md) {
                 }
             }
     }
+    return std::accumulate(sum.begin(), sum.end(), 0.0);
 }
 // Reads that lose count: their share is a smooth function of the number of copies, for all reads and then for each quality stratum; what they show is
 // one law per class. Two of them at the starting share, spread over all copy numbers, and five that show every number alike keep both possible
 static constexpr double LOSE0 = 1e-3;
-inline void lose_rows(const EMAcc& A, Model& md) {
+inline double lose_rows(const EMAcc& A, Model& md) {
     static const double wt[4] = {1, 0.5, 0.2, 0.05};
+    double sum = 0;
     for (int s = 0; s < NCL; ++s) {
         Curve X, Y, th;
         std::array<Curve, NQB> x, y;
@@ -1690,14 +1828,14 @@ inline void lose_rows(const EMAcc& A, Model& md) {
             X[c] += 2.0 / (KC - 1);
             Y[c] += 2.0 / (KC - 1) / LOSE0;
         }
-        smooth_curve(X, Y, true, th, md.bendl[s][NQB]);
+        sum += smooth_curve(X, Y, true, th, md.bendl[s][NQB]);
         for (int b = 0; b < NQB; ++b) {
             for (int c = 1; c < KC; ++c) {
                 x[b][c] += 20 * sigm(th[c]);
                 y[b][c] += 20;
             }
             Curve t = th;
-            smooth_curve(x[b], y[b], true, t, md.bendl[s][b]);
+            sum += smooth_curve(x[b], y[b], true, t, md.bendl[s][b]);
             for (int c = 0; c < KC; ++c) md.lose[s][c][b] = sigm(t[c]);
         }
         auto& g = md.lost[s];
@@ -1709,11 +1847,12 @@ inline void lose_rows(const EMAcc& A, Model& md) {
         }
         for (double& v : g) v /= z;
     }
+    return sum;
 }
-inline void m_step(const EMAcc& A, Model& md, GPrior& gp, bool update_alike = true) {
+// The laws that make what has been counted most likely. Returns how probable all their curves are by themselves, as a logarithm
+inline double m_step(const EMAcc& A, Model& md, GPrior& gp, bool update_alike = true) {
     static const double wt[4] = {1, 0.5, 0.2, 0.05};
-    odds_rows(A, md);
-    lose_rows(A, md);
+    double curves = odds_rows(A, md) + lose_rows(A, md);
     for (int s = 0; s < NPC; ++s) md.pi_one[s] = (A.one[s] + 0.01) / (A.sites[s] + 100);  // repeats where errors pile up on one strand
     if (update_alike)
         for (int s = 0; s < NPC; ++s) {
@@ -1794,7 +1933,7 @@ inline void m_step(const EMAcc& A, Model& md, GPrior& gp, bool update_alike = tr
                 t[c] = std::log(gp.rho[s][c][TG + k] / g0[c]);
             }
             for (int c = 1; c < KC; ++c) g0[c] = gp.rho[s][c][TG + k];
-            smooth_curve(x, y, false, t, md.bendm[s][k]);
+            curves += smooth_curve(x, y, false, t, md.bendm[s][k]);
             for (int c = 1; c < KC; ++c) gp.rho[s][c][TG + k] = g[c] *= std::exp(t[c]);
             if (k > 1) th = t;
         }
@@ -1808,6 +1947,7 @@ inline void m_step(const EMAcc& A, Model& md, GPrior& gp, bool update_alike = tr
             md.pi_rep[s][c] = gp.one(p, c) / (1 + gp.m[p][c] * (gp.mu[0] + gp.mu[1]));
         }
     md.summarize();
+    return curves;
 }
 // Odds that a repeat of c units of u bases has changed on one of two human genomes since they parted, 6.7e-4 substitutions per base ago: 1/900 for four
 // bases, and one half for long repeats, less than they really show, so that slips are not taken for changes from the start
@@ -1817,6 +1957,11 @@ inline double usual_slips(const Model& md, int s, int c) {
 }
 // runs of C or G change like repeats of two bases
 inline int pace(int cls) { return cls == 1 || cls == 2 ? 2 : unit_of(cls); }
+// Share of the reads that slip at the start: the usual one, or what the reads of a typical repeat show if that is more, or, for a quiet start, less
+inline double start(const Model& md, int s, int c, bool quiet) {
+    const double o = usual_slips(md, s, c);
+    return std::clamp(o / (1 + o), md.scatter[s][c].least, quiet ? md.scatter[s][c].most : 1.0);
+}
 // A machine that shows long repeats too short makes nearly all of them seem to have changed. Learning that starts from a machine without a bias would
 // never leave this reading. But the bias is the same at all places, a function of the true number of copies alone, while changes differ from place to
 // place. This function is found for all lengths of a class at once, as the most likely path. What the middle read of a strand shows is what the machine
@@ -1825,7 +1970,7 @@ inline int pace(int cls) { return cls == 1 || cls == 2 ? 2 : unit_of(cls); }
 // pace is as rare as such changes are found to be in all classes together, and where nothing is seen it goes on as before.
 // In the same way the reads of a strand scatter in the typical repeat as the machine makes them. Learning that starts from a machine that hardly errs
 // lays the scatter on the sites, and with it the changes that both copies have
-inline void find_bias(const std::vector<TLoc>& L, Model& md, const GPrior& gp) {
+inline void find_bias(const std::vector<TLoc>& L, Model& md, const GPrior& gp, bool quiet) {
     static const double wt[3] = {1, 0.5, 0.2};
     struct Seen {
         std::map<int, double> n;  // strands by what the middle read shows, in copies more than the reference has; between two numbers: half for either
@@ -1833,7 +1978,9 @@ inline void find_bias(const std::vector<TLoc>& L, Model& md, const GPrior& gp) {
         const std::array<double, TS>* step = nullptr;
     };
     std::array<std::array<Seen, KC>, NCL> at;
-    std::array<std::array<Weighted, KC>, NCL> off;  // share of the reads of a place and strand that differ from the middle one
+    // share of the reads of a place and strand that differ from the middle one, and that with one more such read
+    typedef std::array<Weighted, 2> Off;
+    std::vector<std::array<Off, KC>> off(NCL), own(NCL);  // with the neighbouring lengths, and without
     for (auto& x : L)
         for (int z : {0, 1}) {
             std::vector<int> v;
@@ -1842,7 +1989,8 @@ inline void find_bias(const std::vector<TLoc>& L, Model& md, const GPrior& gp) {
             if (v.size() < 3) continue;
             std::sort(v.begin(), v.end());
             const int s = slip_class(x.u, x.base, z), a = v[(v.size() - 1) / 2], b = v[v.size() / 2];
-            const double w = x.w * x.many, e = 1 - std::count(v.begin(), v.end(), b) / double(v.size());
+            const double w = x.w * x.many, n = (double)v.size(), k = n - std::count(v.begin(), v.end(), b);
+            const std::array<double, 2> e{k / n, (k + 1) / (n + 1)};
             Seen& y = at[s][x.cp];
             y.n[a] += w / 2;
             y.n[b] += w / 2;
@@ -1850,7 +1998,9 @@ inline void find_bias(const std::vector<TLoc>& L, Model& md, const GPrior& gp) {
             y.w2 += w * w;
             y.step = &gp.step[pair_class(x.u, x.base)][x.cp];
             for (int d = -2; d <= 2; ++d)
-                if (x.cp + d >= 1 && x.cp + d < KC) off[s][x.cp + d].push_back({e, w * wt[std::abs(d)]});
+                for (int i : {0, 1})
+                    if (x.cp + d >= 1 && x.cp + d < KC) off[s][x.cp + d][i].push_back({e[i], w * wt[std::abs(d)]});
+            for (int i : {0, 1}) own[s][x.cp][i].push_back({e[i], w});
         }
     constexpr int NB = KL + KD + 1, NP = 3;  // bias from -KL to KD; pace -1, 0, 1
     typedef std::array<std::array<double, NP>, NB> Score;
@@ -1859,11 +2009,21 @@ inline void find_bias(const std::vector<TLoc>& L, Model& md, const GPrior& gp) {
 #pragma omp parallel for schedule(dynamic) collapse(2)
     for (int s = 0; s < NCL; ++s)
         for (int c = 1; c < KC; ++c) {
-            md.scatter[s][c] = off[s][c].size() < 5 ? 0 : weighted_median(off[s][c]);
+            // where few are that long, those nearest in length stand in
+            Off& f = off[s][c];
+            if (f[0].size() < 5) {
+                f = own[s][c];
+                for (int d = 1; d < KC && f[0].size() < 5; ++d)
+                    for (int z : {c - d, c + d})
+                        for (int i : {0, 1})
+                            if (z >= 1 && z < KC) f[i].insert(f[i].end(), own[s][z][i].begin(), own[s][z][i].end());
+            }
+            md.scatter[s][c] = {};
+            if (!f[0].empty()) md.scatter[s][c] = {std::min(weighted_median(f[0]), 0.9), std::min(weighted_median(f[1]), 0.9)};
             const Seen& y = at[s][c];
             for (auto& x : G[s][c]) x.fill(0);
             if (!(y.w > 0)) continue;
-            const double o = usual_slips(md, s, c), e = std::max(o / (1 + o), std::min(md.scatter[s][c], 0.9));
+            const double e = start(md, s, c, quiet);
             auto near = [&](int k) { return (k ? e / 2 * (1 - r) * std::pow(r, std::abs(k) - 1) : 1 - e) + 1e-6; };
             const double once = y.w / y.w2 / 2;  // a place counts once, although both strands show its change
             for (int b = std::max(0, KL - c); b < NB; ++b)
@@ -1928,14 +2088,13 @@ inline void find_bias(const std::vector<TLoc>& L, Model& md, const GPrior& gp) {
 // Starting laws of the EM, which also hold where a sample shows nothing; they follow what whole human genomes show on all kinds of machines. A slip
 // becomes likelier with every copy, the less so the longer the unit, from a level that goes with the gap rate of this sample outside repeats; a
 // little of it is made before sequencing. Changes grow with every copy until most repeats of a kind have changed, the sooner the longer the unit.
-// Where the reads of the typical repeat scatter more than that, the EM starts from what they show
-inline void init_slip(Model& md, GPrior& gp) {
+// Where the reads of the typical repeat scatter more than that, or less for a quiet start, the EM starts from what they show
+inline void init_slip(Model& md, GPrior& gp, bool quiet = false) {
     const SiteLaw s0;
     const SitePairs p0 = site_pairs(s0);
     for (int s = 0; s < NCL; ++s)
         for (int c = 0; c < KC; ++c) {
-            const double o = usual_slips(md, s, c), e0 = o / (1 + o), r = 0.3;
-            const double e = std::max(e0, std::min(md.scatter[s][c], 0.9));
+            const double o = usual_slips(md, s, c), e0 = o / (1 + o), r = 0.3, e = start(md, s, c, quiet);
             const int m = std::clamp(md.bias[s][c], -c, KD), up = KD - m, dn = c + m;
             for (int b = 0; b < NQB; ++b) {
                 auto& K = md.slip[s][c][b];

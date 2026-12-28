@@ -639,7 +639,8 @@ class Layer {
     }
 
   public:
-    void all(ChunkData& C, const Model& md) {
+    // the reads of machine mc, or all
+    void all(ChunkData& C, const Model& md, int mc = -1) {
         auto ln = [](double x) { return (float)std::log(std::max(x, 1e-12)); };
         if (known != md.laws) {
             known = md.laws;
@@ -683,7 +684,8 @@ class Layer {
         }
         work.clear();
         path.clear();
-        for (auto& r : C.rd) plan(C, md, r);
+        for (auto& r : C.rd)
+            if (mc < 0 || r.mc == mc) plan(C, md, r);
         align(C, md);
         for (size_t next = 0; next < work.size();) stitch(C, *work[next].read, next);
     }

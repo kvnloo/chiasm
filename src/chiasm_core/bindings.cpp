@@ -142,9 +142,11 @@ PYBIND11_MODULE(_core, m) {
                          const std::string& paradigm,
                          bool verbose,
                          bool small_only,
-                         bool sv_only) {
+                         bool sv_only,
+                         const std::vector<std::string>& more_bams) {
         chiasm::CallConfig cfg;
         cfg.bam_path = bam_path;
+        cfg.more_bams = more_bams;
         cfg.ref_path = ref_path;
         cfg.out_vcf = out_vcf;
         cfg.region = region;
@@ -163,7 +165,8 @@ PYBIND11_MODULE(_core, m) {
     }, py::arg("bam_path"), py::arg("ref_path"), py::arg("out_vcf"),
        py::arg("region") = "", py::arg("sample_name") = "SAMPLE",
        py::arg("threads") = 4, py::arg("paradigm") = "unified", py::arg("verbose") = false,
-       py::arg("small_only") = false, py::arg("sv_only") = false);
+       py::arg("small_only") = false, py::arg("sv_only") = false,
+       py::arg("more_bams") = std::vector<std::string>());
 
     m.def("run_sv", [](const std::string& bam_path,
                        const std::string& ref_path,
@@ -235,8 +238,10 @@ PYBIND11_MODULE(_core, m) {
                                const std::string& paternal_name,
                                bool assembly_is_trio_binned,
                                int threads,
-                               bool verbose) {
+                               bool verbose,
+                               const std::array<std::vector<std::string>, 3>& more_bams) {
         chiasm::TrioJointConfig cfg;
+        cfg.more = more_bams;
         cfg.ref_path = ref_path;
         cfg.hap1_bam = hap1_bam;
         cfg.hap2_bam = hap2_bam;
@@ -258,10 +263,23 @@ PYBIND11_MODULE(_core, m) {
        py::arg("out_vcf") = "", py::arg("region") = "",
        py::arg("proband_name") = "PROBAND", py::arg("maternal_name") = "MATERNAL",
        py::arg("paternal_name") = "PATERNAL", py::arg("assembly_is_trio_binned") = false,
-       py::arg("threads") = 8, py::arg("verbose") = false);
+       py::arg("threads") = 8, py::arg("verbose") = false,
+       py::arg("more_bams") = std::array<std::vector<std::string>, 3>());
 
-    m.def("log_betabinom", &chiasm::log_betabinom);
-    m.def("log_sfbb_null", &chiasm::log_sfbb_null);
+    m.def("log_betabinom", [](int k, int n, double alpha, double beta) -> double {
+        if (n < 0 || k < 0 || k > n) throw py::value_error("log_betabinom requires 0 <= k <= n");
+        if (!std::isfinite(alpha) || alpha <= 0.0) throw py::value_error("log_betabinom requires finite alpha > 0");
+        if (!std::isfinite(beta) || beta <= 0.0) throw py::value_error("log_betabinom requires finite beta > 0");
+        return chiasm::log_betabinom(k, n, alpha, beta);
+    });
+    m.def("log_sfbb_null", [](int k0, int n0, int k1, int n1, double e0, double kappa0, double e1, double kappa1) -> double {
+        if (n0 < 0 || k0 < 0 || k0 > n0 || n1 < 0 || k1 < 0 || k1 > n1) throw py::value_error("log_sfbb_null requires 0 <= k <= n");
+        if (!std::isfinite(e0) || e0 <= 0.0 || e0 >= 1.0 || !std::isfinite(e1) || e1 <= 0.0 || e1 >= 1.0)
+            throw py::value_error("log_sfbb_null requires finite 0 < e < 1");
+        if (!std::isfinite(kappa0) || kappa0 <= 0.0 || !std::isfinite(kappa1) || kappa1 <= 0.0)
+            throw py::value_error("log_sfbb_null requires finite kappa > 0");
+        return chiasm::log_sfbb_null(k0, n0, k1, n1, e0, kappa0, e1, kappa1);
+    });
     m.def("score_locus", [](int k0, int n0, int k1, int n1,
                             double e0, double kappa0, double e1, double kappa1,
                             double log_pi_art_ratio, double z_end_raw,

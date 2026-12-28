@@ -849,6 +849,7 @@ inline ChannelModel calibrate_channel(const std::vector<Axis>& frames,
     std::vector<std::pair<int, int>> het_kn, hom_kn;
     std::vector<std::pair<double, int>> hom_ind_bleeds;
     std::vector<double> ins_sizes_wide;
+    std::vector<int> ins_sizes_fr;
     int64_t n_spliced = 0;
 
     junction::Exposure jumps;
@@ -859,6 +860,7 @@ inline ChannelModel calibrate_channel(const std::vector<Axis>& frames,
         int64_t n_highdp_bio = 0, n_str_bio = 0, n_highdp_str_art = 0, n_highdp_end_art = 0;
         std::vector<int> rlens, ins_sizes, depths_all;
         std::vector<double> nm_rates, ins_sizes_wide;
+        std::vector<int> ins_sizes_fr;
         std::vector<std::pair<double, int>> hom_bleeds, hom_ind_bleeds;
         std::vector<std::pair<int, int>> het_kn, hom_kn;
         std::array<std::array<double, ChannelModel::MAX_BQ>, 2> bq_mm{}, bq_tot{};
@@ -909,6 +911,9 @@ inline ChannelModel calibrate_channel(const std::vector<Axis>& frames,
             if ((flg & BAM_FPAIRED) && !(flg & BAM_FMUNMAP) && w_b->core.tid == w_b->core.mtid &&
                 w_b->core.isize > 0 && w_b->core.isize < 50000) {
                 wa.ins_sizes_wide.push_back(w_b->core.isize);
+                if (!(flg & BAM_FREVERSE) && (flg & BAM_FMREVERSE)) {
+                    wa.ins_sizes_fr.push_back(w_b->core.isize);
+                }
             }
             junction::equivalent::reduce(w_b,ref,w.beg);
             uint32_t* cigar = bam_get_cigar(w_b);
@@ -1063,7 +1068,6 @@ inline ChannelModel calibrate_channel(const std::vector<Axis>& frames,
                 } else if (op == BAM_CSOFT_CLIP) {
                     qpos += ol;
                 } else if (op == BAM_CREF_SKIP) {
-                    if (ol >= 20) ++wa.n_spliced;
                     rpos += ol;
                 }
             }
@@ -1335,6 +1339,7 @@ inline ChannelModel calibrate_channel(const std::vector<Axis>& frames,
             for (int v : wa.rlens) { if (rlens.size() < 200000) rlens.push_back(v); else break; }
             for (int v : wa.ins_sizes) { if (ins_sizes.size() < 100000) ins_sizes.push_back(v); else break; }
             for (double v : wa.ins_sizes_wide) { if (ins_sizes_wide.size() < 100000) ins_sizes_wide.push_back(v); else break; }
+            for (int v : wa.ins_sizes_fr) { if (ins_sizes_fr.size() < 100000) ins_sizes_fr.push_back(v); else break; }
             for (double v : wa.nm_rates) { if (nm_rates.size() < 100000) nm_rates.push_back(v); else break; }
             for (auto v : wa.hom_bleeds) { if (hom_bleeds.size() < 20000) hom_bleeds.push_back(v); else break; }
             for (auto v : wa.hom_kn) { if (hom_kn.size() < 2000) hom_kn.push_back(v); else break; }
@@ -1401,15 +1406,19 @@ inline ChannelModel calibrate_channel(const std::vector<Axis>& frames,
         cm.p99_rlen = rlens[static_cast<size_t>(0.99 * (rlens.size() - 1))];
     }
     cm.junction_log_odds = jumps.log_odds(std::max<double>(junction::min_size, std::round(cm.mean_rlen)) + junction::min_size);
-    if (!ins_sizes.empty()) {
-        std::sort(ins_sizes.begin(), ins_sizes.end());
-        double med = ins_sizes[ins_sizes.size() / 2];
-        std::vector<double> adev(ins_sizes.size());
-        for (size_t i = 0; i < ins_sizes.size(); ++i) adev[i] = std::abs(ins_sizes[i] - med);
+    // Use all concordant FR pairs whenever BAM_FPROPER_PAIR is absent/sparse or omits >= 15% of concordant FR pairs (e.g. merged bimodal libraries)
+    const bool use_fr_cal = !ins_sizes_fr.empty() &&
+        (ins_sizes.size() < 200 || ins_sizes.size() * 20 < ins_sizes_fr.size() * 17);
+    auto& ins_cal = use_fr_cal ? ins_sizes_fr : ins_sizes;
+    if (!ins_cal.empty()) {
+        std::sort(ins_cal.begin(), ins_cal.end());
+        double med = ins_cal[ins_cal.size() / 2];
+        std::vector<double> adev(ins_cal.size());
+        for (size_t i = 0; i < ins_cal.size(); ++i) adev[i] = std::abs(ins_cal[i] - med);
         std::sort(adev.begin(), adev.end());
         cm.ins_mean = med;
         cm.ins_sd = std::max(15.0, 1.4826 * adev[adev.size() / 2]);
-        cm.ins_p995 = ins_sizes[static_cast<size_t>(0.995 * (ins_sizes.size() - 1))];
+        cm.ins_p995 = ins_cal[static_cast<size_t>(0.995 * (ins_cal.size() - 1))];
     }
     if (!depths_all.empty()) {
         std::sort(depths_all.begin(), depths_all.end());
@@ -1966,7 +1975,7 @@ inline ChannelModel calibrate_channel(const std::vector<Axis>& frames,
         size_t n_tail = 0;
         for (double tl : ins_sizes_wide) if (tl > del_th) ++n_tail;
         double emp_tail = (static_cast<double>(n_tail) + 2.0) / (static_cast<double>(ins_sizes_wide.size()) + 100.0);
-        cm.eps_pe_tail = std::clamp(std::max(0.015, 1.5 * emp_tail), 0.015, 0.08);
+        cm.eps_pe_tail = std::clamp(std::max(0.015, 1.5 * emp_tail), 0.015, 0.49);
         cm.kappa_pe_tail = std::clamp(35.0 * (0.015 / cm.eps_pe_tail), 15.0, 80.0);
     }
 

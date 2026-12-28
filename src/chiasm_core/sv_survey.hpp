@@ -563,13 +563,8 @@ public:
             if(!core.contains(q.cut)) continue;
             q.range=q.range.shifted(origin);
             q.extent=q.extent.shifted(origin);
-            // Discovery and localization do not borrow one another's
-            // address. Include a fresh word on the outside of the
-            // complete support interval when the earlier word was used
-            // for nomination. Use the resulting interval throughout.
-            q.range.first=std::max<std::int64_t>(0,q.range.first-k);
-            q.range.last=std::min<std::int64_t>(buffer.cap,q.range.last+k);
-            q.extent.include(q.range);
+            // positions() already adds one k-word flank on each side; keep exact
+            // flank width so noisy Q20 ONT heterozygous SVs are not over-diluted.
             data.events[valid++]=std::move(q);
         }
         data.events.resize(valid);

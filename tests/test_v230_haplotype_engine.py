@@ -3,6 +3,9 @@ another."""
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
 import sys
 
 import pathlib
@@ -561,3 +564,148 @@ int main() { return run(false) + run(true); }
     )
     assert ran.returncode == 0, ran.stderr[-1500:]
     assert sorted(ran.stdout.splitlines()) == sorted(f"{turned} {p} 01" for turned in (0, 1) for p in (0, 8, 11))
+
+
+def _copy_of(ref, changes, st, en, err, rng, slip=0.0):
+    """what a machine reads of the stretch from st to en of a copy with these changes: position -> (bases lost, bases gained). It skips a base now and then,
+    or reads it twice"""
+    seq, (cigar, add), q = [], _cigar(), st
+    while q < en:
+        lost, won = changes.get(q, (1, ref[q]))
+        r = rng.random()
+        if lost == len(won) == 1 and st < q and r < slip:
+            won = won * 2 if r < slip / 2 else ""
+        k = len(won)
+        for b in won:
+            seq.append(ALT[b] if rng.random() < err else b)
+        add(0, min(k, lost))
+        add(1, k - lost) if k > lost else add(2, lost - k)
+        q += lost
+    while cigar[-1][0] != 0:
+        op, k = cigar.pop()
+        if op == 1:
+            del seq[len(seq) - k :]
+    return "".join(seq), cigar
+
+
+def test_a_gain_in_a_long_repeat(tmp_path):
+    """One copy of a repeat of 1,450 bases has a unit more. The reads that show it are longer there than all others, and count as much."""
+    rng, n = random.Random(14), 120_000
+    s, more = list(_seq(rng, n)), {}
+    for a in range(9000, n - 9000, 12_000):
+        unit = _seq(rng, 33)
+        s[a : a + 33 * 44] = unit * 44
+        more[a] = unit
+    ref, reads = "".join(s), []
+    for i in range(n * 24 // 8000):
+        st = rng.randrange(0, n - 9500)
+        own = {a - 1: (1, ref[a - 1] + u) for a, u in more.items() if st + 50 < a < st + 6400} if i % 2 else {}
+        seq, cigar = _copy_of(ref, own, st, st + 8000, 0.005, rng, 0.002)
+        reads.append(_read(f"r{i}", 0, st, seq, cigar, flag=16 * rng.getrandbits(1)))
+    calls = [c for c in _call(tmp_path, "gain", {"c1": ref}, reads) if len(c[3][0]) - len(c[2]) == 33]
+    print([(c[1] + 1, c[4], c[5]) for c in calls])
+    assert [c[4] for a in more for c in calls if a - 9 <= c[1] < a + 33 * 44] == [(0, 1)] * len(more)
+
+
+def test_a_rare_long_run(tmp_path):
+    """Few runs of a genome are longer than fifteen bases, and the machine reads them as well as any. So few cannot tell that it always errs there, in the
+    same way, and that the sample has another length."""
+    rng, n = random.Random(3), 800_000
+    s, copies, changed = [rng.choice("ACGT") for _ in range(n)], [{}, {}], []
+    for _ in range(n // 833):
+        p, unit = rng.randrange(1000, n - 1000), "".join(rng.choices("ACGT", k=rng.randrange(1, 5)))
+        k = rng.randrange(6, 16) if len(unit) == 1 else rng.randrange(4, 12) * len(unit)
+        s[p : p + k] = (unit * k)[:k]
+    for q in range(1450, n - 2000, 680):
+        q += rng.randrange(0, 100)
+        t = rng.random()
+        changed.append(q)
+        for z in (0, 1) if rng.random() < 0.35 else (rng.getrandbits(1),):
+            copies[z][q] = (1, ALT[s[q]] if t < 0.75 else "" if t < 0.87 else s[q] + ALT[s[q]])
+    ref, reads = "".join(s), []
+    for i in range(n * 30 // 12_000):
+        k = int(max(3000, rng.gauss(12_000, 2400)))
+        st = rng.randrange(0, n - k - 10)
+        own = {q: x for q, x in copies[i % 2].items() if st + 5 < q < st + k - 5}
+        seq, cigar = _copy_of(ref, own, st, st + k, 0.0008, rng, 0.0008)
+        reads.append(_read(f"r{i}", 0, st, seq, cigar, flag=16 * rng.getrandbits(1)))
+    calls = _call(tmp_path, "rare", {"c1": ref}, reads)
+    false = [c[1:5] for c in calls if all(abs(c[1] - q) > 12 for q in changed)]
+    print("calls", len(calls), "of", len(changed), "false", false)
+    assert len(calls) > 0.98 * len(changed)
+    assert len(false) <= 1
+
+
+def test_gaps_of_a_small_sample(tmp_path):
+    """In a small sample a short stretch of bases is seen at one or two places. If the sample has lost a base there on one copy, that is no error of the
+    machine, and few reads are enough to tell it."""
+    rng, n = random.Random(16), 240_000
+    ref = _seq(rng, n)
+    lost = [p for p in range(1000, n - 1000, 400) if len(set(ref[p - 1 : p + 2])) == 3]
+    reads = []
+    for i in range(n * 7 // 150):
+        st = rng.randrange(0, n - 160)
+        seq, cigar = _copy_of(ref, {p: (1, "") for p in lost if st + 3 < p < st + 146} if i % 2 else {}, st, st + 150, 0.002, rng, 0.0004)
+        reads.append(_read(f"r{i}", 0, st, seq, cigar, flag=16 * rng.getrandbits(1)))
+    calls = {c[1] + 1 for c in _call(tmp_path, "small", {"c1": ref}, reads) if len(c[2]) == 2}
+    found = sum(any(q in calls for q in range(p - 1, p + 2)) for p in lost)
+    print("found", found, "of", len(lost), "| false", len(calls) - found)
+    assert found > 0.7 * len(lost)
+    assert len(calls) - found <= 2
+
+
+def test_a_quality_that_most_reads_share(tmp_path):
+    """Repeats that most reads show with one and the same quality are of one class, whether this is asked while the law of the machine is learned or when a
+    read is fitted to a haplotype."""
+    core = pathlib.Path(__file__).resolve().parent.parent / "src" / "chiasm_core"
+    cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
+    if not core.exists() or not cxx:
+        pytest.skip("no source code, or no compiler")
+    code = tmp_path / "quality.cpp"
+    code.write_text(
+        """
+#include <cstdio>
+#include "hap/hapengine.hpp"
+int main() {
+    using namespace hap;
+    for (int q = 34; q <= 50; ++q) {
+        const double best = std::pow(10.0, -0.1 * q);
+        Model md;
+        GPrior gp;
+        std::vector<TLoc> loci(40);
+        for (size_t i = 0; i < loci.size(); ++i) {
+            TLoc& L = loci[i];
+            L.u = 1;
+            L.base = i % 4;
+            L.cp = 10;
+            for (int k = 0; k < 20; ++k) {
+                TO x{};
+                x.st = k % 2;
+                x.cls = slip_class(1, L.base, x.st);
+                x.p = 0.5;
+                x.w = 1;
+                x.ri = k;
+                x.me = k ? best : 0.01;
+                L.o.push_back(x);
+            }
+        }
+        fit_slip(loci, md, gp);
+        double sum = 0;
+        for (int i = 0; i < 10; ++i) sum += best;
+        std::printf("%d %d %d\\n", q, loci[0].o[1].qb, md.qbin(sum / 10));
+    }
+}
+"""
+    )
+    exe = tmp_path / "quality"
+    cmd = [cxx, "-std=c++20", "-O1", f"-I{core}"]
+    if lib := os.environ.get("CHIASM_HTSLIB_DIR"):
+        cmd += [f"-I{lib}/include", f"-L{lib}/lib", f"-Wl,-rpath,{lib}/lib"]
+    made = subprocess.run([*cmd, str(code), "-o", str(exe), "-lhts"], capture_output=True, text=True)
+    if made.returncode and "hts" in made.stderr:
+        pytest.skip("htslib is not at hand")
+    assert made.returncode == 0, made.stderr[-3000:]
+    lines = [x.split() for x in subprocess.run([str(exe)], capture_output=True, text=True).stdout.splitlines()]
+    print(lines)
+    assert len(lines) == 17
+    assert all(learned == asked for _, learned, asked in lines)

@@ -30,6 +30,23 @@ struct Feat {
         std::swap(s1_alt, s1_alt2);
     }
 };
+// the same for all reads, and for those of each machine where there are several
+struct Feats : Feat {
+    std::vector<Feat> by;
+    void count(const Feats& f) {
+        Feat::count(f);
+        for (size_t m = 0; m < by.size(); ++m) by[m].count(f.by[m]);
+    }
+    void swap_alts() {
+        Feat::swap_alts();
+        for (auto& f : by) f.swap_alts();
+    }
+};
+// How a child has come by its genotype, once its parents have been asked. turn: log-odds that the first allele comes from the mother and the second from
+// the father; born: that one of them is new
+struct Descent {
+    double turn = 0, born = NEG;
+};
 struct Call {
     int tid = 0;
     int32_t pos = 0;  // 0-based VCF position
@@ -39,9 +56,14 @@ struct Call {
     int g0 = 0, g1 = 0;  // genotype allele indices
     double qual = 0, gq = 0;
     int dp = 0, ploidy = 2;
-    Feat ft;
+    Feats ft;
     double origin = -50;  // origin: log-odds that the call is a difference of a foreign copy
     std::vector<int> pl;  // posterior of every genotype in the order of the VCF format, on the Phred scale, relative to the best one
+    // Relatives write a place where one of them has changed alike, with the changes of all (see Engine::common). place: its number among these places, or
+    // -1; ad: reads that show each allele
+    int place = -1;
+    std::vector<int> ad;
+    Descent descent;
 };
 // log-probabilities to the Phred scale of the VCF format
 inline std::vector<int> phred(const std::vector<double>& v) {
