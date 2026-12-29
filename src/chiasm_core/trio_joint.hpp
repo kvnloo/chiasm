@@ -1783,6 +1783,9 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
     std::ostringstream hdr_ss;
     hdr_ss << "##fileformat=VCFv4.3\n";
     hdr_ss << "##source=CHIASM-TrioJoint-v" << CHIASM_VERSION << "\n";
+    hdr_ss << "##FILTER=<ID=PASS,Description=\"All filters passed\">\n";
+    hdr_ss << "##FILTER=<ID=LowGQ,Description=\"A variant is likely here, but this genotype is more likely wrong than right\">\n";
+    hdr_ss << "##FILTER=<ID=Paralog,Description=\"The supporting reads more likely come from another copy of this sequence elsewhere in the genome\">\n";
     for (size_t t = 0; t < ref_names.size(); ++t) {
         hdr_ss << "##contig=<ID=" << ref_names[t] << ",length=" << ref_lens[t] << ">\n";
     }
